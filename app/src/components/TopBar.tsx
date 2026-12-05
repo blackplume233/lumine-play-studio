@@ -1,7 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState, type MouseEvent } from 'react';
 import { useControlClient, useConnection, useNotify, useStudioState } from '../lib/use-control';
 import { useAutonomySwitch } from '../lib/use-autonomy';
 import { autonomyLabel, ownerLabel } from '../lib/normalize';
+import {
+  closeWindow,
+  isTauri,
+  isWindowMaximized,
+  minimizeWindow,
+  startWindowDrag,
+  toggleMaximizeWindow,
+} from '../lib/native';
 import type { LayoutMode } from '../lib/types';
 import { Icon } from '../lib/icons';
 
@@ -24,6 +32,35 @@ export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary }: TopB
   const agent = useStudioState((state) => state.agent.status);
   const { change: changeAutonomy, changing } = useAutonomySwitch();
   const [stopping, setStopping] = useState(false);
+  const [maximized, setMaximized] = useState(false);
+  const nativeWindow = isTauri();
+
+  useEffect(() => {
+    if (!nativeWindow) return;
+    let active = true;
+    const sync = () => {
+      void isWindowMaximized().then((value) => {
+        if (active) setMaximized(value);
+      }).catch(() => {});
+    };
+    sync();
+    window.addEventListener('resize', sync);
+    return () => {
+      active = false;
+      window.removeEventListener('resize', sync);
+    };
+  }, [nativeWindow]);
+
+  const onHeaderMouseDown = (event: MouseEvent<HTMLElement>) => {
+    if (!nativeWindow || event.button !== 0) return;
+    const el = event.target as HTMLElement | null;
+    if (el?.closest('button, input, select, textarea, a, [role="button"]')) return;
+    if (event.detail === 2) {
+      void toggleMaximizeWindow().then(setMaximized).catch(() => {});
+      return;
+    }
+    void startWindowDrag().catch(() => {});
+  };
 
   const takeover = async () => {
     if (stopping) return;
@@ -49,7 +86,7 @@ export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary }: TopB
           : `· ${autonomyLabel(autonomy)}`;
 
   return (
-    <header className="topbar">
+    <header className="topbar" onMouseDown={onHeaderMouseDown}>
       <div className="brand-cluster">
         <span className="app-icon" aria-hidden="true">✦</span>
         <h1 className="brand-title">Lumine Play Studio</h1>
@@ -166,6 +203,51 @@ export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary }: TopB
         >
           {theme === 'dark' ? '☀' : '☾'}
         </button>
+
+        {nativeWindow ? (
+          <div className="win-controls" role="group" aria-label="窗口控制">
+            <button
+              type="button"
+              className="win-btn"
+              aria-label="最小化"
+              title="最小化"
+              onClick={() => void minimizeWindow()}
+            >
+              <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+                <path d="M2 6h8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              aria-label={maximized ? '还原窗口' : '最大化'}
+              title={maximized ? '还原窗口' : '最大化'}
+              onClick={() => void toggleMaximizeWindow().then(setMaximized)}
+            >
+              {maximized ? (
+                <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+                  <rect x="2" y="3.5" width="6.5" height="6.5" rx="1.2" fill="none" stroke="currentColor" strokeWidth="1.25" />
+                  <path d="M4 3.5V2.6A1.1 1.1 0 0 1 5.1 1.5h4.3a1.1 1.1 0 0 1 1.1 1.1v4.3A1.1 1.1 0 0 1 9.4 8H8.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+                  <rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.3" />
+                </svg>
+              )}
+            </button>
+            <button
+              type="button"
+              className="win-btn close"
+              aria-label="关闭窗口"
+              title="关闭窗口"
+              onClick={() => void closeWindow()}
+            >
+              <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+                <path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+              </svg>
+            </button>
+          </div>
+        ) : null}
       </div>
     </header>
   );

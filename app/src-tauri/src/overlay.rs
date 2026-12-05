@@ -153,6 +153,8 @@ pub fn apply_initial(window: &WebviewWindow) -> Result<(), String> {
     window
         .set_size_constraints(studio_constraints())
         .map_err(stringify)?;
+    let _ = window.set_decorations(false);
+    let _ = window.set_shadow(true);
     window.set_focusable(true).map_err(stringify)?;
     if let Ok(hwnd) = window.hwnd() {
         unsafe {
@@ -214,7 +216,8 @@ pub fn set_mode(
                 .set_size_constraints(studio_constraints())
                 .map_err(stringify)?;
             window.set_resizable(true).map_err(stringify)?;
-            window.set_decorations(true).map_err(stringify)?;
+            window.set_decorations(false).map_err(stringify)?;
+            let _ = window.set_shadow(true);
             window.set_skip_taskbar(false).map_err(stringify)?;
             window.set_always_on_top(false).map_err(stringify)?;
             window.set_focusable(true).map_err(stringify)?;
@@ -243,6 +246,7 @@ pub fn set_mode(
                 .map_err(stringify)?;
             window.set_resizable(false).map_err(stringify)?;
             window.set_decorations(false).map_err(stringify)?;
+            let _ = window.set_shadow(false);
             window.set_skip_taskbar(true).map_err(stringify)?;
             window.set_always_on_top(true).map_err(stringify)?;
             window.set_focusable(false).map_err(stringify)?;
