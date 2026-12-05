@@ -198,10 +198,16 @@ fi
 # 5. 安装服务端环境（CUDA 13.0 Toolkit + Python 3.13 + sash）
 log "5/5 安装并准备 Lumine 2 服务端"
 SERVER_DIR="$LUMINE_DIR/server"
-if (( REINSTALL == 1 )) || [[ ! -x "$SERVER_DIR/.venv/bin/python" ]]; then
+VENV_READY=0
+if (( REINSTALL == 0 )) && [[ -x "$SERVER_DIR/.venv/bin/python" ]]; then
+  if PYTHONPATH="$SERVER_DIR" "$SERVER_DIR/.venv/bin/python" -c "import torch, sash" >/dev/null 2>&1; then
+    VENV_READY=1
+  fi
+fi
+if (( VENV_READY == 0 )); then
   bash "$SERVER_DIR/install.sh" --model-path "$MODEL_DIR"
 else
-  echo "  已检测到现成虚拟环境：$SERVER_DIR/.venv（如需重装请加 --reinstall）"
+  echo "  已检测到完整可用的虚拟环境：$SERVER_DIR/.venv（如需重装请加 --reinstall）"
 fi
 
 # 按显卡显存自动推荐参数（均可通过环境变量覆盖）
