@@ -48,8 +48,8 @@ command -v nvidia-smi >/dev/null || die "未检测到 nvidia-smi，当前实例�
 SMI_OUT=$(nvidia-smi 2>&1 || true)
 GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | awk 'NR==1 {gsub(/^[ \t]+|[ \t]+$/, ""); print}')
 VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | awk 'NR==1 {gsub(/[^0-9]/, ""); print}')
-DRIVER_VER=$(printf '%s\n' "$SMI_OUT" | awk 'match($0, /Driver Version:[[:space:]]*[0-9.]+/) { s = substr($0, RSTART, RLENGTH); sub(/Driver Version:[[:space:]]*/, "", s); print s; exit }')
-CUDA_DRV=$(printf '%s\n' "$SMI_OUT" | awk 'match($0, /CUDA Version:[[:space:]]*[0-9]+\.[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/CUDA Version:[[:space:]]*/, "", s); print s; exit }')
+DRIVER_VER=$(printf '%s\n' "$SMI_OUT" | awk 'match($0, /Driver Version:[ \t]*[0-9.]+/) { s = substr($0, RSTART, RLENGTH); sub(/Driver Version:[ \t]*/, "", s); print s; exit }')
+CUDA_DRV=$(printf '%s\n' "$SMI_OUT" | awk 'match($0, /CUDA Version:[ \t]*[0-9]+\.[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/CUDA Version:[ \t]*/, "", s); print s; exit }')
 [[ -n "$CUDA_DRV" ]] || CUDA_DRV="unknown"
 CUDA_MAJOR=${CUDA_DRV%%.*}
 
