@@ -1,0 +1,18 @@
+{
+  "model-00001-of-00004.safetensors": {
+    "sha256": "b31664ea80b74bef833009a542d0a29508d7126d60023ed552eb2edb4c568432",
+    "source": "https://huggingface.co/LumineResearch/Lumine2/resolve/64536d015fde3c5b519b05b314ada4c64beb646f/model-00001-of-00004.safetensors"
+  },
+  "model-00002-of-00004.safetensors": {
+    "sha256": "4ee9f9620faca49f55dca2c1d8ddba381564a1551e3cecebfa9136aa1777f7f9",
+    "source": "https://huggingface.co/LumineResearch/Lumine2/resolve/64536d015fde3c5b519b05b314ada4c64beb646f/model-00002-of-00004.safetensors"
+  },
+  "model-00003-of-00004.safetensors": {
+    "sha256": "f4d09e8feb6b9f48ea31aeb772d75243fba04efea0806b6e2b3b42b676ee2a84",
+    "source": "https://huggingface.co/LumineResearch/Lumine2/resolve/64536d015fde3c5b519b05b314ada4c64beb646f/model-00003-of-00004.safetensors"
+  },
+  "model-00004-of-00004.safetensors": {
+    "sha256": "96aade7bae4b664e662381a864336acf11cac2d7af452966e51ffdde3ff4c328",
+    "source": "https://huggingface.co/LumineResearch/Lumine2/resolve/64536d015fde3c5b519b05b314ada4c64beb646f/model-00004-of-00004.safetensors"
+  }
+}

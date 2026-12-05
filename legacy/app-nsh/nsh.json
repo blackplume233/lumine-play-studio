@@ -1,0 +1,15 @@
+{
+  "name": "Lumine Play Studio",
+  "id": "dev.lumine.playstudio",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": "=0.8.0",
+  "appearance": "light",
+  "window": { "title": "Lumine Play Studio", "defaultSize": { "width": 1320, "height": 850 }, "minSize": { "width": 860, "height": 620 } },
+  "theme": { "cssVars": { "light": { "background": "#f0f1ec", "card": "#f9faf6", "foreground": "#202b24", "muted": "#e9ece4", "muted-foreground": "#5c6b61", "border": "#dce0d6", "primary": "#2b5841", "primary-foreground": "#ffffff" } } },
+  "dependencies": {
+    "lumine-play-studio-native": {
+      "path": "ext/lumine-play-studio-native"
+    }
+  }
+}

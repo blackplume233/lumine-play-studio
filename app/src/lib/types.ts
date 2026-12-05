@@ -1,0 +1,238 @@
+export type Autonomy = 'advise' | 'approve' | 'delegate';
+export type Owner = 'player' | 'advise' | 'agent' | 'boss';
+export type Lane = 'plan' | 'model' | 'control';
+export type LayoutMode = 'studio' | 'overlay' | 'pill';
+export type DockSide = 'left' | 'right';
+
+export interface TargetWindow {
+  hwnd: number;
+  pid: number;
+  started: number;
+  title: string;
+  extension_id?: string;
+  profile_id?: string;
+  executable?: string;
+}
+
+export interface PresetRef {
+  extension_id: string;
+  profile_id: string;
+}
+
+export interface PreviewFrame {
+  elapsed: number;
+  url: string | null;
+  frame_id?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface Telemetry {
+  keys: string[];
+  dx: number;
+  dy: number;
+  wheel: number;
+  accepted: number | boolean;
+  slice?: number;
+  elapsed?: number;
+}
+
+export interface Approval {
+  id: string;
+  instruction: string;
+  run_id: string;
+}
+
+export interface AgentState {
+  run_id?: string;
+  status?: string;
+  goal?: string;
+  error?: string;
+  caller?: string;
+}
+
+export type ModelLaunchMode = 'reasoning' | 'instant';
+export type KvCacheDtype = 'fp8' | 'bf16';
+
+export interface ModelLaunchOptions {
+  mode: ModelLaunchMode;
+  port: number;
+  max_len: number;
+  kv_cache_dtype: KvCacheDtype;
+  action_window_frames: number;
+  reasoning_history_rounds: number;
+  force_thinking_steps: number;
+  reasoning_temperature: number;
+  reasoning_top_p: number;
+  action_temperature: number;
+  action_top_p: number;
+  idle_reset_secs: number;
+}
+
+export interface SavedModelEntry {
+  id: string;
+  label: string;
+  path: string;
+}
+
+export interface ModelConfigState {
+  active_model_dir: string;
+  saved_models: SavedModelEntry[];
+  launch_options: ModelLaunchOptions;
+  endpoint: string;
+}
+
+export interface ModelRuntimeState {
+  state: 'idle' | 'running' | 'stopped' | 'exited' | 'failed';
+  phase?: string;
+  model_dir?: string;
+  endpoint?: string;
+  exit_code?: number | null;
+  log?: string;
+  log_tail?: string[];
+  launch_options?: ModelLaunchOptions;
+}
+
+export interface PlannerConfigState {
+  provider: string;
+  model: string;
+}
+
+export interface PlannerCatalogModel {
+  provider: string;
+  id: string;
+  name: string;
+  image: boolean;
+  thinking: boolean;
+  available: boolean;
+}
+
+export interface TimelineItem {
+  id: string;
+  lane: Lane;
+  elapsed: number;
+  span: number;
+  kind: string;
+  title: string;
+  summary: string;
+  /** Original protocol row, kept for the evidence sheet. */
+  raw: Record<string, unknown>;
+  request_id?: string;
+  frame_id?: string | number;
+  frame_url?: string | null;
+  tool_call_id?: string;
+  input_sent?: boolean;
+  latency_ms?: number | null;
+  owner?: Owner;
+  caller?: string;
+  from?: number;
+  to?: number;
+}
+
+export interface StudioState {
+  autonomy: Autonomy;
+  owner: Owner;
+  target: TargetWindow | null;
+  session_id: string | null;
+  preset: PresetRef | null;
+  preview: PreviewFrame | null;
+  telemetry: Telemetry;
+  sash: Record<string, unknown> | null;
+  approval: Approval | null;
+  agent: AgentState;
+  timeline: TimelineItem[];
+  last_decision: Record<string, unknown> | null;
+  allow_external?: boolean;
+  planner: PlannerConfigState;
+  model_config: ModelConfigState;
+  model_runtime: ModelRuntimeState;
+}
+
+export interface Profile {
+  profile_id: string;
+  label: string;
+  executable?: string;
+  steam_app_id?: string;
+  window_title?: string;
+  controls?: string;
+  pi_prompt?: string;
+  lumine_prompt?: string;
+  scenario?: string;
+}
+
+export interface Extension {
+  extension_id: string;
+  version: string;
+  label: string;
+  target_id?: string;
+  sha256?: string;
+  profiles: Profile[];
+}
+
+export interface WindowCandidate {
+  hwnd: number;
+  pid: number;
+  started: number;
+  title: string;
+  executable?: string;
+  extension_id?: string;
+  profile_id?: string;
+  scene_ready?: boolean | null;
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  createdAt: number | null;
+  extension_id?: string;
+  profile_id?: string;
+  version?: string;
+  manifest: Record<string, unknown>;
+}
+
+export interface ReplaySegment {
+  url: string;
+  start: number;
+  end?: number;
+  duration?: number;
+}
+
+export interface Replay {
+  video: string | null;
+  poster: string | null;
+  start: number;
+  duration: number;
+  segments: ReplaySegment[];
+  events: Record<string, unknown>[];
+  decisions: Record<string, unknown>[];
+}
+
+export interface RpcError {
+  code: string;
+  message: string;
+  input_sent: false;
+}
+
+export type RpcEnvelope<T = unknown> =
+  | { ok: true; result: T }
+  | { ok: false; error: RpcError };
+
+export interface ControlConfig {
+  baseUrl: string;
+  token: string;
+  source: 'tauri' | 'browser';
+}
+
+export interface ToastMessage {
+  id: number;
+  text: string;
+  tone: 'neutral' | 'success' | 'error';
+}
+
+export interface AguiEvent {
+  type: string;
+  timestamp?: number;
+  runId?: string;
+  metadata?: { runId?: string; [key: string]: unknown };
+  [key: string]: unknown;
+}

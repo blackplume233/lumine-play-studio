@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "extension_id": "samsara-room",
+  "version": "1.0.0",
+  "target_id": "samsara-room",
+  "label": "Samsara Room",
+  "profiles": [{
+    "profile_id": "steam-pc",
+    "label": "Steam · 键鼠",
+    "executable": "SamsaraRoom.exe",
+    "steam_app_id": "1281800",
+    "pi_prompt": "这是点击式解谜。只使用画面可见的场景导航和交互，不覆盖存档。短任务是切换房间视角并确认画面已变化。",
+    "lumine_prompt": "Game: Samsara Room. It is a point-and-click adventure. Move the cursor and click visible navigation arrows. Never reset progress or start a new game over an existing save.",
+    "controls": "移动指针，鼠标左键点击场景和导航箭头。",
+    "scenario": "在已进入的房间里切换一次视角。"
+  }]
+}

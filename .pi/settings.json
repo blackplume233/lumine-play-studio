@@ -1,0 +1,9 @@
+{
+  "enableSkillCommands": true,
+  "extensions": [
+    "./extensions/memerig/index.ts"
+  ],
+  "prompts": [
+    "./prompts"
+  ]
+}

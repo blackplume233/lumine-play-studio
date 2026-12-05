@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "extension_id": "azur-promilia",
+  "version": "1.0.0",
+  "target_id": "azur-promilia",
+  "label": "蓝色星原：旅谣",
+  "profiles": [{
+    "profile_id": "wegame-cn",
+    "label": "WeGame 国服",
+    "executable": "AzurPromilia.exe",
+    "pi_prompt": "先确认游戏处于可操作场景，资源更新或登录时请玩家处理。观察任务列表，完成一项日常，画面出现 Boss 名称或血条时交给玩家。",
+    "lumine_prompt": "Game: Azur Promilia. Use the player's in-game key bindings. Default movement uses W/A/S/D and the mouse controls the camera. Do not click login, purchases or update dialogs.",
+    "controls": "W/A/S/D 移动，鼠标控制视角，交互键以画面提示为准。",
+    "scenario": "查看并完成一项日常，遇到 Boss 时请求接管。"
+  }]
+}

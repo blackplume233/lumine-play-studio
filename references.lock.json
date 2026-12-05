@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "description": "Pinned upstream code, model checkpoint, runtime and design references for Lumine Play Studio.",
+  "upstreams": {
+    "lumine2": {
+      "repo": "https://github.com/LumineResearch/Lumine2.git",
+      "commit": "149cc3e",
+      "license": "Apache-2.0",
+      "default_local_dir": "../Lumine2",
+      "purpose": "Official Lumine 2 SASH serving stack (WSL2 CUDA) and game prompt reference."
+    },
+    "lumine2_model": {
+      "repo": "https://huggingface.co/LumineResearch/Lumine2",
+      "revision": "64536d015fde3c5b519b05b314ada4c64beb646f",
+      "default_local_dir": "../Lumine2-model",
+      "checksums_manifest": "models/lumine2-checksums.sha256.json",
+      "approx_weight_gib": 17.98,
+      "recommended_vram_gb": {
+        "coexist_with_3d_game_single_gpu": 24,
+        "standalone_or_2d_game": 16
+      }
+    }
+  },
+  "windows_packaging_runtime": {
+    "python_embed_version": "3.13.5",
+    "python_embed_url": "https://www.python.org/ftp/python/3.13.5/python-3.13.5-embed-amd64.zip",
+    "python_embed_local_path": ".local/python-3.13.5-embed-amd64.zip",
+    "node_recommended": "22.17.1",
+    "ffmpeg_source": "https://www.gyan.dev/ffmpeg/builds/"
+  },
+  "frameworks_and_protocols": {
+    "tauri": "https://v2.tauri.app/",
+    "assistant_ui": "https://www.assistant-ui.com/",
+    "ag_ui": "https://github.com/ag-ui-protocol/ag-ui",
+    "pi_sdk": "https://github.com/earendil-works/pi",
+    "mcp_sdk": "https://github.com/modelcontextprotocol/typescript-sdk",
+    "affect_ui": "https://affectui.com/",
+    "apple_design_skill": "https://github.com/dickwu/apple-design-skill"
+  }
+}

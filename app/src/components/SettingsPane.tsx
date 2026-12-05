@@ -1,0 +1,945 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useConnection, useControlClient, useNotify, useStudioState } from '../lib/use-control';
+import { Icon } from '../lib/icons';
+import type { ModelLaunchOptions, PlannerCatalogModel, SavedModelEntry } from '../lib/types';
+
+interface RunResult {
+  label: string;
+  ok: boolean;
+  at: number;
+  data?: unknown;
+  error?: string;
+}
+
+interface LaunchPreset {
+  id: string;
+  label: string;
+  hint: string;
+  options: Partial<ModelLaunchOptions>;
+}
+
+const LAUNCH_PRESETS: LaunchPreset[] = [
+  {
+    id: 'rtx5080-coexist',
+    label: 'RTX 5080 共存',
+    hint: '32K · FP8 · 60帧',
+    options: {
+      mode: 'reasoning',
+      max_len: 32768,
+      kv_cache_dtype: 'fp8',
+      action_window_frames: 60,
+      reasoning_history_rounds: 8,
+      force_thinking_steps: 60,
+      reasoning_temperature: 1.0,
+      reasoning_top_p: 0.95,
+      action_temperature: 1.0,
+      action_top_p: 0.99,
+    },
+  },
+  {
+    id: 'full-128k',
+    label: '满血 128K',
+    hint: '128K · FP8 · 120帧',
+    options: {
+      mode: 'reasoning',
+      max_len: 131072,
+      kv_cache_dtype: 'fp8',
+      action_window_frames: 120,
+      reasoning_history_rounds: 15,
+      force_thinking_steps: 120,
+      reasoning_temperature: 1.0,
+      reasoning_top_p: 0.95,
+      action_temperature: 1.0,
+      action_top_p: 0.99,
+    },
+  },
+  {
+    id: 'instant-fast',
+    label: 'Instant 极速',
+    hint: '64K · FP8 · 纯动作',
+    options: {
+      mode: 'instant',
+      max_len: 65536,
+      kv_cache_dtype: 'fp8',
+      action_window_frames: 90,
+      action_temperature: 1.0,
+      action_top_p: 0.99,
+    },
+  },
+];
+
+function pretty(value: unknown): string {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function matchPreset(options: ModelLaunchOptions): string | null {
+  for (const preset of LAUNCH_PRESETS) {
+    const matches = Object.entries(preset.options).every(([key, expected]) => {
+      return options[key as keyof ModelLaunchOptions] === expected;
+    });
+    if (matches) return preset.id;
+  }
+  return null;
+}
+
+function summarizeLaunchArgs(options: ModelLaunchOptions): string {
+  const parts = [
+    `PORT=${options.port}`,
+    `MAX_LEN=${options.max_len}`,
+    `KV_CACHE_DTYPE=${options.kv_cache_dtype}`,
+    options.mode === 'instant' ? '--no-reasoning' : '--reasoning',
+    `--action-window-frames ${options.action_window_frames}`,
+  ];
+  if (options.mode === 'reasoning') {
+    parts.push(
+      `--reasoning-history-rounds ${options.reasoning_history_rounds}`,
+      `--force-thinking-steps ${options.force_thinking_steps}`,
+      `--reasoning-temperature ${options.reasoning_temperature}`,
+      `--reasoning-top-p ${options.reasoning_top_p}`,
+    );
+  }
+  parts.push(
+    `--action-temperature ${options.action_temperature}`,
+    `--action-top-p ${options.action_top_p}`,
+    `--idle-reset-secs ${options.idle_reset_secs}`,
+  );
+  return parts.join(' ');
+}
+
+function runtimeBadge(state: string): { text: string; tone: 'green' | 'amber' | 'red' | 'grey' } {
+  switch (state) {
+    case 'running': return { text: '托管运行中', tone: 'green' };
+    case 'stopped': return { text: '已停止', tone: 'grey' };
+    case 'exited': return { text: '已退出', tone: 'amber' };
+    case 'failed': return { text: '启动失败', tone: 'red' };
+    default: return { text: '未托管启动', tone: 'grey' };
+  }
+}
+
+function basenameOf(path: string): string {
+  const normalized = path.replace(/[\\/]+$/, '');
+  const parts = normalized.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+export function SettingsPane() {
+  const client = useControlClient();
+  const notify = useNotify();
+  const connection = useConnection();
+  const target = useStudioState((state) => state.target);
+  const session = useStudioState((state) => state.session_id);
+  const preset = useStudioState((state) => state.preset);
+  const autonomy = useStudioState((state) => state.autonomy);
+  const allowExternal = useStudioState((state) => state.allow_external ?? false);
+  const modelConfig = useStudioState((state) => state.model_config);
+  const modelRuntime = useStudioState((state) => state.model_runtime);
+  const plannerState = useStudioState((state) => state.planner);
+
+  const [endpoint, setEndpoint] = useState(modelConfig.endpoint);
+  const [modelDir, setModelDir] = useState(modelConfig.active_model_dir);
+  const [savedModels, setSavedModels] = useState<SavedModelEntry[]>(modelConfig.saved_models);
+  const [launchOptions, setLaunchOptions] = useState<ModelLaunchOptions>(modelConfig.launch_options);
+  const [newModelLabel, setNewModelLabel] = useState('');
+  const [newModelPath, setNewModelPath] = useState('');
+  const [addingModel, setAddingModel] = useState(false);
+
+  const [manifest, setManifest] = useState('');
+  const [shard, setShard] = useState('');
+
+  const [provider, setProvider] = useState(plannerState.provider);
+  const [model, setModel] = useState(plannerState.model);
+  const [plannerModels, setPlannerModels] = useState<PlannerCatalogModel[]>([]);
+  const [loadingPlannerModels, setLoadingPlannerModels] = useState(false);
+
+  const [busy, setBusy] = useState<string | null>(null);
+  const [result, setResult] = useState<RunResult | null>(null);
+  const hydratedModelRef = useRef(false);
+  const hydratedPlannerRef = useRef(false);
+  const connected = connection === 'online';
+
+  // Sync persisted server config on initial connect or external change
+  useEffect(() => {
+    if (!connected) return;
+    if (!hydratedModelRef.current || (!modelDir && modelConfig.active_model_dir)) {
+      setModelDir(modelConfig.active_model_dir);
+      setEndpoint(modelConfig.endpoint);
+      setLaunchOptions(modelConfig.launch_options);
+      hydratedModelRef.current = true;
+    }
+    setSavedModels(modelConfig.saved_models);
+  }, [connected, modelConfig]);
+
+  useEffect(() => {
+    if (!connected) return;
+    if (!hydratedPlannerRef.current || (!provider && !model && (plannerState.provider || plannerState.model))) {
+      setProvider(plannerState.provider);
+      setModel(plannerState.model);
+      hydratedPlannerRef.current = true;
+    }
+  }, [connected, plannerState.provider, plannerState.model]);
+
+  const loadPlannerCatalog = async (silent = false) => {
+    if (!connected) return;
+    setLoadingPlannerModels(true);
+    try {
+      const response = await client.rpc<{ models?: PlannerCatalogModel[] }>('planner_models', {}, { timeoutMs: 20_000 });
+      setPlannerModels(Array.isArray(response?.models) ? response.models : []);
+    } catch (error) {
+      if (!silent) notify(error instanceof Error ? error.message : '读取 Pi 模型列表失败', 'error');
+    } finally {
+      setLoadingPlannerModels(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!connected) return;
+    void loadPlannerCatalog(true);
+    void client.rpc('model_job', { action: 'status' }, { timeoutMs: 10_000 }).catch(() => {});
+  }, [connected]);
+
+  // Poll live status/logs while a managed model job is running
+  useEffect(() => {
+    if (!connected || modelRuntime.state !== 'running') return;
+    const timer = window.setInterval(() => {
+      void client.rpc('model_job', { action: 'status' }, { timeoutMs: 10_000 }).catch(() => {});
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [connected, modelRuntime.state, client]);
+
+  const activePresetId = useMemo(() => matchPreset(launchOptions), [launchOptions]);
+  const launchSummary = useMemo(() => summarizeLaunchArgs(launchOptions), [launchOptions]);
+  const badge = runtimeBadge(modelRuntime.state);
+  const selectedPlannerKey = provider && model ? `${provider}::${model}` : '';
+
+  const run = async (label: string, operation: string, args: Record<string, unknown>, timeoutMs = 120_000) => {
+    if (!connected) {
+      notify('控制内核未连接。', 'error');
+      return null;
+    }
+    setBusy(label);
+    setResult(null);
+    try {
+      const data = await client.rpc<unknown>(operation, args, { timeoutMs });
+      setResult({ label, ok: true, at: Date.now(), data });
+      notify(`${label}完成。`, 'success');
+      return data;
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      setResult({ label, ok: false, at: Date.now(), error: text });
+      notify(`${label}失败：${text}`, 'error');
+      return null;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const patchLaunch = <K extends keyof ModelLaunchOptions>(key: K, value: ModelLaunchOptions[K]) => {
+    setLaunchOptions((prev) => {
+      const next = { ...prev, [key]: value };
+      if (key === 'port' && typeof value === 'number' && Number.isInteger(value)) {
+        setEndpoint(`http://127.0.0.1:${value}`);
+      }
+      return next;
+    });
+  };
+
+  const applyPreset = (presetItem: LaunchPreset) => {
+    setLaunchOptions((prev) => ({ ...prev, ...presetItem.options }));
+    notify(`已套用「${presetItem.label}」参数档位，点击「保存参数」或「切换/重启」生效。`, 'neutral');
+  };
+
+  const saveModelConfig = async (override?: {
+    active_model_dir?: string;
+    saved_models?: SavedModelEntry[];
+    launch_options?: ModelLaunchOptions;
+    endpoint?: string;
+  }) => {
+    const nextDir = override?.active_model_dir ?? modelDir.trim();
+    const nextSaved = override?.saved_models ?? savedModels;
+    const nextLaunch = override?.launch_options ?? launchOptions;
+    const nextEndpoint = (override?.endpoint ?? endpoint.trim()) || `http://127.0.0.1:${nextLaunch.port}`;
+    await run('保存启动参数与模型目录', 'model_config', {
+      active_model_dir: nextDir,
+      saved_models: nextSaved,
+      launch_options: nextLaunch,
+      endpoint: nextEndpoint,
+    }, 30_000);
+  };
+
+  const addSavedModel = async () => {
+    const trimmedPath = newModelPath.trim();
+    if (!trimmedPath) {
+      notify('请填写本地模型目录路径。', 'error');
+      return;
+    }
+    const label = newModelLabel.trim() || basenameOf(trimmedPath);
+    const exists = savedModels.some((item) => item.path.toLowerCase() === trimmedPath.toLowerCase());
+    const nextList: SavedModelEntry[] = exists
+      ? savedModels.map((item) => (item.path.toLowerCase() === trimmedPath.toLowerCase() ? { ...item, label } : item))
+      : [...savedModels, { id: `model-${Date.now().toString(36)}`, label, path: trimmedPath }];
+    setSavedModels(nextList);
+    setModelDir(trimmedPath);
+    setNewModelLabel('');
+    setNewModelPath('');
+    setAddingModel(false);
+    await saveModelConfig({ active_model_dir: trimmedPath, saved_models: nextList });
+  };
+
+  const removeSavedModel = async (pathToRemove: string) => {
+    const nextList = savedModels.filter((item) => item.path !== pathToRemove);
+    const nextActive = modelDir === pathToRemove ? (nextList[0]?.path ?? '') : modelDir;
+    setSavedModels(nextList);
+    setModelDir(nextActive);
+    await saveModelConfig({ active_model_dir: nextActive, saved_models: nextList });
+  };
+
+  const selectSavedModel = (path: string) => {
+    setModelDir(path);
+  };
+
+  const startOrRestartServer = async (action: 'start' | 'restart', targetDir?: string) => {
+    const resolvedDir = (targetDir ?? modelDir).trim();
+    if (!resolvedDir) {
+      notify('请先选择或填写模型目录。', 'error');
+      return;
+    }
+    setModelDir(resolvedDir);
+    const label = action === 'restart' ? '切换模型并重启 Lumine 2' : '启动 Lumine 2 执行模型';
+    await run(label, 'control_server', {
+      action,
+      model_dir: resolvedDir,
+      launch_options: launchOptions,
+    }, 900_000);
+  };
+
+  const requireDir = (label: string, operation: string, extra: Record<string, unknown> = {}, timeoutMs = 900_000) => {
+    if (!modelDir.trim()) {
+      notify('请先选择或填写模型目录。', 'error');
+      return;
+    }
+    void run(label, operation, { model_dir: modelDir.trim(), ...extra }, timeoutMs);
+  };
+
+  const configurePlanner = async () => {
+    if (!provider.trim() || !model.trim()) {
+      notify('Provider 与 Model 需同时填写。', 'error');
+      return;
+    }
+    await run('切换 Pi 规划模型', 'planner_config', { provider: provider.trim(), model: model.trim() }, 60_000);
+  };
+
+  const toggleExternal = async () => {
+    if (!connected) return;
+    setBusy('external');
+    try {
+      await client.rpc('set_autonomy', { mode: autonomy, allow_external: !allowExternal }, { timeoutMs: 45_000 });
+      notify(!allowExternal ? '已允许外部 CLI/MCP 在委托挡位执行。' : '已关闭外部执行权限。', 'success');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '更新外部执行权限失败', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <section className="pane" aria-label="模型与运行环境">
+      <header className="pane-titlebar">
+        <h2>模型与运行环境</h2>
+        <span className={`pill-tag ${connected ? 'green' : 'red'}`}>{connected ? '控制内核在线' : '未连接'}</span>
+      </header>
+      <div className="pane-body stack">
+        {!connected ? (
+          <div className="notice warn">
+            <Icon name="wifi" size={14} />
+            <span>控制内核离线。桌面端会通过可信 `control_bootstrap` 自动连接；浏览器预览需在地址栏提供控制地址与外部令牌。</span>
+          </div>
+        ) : null}
+
+        {result ? (
+          <div className={`notice ${result.ok ? 'success' : 'error'}`} role="status">
+            <Icon name={result.ok ? 'check' : 'alert'} size={14} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <strong style={{ display: 'block', fontSize: 12 }}>{result.label} · {result.ok ? '成功' : '失败'}</strong>
+              {result.error ? <span>{result.error}</span> : null}
+            </div>
+          </div>
+        ) : null}
+        {result?.data !== undefined ? <pre className="result-block">{pretty(result.data)}</pre> : null}
+
+        {/* ── Lumine 2 执行模型管理 ── */}
+        <article className="box">
+          <div className="box-pad">
+            <div className="box-head">
+              <h3>执行模型 · Lumine 2 (SASH)</h3>
+              <span className={`pill-tag ${badge.tone}`}>{badge.text}</span>
+            </div>
+
+            {/* 已保存本地模型目录 */}
+            <div className="box-head">
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-2)' }}>本地权重目录（可保存多个模型一键切换）</span>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setAddingModel((prev) => !prev)}
+                disabled={!connected}
+              >
+                {addingModel ? '收起' : '+ 添加模型'}
+              </button>
+            </div>
+
+            {savedModels.length > 0 ? (
+              <div className="model-list">
+                {savedModels.map((entry) => {
+                  const isActive = entry.path.toLowerCase() === modelDir.trim().toLowerCase();
+                  const isRunningThis = modelRuntime.state === 'running'
+                    && modelRuntime.model_dir?.toLowerCase() === entry.path.toLowerCase();
+                  return (
+                    <div key={entry.id} className="model-entry" data-active={isActive}>
+                      <div className="grow">
+                        <strong>
+                          {entry.label}
+                          {isRunningThis ? ' · 运行中' : ''}
+                        </strong>
+                        <small title={entry.path}>{entry.path}</small>
+                      </div>
+                      {!isActive ? (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={!connected || busy !== null}
+                          onClick={() => selectSavedModel(entry.path)}
+                        >
+                          选中
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        disabled={!connected || busy !== null}
+                        onClick={() => void startOrRestartServer(modelRuntime.state === 'running' ? 'restart' : 'start', entry.path)}
+                        title={modelRuntime.state === 'running' ? '停止当前并切换到此模型重启' : '使用此模型启动'}
+                      >
+                        <Icon name={modelRuntime.state === 'running' ? 'refresh' : 'play'} size={11} />
+                        {modelRuntime.state === 'running' ? '切换' : '启动'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        disabled={!connected || busy !== null}
+                        onClick={() => void removeSavedModel(entry.path)}
+                        aria-label={`移除 ${entry.label}`}
+                        title="从快捷列表移除（不删除磁盘文件）"
+                      >
+                        <Icon name="trash" size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {addingModel ? (
+              <div className="field-row">
+                <label className="field">
+                  模型别名
+                  <input
+                    value={newModelLabel}
+                    onChange={(event) => setNewModelLabel(event.target.value)}
+                    placeholder="例如：Lumine 2 正式版 / 微调版"
+                    spellCheck={false}
+                  />
+                </label>
+                <label className="field">
+                  权重目录（含 config.json）
+                  <input
+                    value={newModelPath}
+                    onChange={(event) => setNewModelPath(event.target.value)}
+                    placeholder="C:\path\to\Lumine2-model"
+                    spellCheck={false}
+                  />
+                </label>
+                <div className="btn-row" style={{ alignItems: 'flex-end' }}>
+                  <button type="button" className="btn btn-primary" disabled={!connected || busy !== null} onClick={() => void addSavedModel()}>
+                    添加并设为当前
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="field-row">
+              <label className="field">
+                当前模型目录 model_dir
+                <input
+                  value={modelDir}
+                  onChange={(event) => setModelDir(event.target.value)}
+                  placeholder="C:\path\to\Lumine2-model"
+                  spellCheck={false}
+                />
+              </label>
+              <label className="field">
+                本地服务端点
+                <input
+                  value={endpoint}
+                  onChange={(event) => setEndpoint(event.target.value)}
+                  placeholder="http://127.0.0.1:8000"
+                  spellCheck={false}
+                />
+              </label>
+            </div>
+
+            {/* 一键启动档位预设 */}
+            <div style={{ display: 'grid', gap: 5 }}>
+              <div className="box-head">
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-2)' }}>启动档位预设</span>
+                <span className="pill-tag grey">{activePresetId ? LAUNCH_PRESETS.find((p) => p.id === activePresetId)?.label : '自定义参数'}</span>
+              </div>
+              <div className="preset-pills" role="group" aria-label="Lumine 2 启动档位预设">
+                {LAUNCH_PRESETS.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="preset-pill"
+                    aria-pressed={activePresetId === item.id}
+                    onClick={() => applyPreset(item)}
+                  >
+                    <strong>{item.label}</strong>
+                    <small>{item.hint}</small>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 高级启动参数折叠面板 */}
+            <details className="thinking-box">
+              <summary>
+                <Icon name="cpu" size={13} />
+                <span>高级启动参数（显存 / 模式 / 采样 / 端口）</span>
+                <span className="chev">▾</span>
+              </summary>
+              <div className="thinking-body" style={{ whiteSpace: 'normal' }}>
+                <div className="field-grid">
+                  <label className="field">
+                    推理模式
+                    <select
+                      value={launchOptions.mode}
+                      onChange={(event) => patchLaunch('mode', event.target.value === 'instant' ? 'instant' : 'reasoning')}
+                    >
+                      <option value="reasoning">Adaptive Thinking（思考+动作）</option>
+                      <option value="instant">Instant（纯动作极速）</option>
+                    </select>
+                  </label>
+                  <label className="field">
+                    服务端口 PORT
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      step={1}
+                      value={launchOptions.port}
+                      onChange={(event) => {
+                        const n = Number.parseInt(event.target.value, 10);
+                        if (Number.isFinite(n)) patchLaunch('port', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    KV 上下文 MAX_LEN
+                    <input
+                      type="number"
+                      min={8192}
+                      max={131072}
+                      step={4096}
+                      value={launchOptions.max_len}
+                      onChange={(event) => {
+                        const n = Number.parseInt(event.target.value, 10);
+                        if (Number.isFinite(n)) patchLaunch('max_len', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    KV 缓存精度
+                    <select
+                      value={launchOptions.kv_cache_dtype}
+                      onChange={(event) => patchLaunch('kv_cache_dtype', event.target.value === 'bf16' ? 'bf16' : 'fp8')}
+                    >
+                      <option value="fp8">fp8（省显存推荐）</option>
+                      <option value="bf16">bf16（双倍显存）</option>
+                    </select>
+                  </label>
+                  <label className="field">
+                    动作窗口帧数
+                    <input
+                      type="number"
+                      min={15}
+                      max={300}
+                      step={5}
+                      value={launchOptions.action_window_frames}
+                      onChange={(event) => {
+                        const n = Number.parseInt(event.target.value, 10);
+                        if (Number.isFinite(n)) patchLaunch('action_window_frames', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    空闲重置秒数
+                    <input
+                      type="number"
+                      min={30}
+                      max={86400}
+                      step={60}
+                      value={launchOptions.idle_reset_secs}
+                      onChange={(event) => {
+                        const n = Number.parseInt(event.target.value, 10);
+                        if (Number.isFinite(n)) patchLaunch('idle_reset_secs', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    思考历史轮数
+                    <input
+                      type="number"
+                      min={0}
+                      max={64}
+                      step={1}
+                      disabled={launchOptions.mode === 'instant'}
+                      value={launchOptions.reasoning_history_rounds}
+                      onChange={(event) => {
+                        const n = Number.parseInt(event.target.value, 10);
+                        if (Number.isFinite(n)) patchLaunch('reasoning_history_rounds', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    强制思考步数（-1 关）
+                    <input
+                      type="number"
+                      min={-1}
+                      max={600}
+                      step={10}
+                      disabled={launchOptions.mode === 'instant'}
+                      value={launchOptions.force_thinking_steps}
+                      onChange={(event) => {
+                        const n = Number.parseInt(event.target.value, 10);
+                        if (Number.isFinite(n)) patchLaunch('force_thinking_steps', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    思考温度
+                    <input
+                      type="number"
+                      min={0.05}
+                      max={2.0}
+                      step={0.05}
+                      disabled={launchOptions.mode === 'instant'}
+                      value={launchOptions.reasoning_temperature}
+                      onChange={(event) => {
+                        const n = Number.parseFloat(event.target.value);
+                        if (Number.isFinite(n)) patchLaunch('reasoning_temperature', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    思考 top-p
+                    <input
+                      type="number"
+                      min={0.05}
+                      max={1.0}
+                      step={0.01}
+                      disabled={launchOptions.mode === 'instant'}
+                      value={launchOptions.reasoning_top_p}
+                      onChange={(event) => {
+                        const n = Number.parseFloat(event.target.value);
+                        if (Number.isFinite(n)) patchLaunch('reasoning_top_p', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    动作温度
+                    <input
+                      type="number"
+                      min={0.05}
+                      max={2.0}
+                      step={0.05}
+                      value={launchOptions.action_temperature}
+                      onChange={(event) => {
+                        const n = Number.parseFloat(event.target.value);
+                        if (Number.isFinite(n)) patchLaunch('action_temperature', n);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    动作 top-p
+                    <input
+                      type="number"
+                      min={0.05}
+                      max={1.0}
+                      step={0.01}
+                      value={launchOptions.action_top_p}
+                      onChange={(event) => {
+                        const n = Number.parseFloat(event.target.value);
+                        if (Number.isFinite(n)) patchLaunch('action_top_p', n);
+                      }}
+                    />
+                  </label>
+                </div>
+                <div className="param-preview" aria-label="生效启动参数预览">
+                  {launchSummary}
+                </div>
+              </div>
+            </details>
+
+            {/* 主启停与诊断控制 */}
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!connected || busy !== null || !modelDir.trim()}
+                onClick={() => void startOrRestartServer(modelRuntime.state === 'running' ? 'restart' : 'start')}
+              >
+                <Icon name={modelRuntime.state === 'running' ? 'refresh' : 'play'} size={13} />
+                {modelRuntime.state === 'running' ? '应用并重启' : '启动模型'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!connected || busy !== null}
+                onClick={() => void run('停止执行模型', 'control_server', { action: 'stop' }, 60_000)}
+              >
+                <Icon name="stop" size={13} /> 停止
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!connected || busy !== null}
+                onClick={() => void saveModelConfig()}
+              >
+                <Icon name="check" size={13} /> 保存参数
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!connected || busy !== null}
+                onClick={() => void run('健康检查', 'model_health', endpoint.trim() ? { endpoint: endpoint.trim() } : {}, 15_000)}
+              >
+                <Icon name="wifi" size={13} /> 健康检查
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!connected || busy !== null}
+                onClick={() => void run('模型状态', 'model_job', { action: 'status' }, 20_000)}
+              >
+                <Icon name="list" size={13} /> 状态
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!connected || busy !== null || !session}
+                onClick={() => void run('首帧测试', 'test_single_frame', { session_id: session }, 120_000)}
+                title="需要已附加游戏会话"
+              >
+                <Icon name="flask" size={13} /> 首帧测试
+              </button>
+            </div>
+
+            {modelRuntime.log_tail && modelRuntime.log_tail.length > 0 ? (
+              <div style={{ display: 'grid', gap: 4 }}>
+                <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+                  托管进程实时日志（{modelRuntime.phase ?? 'start'} · {modelRuntime.endpoint ?? endpoint}）
+                </span>
+                <pre className="log-tail">{modelRuntime.log_tail.join('\n')}</pre>
+              </div>
+            ) : null}
+
+            {/* 权重校验 / 修复 / 环境安装折叠区 */}
+            <details className="thinking-box">
+              <summary>
+                <Icon name="wrench" size={13} />
+                <span>权重校验、坏片修复与 WSL 环境安装</span>
+                <span className="chev">▾</span>
+              </summary>
+              <div className="thinking-body" style={{ whiteSpace: 'normal' }}>
+                <div className="field-row">
+                  <label className="field">
+                    校验清单（可选）
+                    <input
+                      value={manifest}
+                      onChange={(event) => setManifest(event.target.value)}
+                      placeholder="models\lumine2-checksums.sha256.json"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="field">
+                    修复分片（可选）
+                    <input
+                      value={shard}
+                      onChange={(event) => setShard(event.target.value)}
+                      placeholder="model-00001-of-00004.safetensors"
+                      spellCheck={false}
+                    />
+                  </label>
+                </div>
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!connected || busy !== null || !modelDir.trim()}
+                    onClick={() => requireDir('分片校验', 'verify_shards', {
+                      ...(manifest.trim() ? { manifest: manifest.trim() } : {}),
+                    })}
+                  >
+                    <Icon name="shield" size={13} /> 校验分片
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!connected || busy !== null || !modelDir.trim()}
+                    onClick={() => requireDir('坏片修复', 'repair_shard', {
+                      ...(manifest.trim() ? { manifest: manifest.trim() } : {}),
+                      ...(shard.trim() ? { shard: shard.trim() } : {}),
+                    })}
+                  >
+                    <Icon name="wrench" size={13} /> 修复坏片
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!connected || busy !== null || !modelDir.trim()}
+                    onClick={() => requireDir('安装 WSL 运行环境', 'model_job', { action: 'install' })}
+                  >
+                    <Icon name="download" size={13} /> 安装环境
+                  </button>
+                </div>
+              </div>
+            </details>
+
+            {busy ? <div className="notice info"><Icon name="clock" size={14} /><span>{busy}…真实操作可能持续数分钟，请保持窗口开启。</span></div> : null}
+            <p className="muted" style={{ fontSize: 11 }}>
+              启动参数会持久化保存在本机配置中，CLI / MCP 与工作台共享同一套配置；停止与重启仅作用于工作台托管的 WSL 进程。
+            </p>
+          </div>
+        </article>
+
+        {/* ── Pi 规划模型管理 ── */}
+        <article className="box">
+          <div className="box-pad">
+            <div className="box-head">
+              <h3>规划模型 · Pi SDK</h3>
+              <span className={`pill-tag ${plannerState.provider && plannerState.model ? 'blue' : 'grey'}`}>
+                {plannerState.provider && plannerState.model ? `${plannerState.provider}/${plannerState.model}` : '使用 Pi 默认'}
+              </span>
+            </div>
+
+            <div className="field">
+              <div className="box-head">
+                <span>从本机 Pi 已认证模型一键选择</span>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={!connected || loadingPlannerModels}
+                  onClick={() => void loadPlannerCatalog(false)}
+                >
+                  <Icon name="refresh" size={11} className={loadingPlannerModels ? 'spin' : undefined} />
+                  {loadingPlannerModels ? '读取中' : '刷新列表'}
+                </button>
+              </div>
+              <select
+                value={selectedPlannerKey}
+                disabled={!connected || plannerModels.length === 0}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (!value) return;
+                  const [nextProvider, nextModel] = value.split('::');
+                  if (nextProvider && nextModel) {
+                    setProvider(nextProvider);
+                    setModel(nextModel);
+                  }
+                }}
+              >
+                <option value="">
+                  {plannerModels.length
+                    ? `选择可用模型（已发现 ${plannerModels.length} 个）`
+                    : '未发现已认证模型（可在下方手动填写）'}
+                </option>
+                {plannerModels.map((item) => (
+                  <option key={`${item.provider}::${item.id}`} value={`${item.provider}::${item.id}`}>
+                    {item.provider} / {item.name || item.id} · {item.image ? '视觉 ✓' : '仅文本'}{item.thinking ? ' · 思考' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field-row">
+              <label className="field">
+                Provider
+                <input
+                  value={provider}
+                  onChange={(event) => setProvider(event.target.value)}
+                  placeholder="例如：anthropic / openai / deepseek"
+                  spellCheck={false}
+                />
+              </label>
+              <label className="field">
+                Model
+                <input
+                  value={model}
+                  onChange={(event) => setModel(event.target.value)}
+                  placeholder="例如：claude-sonnet-4-5"
+                  spellCheck={false}
+                />
+              </label>
+            </div>
+            <div className="btn-row">
+              <button type="button" className="btn btn-primary" disabled={!connected || busy !== null} onClick={() => void configurePlanner()}>
+                <Icon name="check" size={13} /> 保存并切换规划模型
+              </button>
+            </div>
+            <p className="muted" style={{ fontSize: 11 }}>
+              观察游戏画面需要支持视觉（image）的规划模型；API 凭据仅保存在本机 Pi 配置中，绝不写入会话日志、审计或界面。
+            </p>
+          </div>
+        </article>
+
+        {/* ── 安全边界 ── */}
+        <article className="box">
+          <div className="box-pad">
+            <div className="box-head">
+              <h3>安全边界</h3>
+              <span className="pill-tag amber">可信 UI</span>
+            </div>
+            <div className="toggle-row">
+              <div>
+                <strong style={{ fontSize: 12 }}>允许外部 CLI / MCP 执行</strong>
+                <p className="muted" style={{ fontSize: 11 }}>仅在委托挡位生效；默认关闭。外部调用永远不能自行授予输入权。</p>
+              </div>
+              <button
+                type="button"
+                className="switch"
+                role="switch"
+                aria-checked={allowExternal}
+                aria-label="允许外部 CLI 或 MCP 执行"
+                disabled={!connected || busy !== null}
+                onClick={() => void toggleExternal()}
+              >
+                <span />
+              </button>
+            </div>
+            <div className="kv-list">
+              <div className="kv-tile"><small>当前自主权</small><strong>{autonomy}</strong></div>
+              <div className="kv-tile"><small>已绑定窗口</small><strong>{target ? target.title : '无'}</strong></div>
+              <div className="kv-tile"><small>会话</small><strong>{session ? session.slice(0, 12) : '无'}</strong></div>
+              <div className="kv-tile"><small>预设</small><strong>{preset ? `${preset.extension_id}/${preset.profile_id}` : '无'}</strong></div>
+            </div>
+            <p className="muted" style={{ fontSize: 11 }}>审批门禁、自主权切换和外部执行开关仅由可信桌面工作台提交；浏览器预览只读取状态并呈现错误。</p>
+          </div>
+        </article>
+      </div>
+    </section>
+  );
+}

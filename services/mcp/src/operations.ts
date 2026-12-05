@@ -1,0 +1,310 @@
+import { z } from "zod";
+import type { AnySchema } from "@modelcontextprotocol/sdk/server/zod-compat.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+
+export interface ToolDefinition {
+  name: string;
+  operation: string;
+  title: string;
+  description: string;
+  schema: Record<string, AnySchema>;
+  annotations: ToolAnnotations;
+}
+
+const extensionId = z.string().min(1).max(64).describe("轻量扩展标识，例如 azur-promilia");
+const profileId = z.string().min(1).max(64).describe("扩展内的游戏预设标识");
+const sessionId = z.string().regex(/^[a-f0-9]{32}$/i).optional()
+  .describe("会话标识（32 位十六进制）；省略时使用当前附加会话");
+const modelDir = z.string().min(1).max(4096).describe("模型目录的绝对路径");
+const manifest = z.string().min(1).max(4096).optional()
+  .describe("可选的分片校验清单路径；省略时使用随产品附带的清单");
+const runId = z.string().min(1).max(150).optional().describe("Pi 规划运行标识；省略时使用当前运行");
+const reason = z.string().min(1).max(500).optional().describe("交接或停止原因，会写入会话审计");
+
+const launchOptionsSchema = z.object({
+  mode: z.enum(["reasoning", "instant"]).optional().describe("启动模式：reasoning（自适应思考）或 instant（纯动作极速）"),
+  port: z.coerce.number().int().min(1024).max(65535).optional().describe("本地服务端口，默认 8000"),
+  max_len: z.coerce.number().int().min(8192).max(131072).optional().describe("KV 缓存最大上下文长度（tokens）"),
+  kv_cache_dtype: z.enum(["fp8", "bf16"]).optional().describe("KV 缓存精度：fp8 或 bf16"),
+  action_window_frames: z.coerce.number().int().min(15).max(300).optional().describe("动作窗口保留帧数"),
+  reasoning_history_rounds: z.coerce.number().int().min(0).max(64).optional().describe("思考前缀保留轮数"),
+  force_thinking_steps: z.coerce.number().int().min(-1).max(600).optional().describe("强制思考间隔步数（<=0 禁用）"),
+  reasoning_temperature: z.coerce.number().min(0.05).max(2.0).optional().describe("思考采样温度"),
+  reasoning_top_p: z.coerce.number().min(0.05).max(1.0).optional().describe("思考 top-p"),
+  action_temperature: z.coerce.number().min(0.05).max(2.0).optional().describe("动作采样温度"),
+  action_top_p: z.coerce.number().min(0.05).max(1.0).optional().describe("动作 top-p"),
+  idle_reset_secs: z.coerce.number().int().min(30).max(86400).optional().describe("空闲重置秒数"),
+}).optional().describe("Lumine 2 服务端启动参数");
+
+const savedModelSchema = z.object({
+  id: z.string().min(1).max(64).optional(),
+  label: z.string().min(1).max(80).optional(),
+  path: z.string().min(1).max(4096),
+});
+
+const READ_ONLY: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const MUTATING: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: true,
+};
+
+/**
+ * The 20 official MCP tools plus session_replay. Operation names are sent to
+ * Control verbatim; Control re-validates every field independently.
+ */
+export const TOOL_DEFINITIONS: ToolDefinition[] = [
+  {
+    name: "list_windows",
+    operation: "list_windows",
+    title: "列出游戏窗口",
+    description: "扫描已安装预设对应的游戏窗口，返回 PID、启动时间、HWND 与标题。省略预设时返回全部预设的扫描结果；多候选窗口由调用方确认。",
+    schema: {
+      extension_id: extensionId.optional(),
+      profile_id: profileId.optional(),
+    },
+    annotations: { ...READ_ONLY, openWorldHint: true },
+  },
+  {
+    name: "attach_window",
+    operation: "attach_window",
+    title: "附加游戏窗口",
+    description: "把指定游戏窗口绑定到当前会话。必须同时提供扩展与预设标识以及匹配的 HWND；切换目标会作废旧授权与推理历史。",
+    schema: {
+      extension_id: extensionId,
+      profile_id: profileId,
+      hwnd: z.coerce.number().int().positive().describe("目标窗口句柄"),
+    },
+    annotations: { ...MUTATING, idempotentHint: true },
+  },
+  {
+    name: "launch_game",
+    operation: "launch_game",
+    title: "启动游戏",
+    description: "按预设启动游戏。Steam 预设使用 steam_app_id；否则必须提供与预设可执行文件匹配的本地路径。启动后仍需附加窗口并等待玩家授权。",
+    schema: {
+      extension_id: extensionId,
+      profile_id: profileId,
+      path: z.string().min(1).max(4096).optional().describe("游戏可执行文件绝对路径；Steam 预设无需提供"),
+    },
+    annotations: { ...MUTATING, openWorldHint: true },
+  },
+  {
+    name: "list_presets",
+    operation: "list_presets",
+    title: "列出预设库",
+    description: "返回内置与已导入的轻量扩展、游戏预设及校验错误。只读，不改变当前选择。",
+    schema: {},
+    annotations: READ_ONLY,
+  },
+  {
+    name: "import_extension",
+    operation: "import_extension",
+    title: "导入轻量扩展",
+    description: "导入经过同一校验器的声明式扩展 JSON。版本冲突、标识不匹配或内容变化都会被拒绝，无需重新构建应用。",
+    schema: {
+      path: z.string().min(1).max(4096).describe("扩展 JSON 文件路径"),
+    },
+    annotations: { ...MUTATING, idempotentHint: true },
+  },
+  {
+    name: "select_preset",
+    operation: "select_preset",
+    title: "选择游戏预设",
+    description: "为当前会话锁定扩展与预设。切换会立即撤销旧授权、拒绝迟到推理，并要求玩家重新授权。",
+    schema: {
+      extension_id: extensionId,
+      profile_id: profileId,
+    },
+    annotations: { ...MUTATING, idempotentHint: true },
+  },
+  {
+    name: "model_health",
+    operation: "model_health",
+    title: "检查 Lumine 2 健康",
+    description: "查询本机 Lumine 2 推理服务的 /health，可指定回环 HTTP 端点；非回环地址会被拒绝。",
+    schema: {
+      endpoint: z.string().min(1).max(4096).optional().describe("回环 HTTP 端点，例如 http://127.0.0.1:8000"),
+    },
+    annotations: { ...READ_ONLY, openWorldHint: true },
+  },
+  {
+    name: "verify_shards",
+    operation: "verify_shards",
+    title: "校验模型分片",
+    description: "对模型目录的全部分片计算 SHA-256，并返回每个分片的真实校验结果与耗时。只读。",
+    schema: {
+      model_dir: modelDir,
+      manifest,
+    },
+    annotations: READ_ONLY,
+  },
+  {
+    name: "repair_shard",
+    operation: "repair_shard",
+    title: "修复模型分片",
+    description: "仅修复校验清单中不匹配的分片，下载后再次校验 SHA-256。停止仅作用于本产品托管的模型服务。",
+    schema: {
+      model_dir: modelDir,
+      manifest,
+      shard: z.string().min(1).max(100).optional().describe("可选：只修复指定分片；省略时修复全部不匹配分片"),
+    },
+    annotations: { ...MUTATING, destructiveHint: true },
+  },
+  {
+    name: "control_server",
+    operation: "control_server",
+    title: "启停或切换模型服务",
+    description: "启动、停止或切换重启仅由本产品托管的 Lumine 2 WSL 服务。支持传入模型目录与启动参数（未提供时沿用已保存配置）；外部服务不会被停止。",
+    schema: {
+      action: z.enum(["start", "stop", "restart"]).describe("start 启动，stop 停止，restart 切换并重启"),
+      model_dir: z.string().min(1).max(4096).optional().describe("启动或切换时的模型目录（省略时使用已保存默认目录）"),
+      launch_options: launchOptionsSchema,
+    },
+    annotations: { ...MUTATING, destructiveHint: true, openWorldHint: true },
+  },
+  {
+    name: "model_config",
+    operation: "model_config",
+    title: "读写执行模型配置",
+    description: "读取或更新持久化保存的 Lumine 2 默认模型目录、模型列表、回环端点与启动参数。不传参数时仅读取当前配置。",
+    schema: {
+      active_model_dir: z.string().max(4096).optional().describe("当前选中的模型目录"),
+      saved_models: z.array(savedModelSchema).max(24).optional().describe("已保存的本地模型目录列表"),
+      endpoint: z.string().min(1).max(4096).optional().describe("本地回环 HTTP 端点"),
+      launch_options: launchOptionsSchema,
+    },
+    annotations: { ...MUTATING, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "list_planner_models",
+    operation: "planner_models",
+    title: "列出可用 Pi 规划模型",
+    description: "返回本机 Pi SDK 已认证可用的模型目录（含视觉与思考能力标记）与当前配置。只读，不含任何凭据。",
+    schema: {},
+    annotations: READ_ONLY,
+  },
+  {
+    name: "test_single_frame",
+    operation: "test_single_frame",
+    title: "单帧推理测试",
+    description: "用当前附加窗口的最新画面调用一次真实 Lumine 2 推理，记录请求、原始输出与耗时。仅诊断，不发送键鼠。",
+    schema: {
+      session_id: sessionId,
+    },
+    annotations: { ...MUTATING, openWorldHint: true },
+  },
+  {
+    name: "observe_game",
+    operation: "observe_game",
+    title: "观察游戏画面",
+    description: "返回当前会话最新的游戏画面、单调时间与画面引用。只读；观察后才能据新画面判断进展。",
+    schema: {
+      session_id: sessionId,
+    },
+    annotations: READ_ONLY,
+  },
+  {
+    name: "execute_subgoal",
+    operation: "execute_subgoal",
+    title: "执行短时子目标",
+    description: "提交一段不超过 2000 字的短时指令，由 Lumine 2 生成并发送动作。外部调用方不能自行授权：必须已有玩家在可信 UI 授予的每局输入权限，否则被明确拒绝并保持零键鼠。每批后必须重新观察。",
+    schema: {
+      instruction: z.string().min(1).max(2000).describe("短时、可验证的指令"),
+      session_id: sessionId,
+    },
+    annotations: { ...MUTATING, destructiveHint: true, idempotentHint: false },
+  },
+  {
+    name: "stop_execution",
+    operation: "stop_execution",
+    title: "停止并释放输入",
+    description: "撤销当前授权、作废在途请求并释放本产品持有的全部键鼠。记录停止原因。",
+    schema: {
+      session_id: sessionId,
+      reason,
+    },
+    annotations: { ...MUTATING, destructiveHint: true, idempotentHint: true },
+  },
+  {
+    name: "request_handoff",
+    operation: "request_handoff",
+    title: "请求玩家接管",
+    description: "把控制权交还玩家并记录原因，立即释放本产品持有的键鼠。",
+    schema: {
+      session_id: sessionId,
+      reason,
+    },
+    annotations: { ...MUTATING, destructiveHint: true, idempotentHint: true },
+  },
+  {
+    name: "delegate_goal",
+    operation: "delegate_goal",
+    title: "委托内置 Pi",
+    description: "把长时游戏目标委托给内置 Pi 规划器。可省略运行与线程标识，由控制服务创建。",
+    schema: {
+      text: z.string().min(1).max(16000).describe("要委托给内置 Pi 的中文目标"),
+      run_id: runId,
+      thread_id: z.string().min(1).max(150).optional().describe("可选：沿用指定对话线程"),
+    },
+    annotations: { ...MUTATING, openWorldHint: true },
+  },
+  {
+    name: "get_goal_status",
+    operation: "get_goal_status",
+    title: "查询目标状态",
+    description: "读取内置 Pi 当前或指定运行的阶段、最近工具、审批与交接状态。只读。",
+    schema: {
+      run_id: runId,
+    },
+    annotations: READ_ONLY,
+  },
+  {
+    name: "abort_goal",
+    operation: "abort_goal",
+    title: "中止 Pi 目标",
+    description: "中止内置 Pi 当前或指定运行，并作废其迟到工具调用；执行端授权同时撤销。",
+    schema: {
+      run_id: runId,
+    },
+    annotations: { ...MUTATING, destructiveHint: true, idempotentHint: true },
+  },
+  {
+    name: "list_sessions",
+    operation: "list_sessions",
+    title: "列出会话",
+    description: "按最近修改顺序返回本地会话清单，含游戏、预设、目标窗口与结束原因。只读。",
+    schema: {},
+    annotations: READ_ONLY,
+  },
+  {
+    name: "get_decision_evidence",
+    operation: "get_decision_evidence",
+    title: "读取决策证据",
+    description: "返回指定会话与请求的单调时间、输入帧引用、最终提示、原始输出、解析动作、逐切片发送结果与耗时。只读，自动脱敏。",
+    schema: {
+      session_id: z.string().regex(/^[a-f0-9]{32}$/i).describe("会话标识"),
+      request_id: z.string().min(1).max(150).describe("决策请求标识"),
+    },
+    annotations: READ_ONLY,
+  },
+  {
+    name: "session_replay",
+    operation: "session_replay",
+    title: "读取会话回放",
+    description: "返回录音地址、首帧、时长、事件与决策时间索引。只读；媒体地址需要控制服务令牌才能访问。",
+    schema: {
+      session_id: z.string().regex(/^[a-f0-9]{32}$/i).describe("会话标识"),
+    },
+    annotations: READ_ONLY,
+  },
+];
+
+export const TOOL_NAMES = TOOL_DEFINITIONS.map((definition) => definition.name);

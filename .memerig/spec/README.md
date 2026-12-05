@@ -1,0 +1,83 @@
+# Project spec
+
+This directory is the source of truth for how code in this repository is
+written. MemeRig loads files from here into the sub-agents that implement and
+check each task, so what is written here is what gets followed.
+
+## 项目目标入口
+
+- [产品目标](../../goal.md)：产品范围、约束与整体验收依据。
+- [实施计划](../../plan.md)：阶段顺序、依赖与验收证据。
+- 开发前读取以上文档；区分计划要求、文档记载的历史验证与本次实际验证，不把目标描述当作已实现能力。
+- [Windows 运行与会话协议](windows-runtime.md) 记录独立打包、WSL 进程状态、键鼠决策和录像对时。
+
+## 协作约定
+
+- 用户已授权助手根据实际工作范围与复杂度自行判断是否创建 MemeRig 任务，不逐轮询问建任务许可。普通问答和小范围文档修改直接处理；需要跨阶段跟踪的复杂工作由助手判断并创建任务。
+- 用户明确要求本次不创建任务时，遵从该范围；不把“不创建本次任务”扩展成永久禁用任务管理。
+- 目标不明或存在需要用户决定的实质取舍时才提问；可从仓库查明的信息先自行查阅。
+- 此约定记录用户明确表达的协作偏好；工作流模板中重复询问建任务许可的默认提示按此约定执行。
+
+## Desired direction
+
+This default template explicitly adopts the repository-attractor method in
+[../attractor-guide.md](../attractor-guide.md). Use that guide when the project
+has a long-term design direction worth eliciting or recording. The guide is
+self-contained; no platform skill is required. The project-owned result
+belongs at `attractor.md` in this directory; create it only when there is
+meaningful confirmed direction or concrete exploration, never as an empty
+scaffold.
+
+An attractor describes the design the project should move toward. It is not a
+copy of current code, not a replacement for these code contracts, and not a
+required file for ordinary work. If the project later stops adopting this
+method, preserve any user-authored attractor but do not treat its presence as
+activation.
+
+## Suggested layout
+
+```
+.memerig/spec/
+  index.md                      # optional: map of the spec, read first
+  attractor.md                  # optional: project-wide desired direction
+  <package>/<layer>/index.md     # entry point for one package + layer
+  <package>/<layer>/<topic>.md    # one document per convention
+  guides/index.md                # cross-package thinking guides
+```
+
+A single-package repository can drop the `<package>` level
+(`.memerig/spec/backend/…`). The layer names and topic names are yours —
+they only need to match what `task.py add-context` and the sub-agent manifests
+reference.
+
+## What belongs in a layer `index.md`
+
+- A **Pre-Development Checklist** — what to read/decide before writing code.
+- The rules themselves, each as a short actionable statement, with the
+  path of the document that carries the detail.
+- A **Quality Check** — what a reviewer must verify before the task is done.
+
+## How to fill it honestly
+
+1. Import existing convention docs first (`AGENTS.md`, `CLAUDE.md`,
+   `.cursorrules`, `.github/copilot-instructions.md`, `CONTRIBUTING.md`,
+   `.editorconfig`, …).
+2. Analyze the codebase for anything those files miss: find two or three real
+   examples of each pattern and reference real paths.
+3. Document what the code **does now**. These files are current code contracts,
+   not aspirational rules. Sub-agents match the spec, so aspirational rules
+   produce code that looks out of place. Tech debt is documented as-is; fixing
+   it is a separate conversation.
+4. Put desired future properties in `attractor.md` following the guide, not in
+   code-spec rules. Keep confirmed direction, proposals, and open questions
+   distinct. Do not manufacture conventions or an attractor that the user has
+   not endorsed.
+
+## Wiring a spec file into tasks
+
+```
+python ./.memerig/scripts/task.py add-context <task> implement .memerig/spec/<path>.md "<why>"
+python ./.memerig/scripts/task.py add-context <task> check     .memerig/spec/<path>.md "<why>"
+```
+
+Only spec, rule, and research documents belong in those manifests — never code paths. Rule documents are the adopted files under `.memerig/rules/`, not the optional catalog.

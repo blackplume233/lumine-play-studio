@@ -1,0 +1,104 @@
+mod control;
+mod hotkey;
+mod overlay;
+
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{Manager, RunEvent, WindowEvent};
+
+/// Trusted bootstrap for the webview: returns the loopback URL and the external
+/// read token used for `/events` and `/media`. The private UI bearer never
+/// leaves Rust.
+#[tauri::command]
+async fn control_bootstrap(
+    state: tauri::State<'_, Arc<control::ControlState>>,
+) -> Result<control::Bootstrap, String> {
+    let control = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || control.wait_ready(Duration::from_secs(30)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Forward one privileged operation and return the raw Control envelope.
+#[tauri::command]
+async fn control_call(
+    state: tauri::State<'_, Arc<control::ControlState>>,
+    operation: String,
+    args: Option<Value>,
+) -> Result<Value, String> {
+    let control = state.inner().clone();
+    let args = args.unwrap_or_else(|| Value::Object(Default::default()));
+    tauri::async_runtime::spawn_blocking(move || control.call(&operation, args))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn set_window_mode(
+    app: tauri::AppHandle,
+    mode: String,
+    side: Option<String>,
+    target_hwnd: Option<i64>,
+) -> Result<overlay::WindowModeReply, String> {
+    let parsed = overlay::WindowMode::parse(&mode)?;
+    if parsed == overlay::WindowMode::Studio && overlay::current_mode(&app) != parsed {
+        let control = app.state::<Arc<control::ControlState>>().inner().clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || control.focus_pause()).await;
+    }
+    overlay::set_mode(&app, parsed, side.as_deref(), target_hwnd)
+}
+
+/// Interactive overlay focus is only granted after the executor pauses, then
+/// leaving it restores the bound game window when identity/bounds still match.
+#[tauri::command]
+async fn overlay_focus(app: tauri::AppHandle, active: bool) -> Result<(), String> {
+    if active {
+        let control = app.state::<Arc<control::ControlState>>().inner().clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || control.focus_pause()).await;
+    }
+    overlay::set_interactive(&app, active)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let control = match control::resolve_root(&handle) {
+                Ok(root) => control::ControlState::start(handle.clone(), root),
+                Err(error) => control::ControlState::failed(handle.clone(), error),
+            };
+            app.manage(control.clone());
+            hotkey::register(handle.clone(), control);
+            let window = app.get_webview_window("main").ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "主窗口未创建")
+            })?;
+            let overlay = Arc::new(overlay::OverlayState::new());
+            app.manage(overlay.clone());
+            let _ = overlay::apply_initial(&window);
+            overlay::start_monitor(handle, window, overlay);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::Focused(false) = event {
+                overlay::on_blur(window);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            control_bootstrap,
+            control_call,
+            set_window_mode,
+            overlay_focus
+        ])
+        .build(tauri::generate_context!())
+        .expect("Lumine Play Studio 启动失败")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                overlay::restore_on_exit(app);
+                if let Some(control) = app.try_state::<Arc<control::ControlState>>() {
+                    control.inner().clone().shutdown(Duration::from_secs(8));
+                }
+            }
+        });
+}

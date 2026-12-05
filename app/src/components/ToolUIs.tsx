@@ -1,0 +1,265 @@
+import type { ReactNode } from 'react';
+import { makeAssistantToolUI } from '@assistant-ui/react';
+import type { ToolCallMessagePartProps } from '@assistant-ui/react';
+import { useMediaUrl, useStudioState } from '../lib/use-control';
+import { isRecordValue } from '../lib/normalize';
+import { Icon } from '../lib/icons';
+import { ApprovalGate } from './ApprovalGate';
+
+type AnyProps = ToolCallMessagePartProps<Record<string, unknown>, unknown>;
+
+function recordOf(value: unknown): Record<string, unknown> {
+  if (isRecordValue(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (isRecordValue(parsed)) return parsed;
+      if (typeof parsed === 'string') return { message: parsed };
+    } catch {
+      if (value.trim()) return { message: value };
+    }
+  }
+  return {};
+}
+
+function textOf(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) return value.map(textOf).filter(Boolean).join(', ');
+  return '';
+}
+
+function statusOf(props: AnyProps, result: Record<string, unknown>): { label: string; className: string } {
+  if (props.status?.type === 'requires-action') return { label: '待审批', className: 'pill-tag amber' };
+  if (props.status?.type === 'incomplete' || props.isError || result.error) return { label: '✕ 失败', className: 'pill-tag red' };
+  if (props.status?.type === 'running' || result.message && !props.result) return { label: '● 运行中', className: 'pill-tag cyan' };
+  if (props.result !== undefined) return { label: '✓ 已完成', className: 'pill-tag green' };
+  return { label: '等待回报', className: 'pill-tag grey' };
+}
+
+function msOf(record: Record<string, unknown>): string | null {
+  const explicit = Number(record.latency_ms ?? record.latencyMs ?? record.elapsed_ms);
+  if (Number.isFinite(explicit) && explicit > 0) return `${Math.round(explicit)} ms`;
+  const seconds = Number(record.duration);
+  if (Number.isFinite(seconds) && seconds > 0) return `${Math.round(seconds * 1000)} ms`;
+  return null;
+}
+
+function ToolShell({
+  props,
+  result,
+  children,
+  foot,
+  error,
+}: {
+  props: AnyProps;
+  result: Record<string, unknown>;
+  children: ReactNode;
+  foot?: ReactNode;
+  error?: string;
+}) {
+  const status = statusOf(props, result);
+  return (
+    <div className={`tool-card ${error ? 'error' : ''}`}>
+      <div className="tool-head">
+        <span className="tool-name">{props.toolName}</span>
+        <span className={status.className}>{status.label}</span>
+        {msOf(result) ? <span className="tool-meta">{msOf(result)}</span> : null}
+      </div>
+      <div className="tool-body">{children}</div>
+      {foot ? <div className="tool-foot">{foot}</div> : null}
+    </div>
+  );
+}
+
+function Thumb({ url, alt }: { url: string; alt: string }) {
+  return <img className="tool-thumb" src={url} alt={alt} loading="lazy" />;
+}
+
+function ObserveCard(props: AnyProps) {
+  const mediaUrl = useMediaUrl();
+  const result = recordOf(props.result);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const rawUrl = textOf(result.url ?? result.frame_url ?? result.image_url);
+  const imageUrl = rawUrl ? mediaUrl(rawUrl, textOf(result.frame_id ?? result.elapsed)) : '';
+  const frame = textOf(result.frame_id ?? result.frame);
+  const dimensions = [result.width, result.height].every((value) => Number.isFinite(Number(value))) && result.width
+    ? `${result.width}×${result.height}`
+    : '';
+  return (
+    <ToolShell
+      props={props}
+      result={result}
+      error={error}
+      foot={
+        <>
+          <span>{error ? '观察失败' : '建议阶段零键鼠'}</span>
+          {result.elapsed !== undefined ? <span className="mono">会话 {Number(result.elapsed).toFixed(1)}s</span> : null}
+        </>
+      }
+    >
+      {imageUrl ? <Thumb url={imageUrl} alt="游戏窗口采集帧" /> : <span className="muted" style={{ fontSize: 11 }}>无画面</span>}
+      <div className={`tool-detail ${imageUrl ? '' : 'no-thumb'}`} style={imageUrl ? undefined : { gridColumn: '1 / -1' }}>
+        <p>{textOf(result.title) || (error ? '未能获取游戏画面' : '正在观察游戏画面')}</p>
+        <p className="mono sub">
+          {[frame ? `#F-${frame}` : '', dimensions, `键鼠 0`].filter(Boolean).join(' · ') || '等待执行端回报'}
+        </p>
+        {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
+      </div>
+    </ToolShell>
+  );
+}
+
+function ExecuteCard(props: AnyProps) {
+  const approval = useStudioState((state) => state.approval);
+  const args = isRecordValue(props.args) ? props.args : {};
+  const result = recordOf(props.result);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const instruction = textOf(args.instruction) || textOf(result.instruction);
+  const pending = approval && approval.id === props.toolCallId;
+  const slices = Array.isArray(result.slices) ? result.slices.length : 0;
+  const sent = Array.isArray(result.slices)
+    ? result.slices.reduce((count, row) => count + (isRecordValue(row) && row.input_sent ? 1 : 0), 0)
+    : 0;
+  const inputSent = Boolean(result.input_sent);
+  const sash = isRecordValue(result.sash) ? result.sash : null;
+  return (
+    <>
+      <ToolShell
+        props={props}
+        result={result}
+        error={error}
+        foot={
+          <>
+            <span>{inputSent ? `SendInput ${sent}/${slices || 6}` : slices ? `SendInput 0/${slices}` : '尚未发送键鼠'}</span>
+            {textOf(result.request_id) ? <span className="mono">REQ {textOf(result.request_id).slice(0, 8)}</span> : null}
+          </>
+        }
+      >
+        <div className="tool-detail no-thumb" style={{ gridColumn: '1 / -1' }}>
+          <p>{instruction || '短时目标'}</p>
+          <p className="mono sub">
+            {[
+              slices ? `${slices} 个 33ms 切片` : '',
+              sash ? `SASH ${textOf(sash.episode ?? sash.episode_index ?? '') || '—'}` : '',
+              error ? '执行失败' : inputSent ? '键鼠已发送' : '零键鼠',
+            ].filter(Boolean).join(' · ') || '等待执行端回报'}
+          </p>
+          {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
+        </div>
+      </ToolShell>
+      {pending ? <ApprovalGate approval={approval!} /> : null}
+      {!pending && props.status?.type === 'requires-action' && !approval ? (
+        <div className="notice warn" style={{ marginTop: 6 }}>
+          <Icon name="clock" size={14} /> 等待可信工作台处理这次审批。
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+function HandoffCard(props: AnyProps) {
+  const owner = useStudioState((state) => state.owner);
+  const telemetry = useStudioState((state) => state.telemetry);
+  const args = isRecordValue(props.args) ? props.args : {};
+  const result = recordOf(props.result);
+  const reason = textOf(args.reason) || textOf(result.reason) || 'Pi 请求玩家接管';
+  const boss = /boss|首领|血条|警戒/i.test(reason);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const released = Array.isArray(result.released) ? result.released.map(textOf).filter(Boolean) : [];
+  const status = statusOf(props, result);
+  return (
+    <div className={`handoff-relay ${boss ? 'boss' : ''}`} style={{ marginTop: 0 }}>
+      <div className="relay-chain">
+        <span className="relay-node">Pi 规划器</span>
+        <span className="muted">→</span>
+        <span className="relay-node active">{owner === 'player' ? '玩家操作权' : owner === 'agent' ? '助手执行' : '玩家掌控'}</span>
+        <span className="mono muted" style={{ marginLeft: 'auto' }}>{status.label}</span>
+      </div>
+      <div className="relay-meta">
+        <span>原因：{reason}</span>
+        <span>· 残留按键：{released.length ? released.join(', ') : telemetry.keys.length ? telemetry.keys.join(', ') : '0'}</span>
+        <span>· 目标已保留</span>
+        {error ? <span style={{ color: 'var(--red)' }}>· {error}</span> : null}
+      </div>
+    </div>
+  );
+}
+
+function StopCard(props: AnyProps) {
+  const args = isRecordValue(props.args) ? props.args : {};
+  const result = recordOf(props.result);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const reason = textOf(args.reason) || textOf(result.reason) || 'Pi 停止执行';
+  const released = Array.isArray(result.released) ? result.released.map(textOf).filter(Boolean) : [];
+  return (
+    <ToolShell
+      props={props}
+      result={result}
+      error={error}
+      foot={<><span>停止与硬释放不等待 Pi</span>{released.length ? <span className="mono">松开 {released.join(', ')}</span> : null}</>}
+    >
+      <div className="tool-detail no-thumb" style={{ gridColumn: '1 / -1' }}>
+        <p>{reason}</p>
+        <p className="mono sub">{error || (result.granted === false ? '授权已撤销 · 键鼠已释放' : '已请求停止')}</p>
+      </div>
+    </ToolShell>
+  );
+}
+
+function GenericCard(props: AnyProps) {
+  const result = recordOf(props.result);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const args = isRecordValue(props.args) ? props.args : {};
+  const summary = textOf(result.message) || textOf(result.error) || JSON.stringify(result).slice(0, 240);
+  return (
+    <ToolShell
+      props={props}
+      result={result}
+      error={error}
+      foot={<span>{textOf(args.reason) || textOf(args.instruction) || '工具调用'}</span>}
+    >
+      <div className="tool-detail no-thumb" style={{ gridColumn: '1 / -1' }}>
+        <p>{summary || '已完成'}</p>
+        <p className="mono sub">{JSON.stringify(args).slice(0, 200)}</p>
+      </div>
+    </ToolShell>
+  );
+}
+
+const ObserveToolUI = makeAssistantToolUI({
+  toolName: 'observe_game',
+  display: 'standalone',
+  render: (props: AnyProps) => <ObserveCard {...props} />,
+});
+
+const ExecuteToolUI = makeAssistantToolUI({
+  toolName: 'execute_subgoal',
+  display: 'standalone',
+  render: (props: AnyProps) => <ExecuteCard {...props} />,
+});
+
+const StopToolUI = makeAssistantToolUI({
+  toolName: 'stop_execution',
+  display: 'standalone',
+  render: (props: AnyProps) => <StopCard {...props} />,
+});
+
+const HandoffToolUI = makeAssistantToolUI({
+  toolName: 'request_handoff',
+  display: 'standalone',
+  render: (props: AnyProps) => <HandoffCard {...props} />,
+});
+
+export function ToolUIs() {
+  return (
+    <>
+      <ObserveToolUI />
+      <ExecuteToolUI />
+      <StopToolUI />
+      <HandoffToolUI />
+    </>
+  );
+}
+
+export { GenericCard };

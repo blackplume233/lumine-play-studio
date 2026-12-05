@@ -1,0 +1,10 @@
+{
+  "name": "lumine-play-studio-planner",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.17.1" },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "0.74.0",
+    "typebox": "1.4.7"
+  }
+}

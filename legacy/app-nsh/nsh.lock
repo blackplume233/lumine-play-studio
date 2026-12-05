@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "lumine-play-studio-native",
+      "version": "0.1.0",
+      "path": "ext/lumine-play-studio-native",
+      "module": "lumine-play-studio-native"
+    }
+  ]
+}
