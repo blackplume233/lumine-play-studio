@@ -5,6 +5,7 @@ import base64
 import ctypes
 from ctypes import wintypes
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ import win32process
 
 from profiles import Library
 from model_assets import inspect_assets
-from model_runtime import ModelRuntime
+from model_runtime import ModelRuntime, SshTunnel
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("LUMINE_STUDIO_DATA", Path(os.environ["LOCALAPPDATA"]) / "LuminePlayStudio"))
@@ -94,6 +95,45 @@ def windows(profile):
     return matches
 
 
+_BLOCKED_METADATA_HOSTS = {"169.254.169.254", "169.254.170.2", "fd00:ec2::254", "metadata.google.internal"}
+
+
+def validate_endpoint(raw: str):
+    """Validate local loopback, LAN, or remote HTTP(S) model endpoints without SSRF metadata targets."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("服务地址不能为空")
+    parsed = urllib.parse.urlsplit(raw.strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("服务地址只支持 http:// 或 https://")
+    if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("服务地址不能包含内嵌凭据、查询参数或锚点")
+    hostname = parsed.hostname.casefold()
+    if hostname in _BLOCKED_METADATA_HOSTS:
+        raise ValueError("拒绝访问云实例元数据地址")
+    clean_path = parsed.path.rstrip("/")
+    if ".." in clean_path.split("/"):
+        raise ValueError("服务地址路径无效")
+    kind = "remote_https" if parsed.scheme == "https" else "remote_http"
+    if hostname in {"127.0.0.1", "localhost", "::1"}:
+        kind = "loopback"
+    else:
+        try:
+            ip = ipaddress.ip_address(hostname)
+            if ip.is_loopback:
+                kind = "loopback"
+            elif ip.is_link_local:
+                raise ValueError("拒绝访问链路本地地址")
+            elif ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10"):
+                kind = "lan"
+        except ValueError as err:
+            if "拒绝访问" in str(err):
+                raise
+            if hostname.endswith(".local"):
+                kind = "lan"
+    normalized = f"{parsed.scheme}://{parsed.netloc}{clean_path}"
+    return normalized, kind
+
+
 def ffmpeg_command():
     bundled = ROOT / "runtime" / "ffmpeg.exe"
     return str(bundled) if bundled.is_file() else "ffmpeg"
@@ -119,6 +159,8 @@ class Studio:
         self.grant = None
         self.closed = threading.Event()
         self.endpoint = "http://127.0.0.1:8000"
+        self.endpoint_kind = "loopback"
+        self.api_token = ""
         self.latest = None
         self.duration = 0
         self.frame_count = 0
@@ -131,6 +173,7 @@ class Studio:
         self.sash = None
         self.sash_signature = None
         self.runtime = ModelRuntime(DATA / "model-jobs", CLIENT.parent)
+        self.tunnel = SshTunnel(DATA / "model-jobs")
         threading.Thread(target=self.monitor, daemon=True).start()
         threading.Thread(target=self.sash_loop, daemon=True).start()
 
@@ -318,9 +361,35 @@ class Studio:
             self.refresh_sash(endpoint)
 
     def api(self, path, payload=None, timeout=75):
-        request = urllib.request.Request(self.endpoint + path, data=None if payload is None else json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
-        with DIRECT.open(request, timeout=timeout) as response:
+        headers = {"Content-Type": "application/json"}
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+        request = urllib.request.Request(
+            self.endpoint + path,
+            data=None if payload is None else json.dumps(payload).encode(),
+            headers=headers,
+        )
+        opener = DIRECT if self.endpoint_kind in {"loopback", "lan"} else urllib.request.build_opener()
+        with opener.open(request, timeout=timeout) as response:
             return json.load(response)
+
+    def apply_endpoint(self, raw_endpoint, api_token=None):
+        next_endpoint, next_kind = validate_endpoint(raw_endpoint)
+        with self.lock:
+            changed = next_endpoint != self.endpoint or (api_token is not None and api_token != self.api_token)
+            if changed:
+                if self.inflight:
+                    raise ValueError("请等待在途推理完成")
+                if next_endpoint != self.endpoint:
+                    self.revoke("更换模型服务")
+                    self.model_generation = None
+                    self.sash = None
+                    self.sash_signature = None
+                self.endpoint = next_endpoint
+                self.endpoint_kind = next_kind
+                if api_token is not None:
+                    self.api_token = str(api_token)
+        return next_endpoint, next_kind
 
     def attach(self, extension, profile, hwnd):
         target = next((item for item in windows(profile) if item["hwnd"] == hwnd), None)
@@ -1031,21 +1100,28 @@ class Studio:
         if operation == "model_stop":
             self.revoke("停止执行模型")
             return self.runtime.stop()
+        if operation == "tunnel_start":
+            status = self.tunnel.start(record.get("ssh") or {})
+            if status.get("endpoint"):
+                self.apply_endpoint(status["endpoint"], record.get("api_token"))
+            return status
+        if operation == "tunnel_stop":
+            self.revoke("断开远端 SSH 隧道")
+            return self.tunnel.stop()
+        if operation == "tunnel_status":
+            return self.tunnel.status()
+        if operation == "set_endpoint":
+            next_endpoint, next_kind = self.apply_endpoint(record.get("endpoint", self.endpoint), record.get("api_token"))
+            return {"endpoint": next_endpoint, "endpoint_kind": next_kind}
         if operation == "health":
-            host = urllib.parse.urlsplit(record.get("endpoint", self.endpoint))
-            if host.scheme != "http" or host.hostname not in {"127.0.0.1", "localhost", "::1"} or host.username or host.path not in {"", "/"} or host.query or host.fragment:
-                raise ValueError("服务地址必须是本地 HTTP 端点")
-            next_endpoint = f"http://{host.netloc}"
-            if next_endpoint != self.endpoint:
-                with self.lock:
-                    if self.inflight:
-                        raise ValueError("请等待在途推理完成")
-                    self.revoke("更换模型服务")
-                    self.endpoint = next_endpoint
-                    self.model_generation = None
-                    self.sash = None
-                    self.sash_signature = None
-            return self.api("/health", timeout=5)
+            target_ep = record.get("endpoint", self.endpoint)
+            next_endpoint, next_kind = self.apply_endpoint(target_ep, record.get("api_token"))
+            t0 = time.monotonic()
+            data = self.api("/health", timeout=10)
+            rtt_ms = round((time.monotonic() - t0) * 1000, 1)
+            if isinstance(data, dict):
+                return {**data, "endpoint": next_endpoint, "endpoint_kind": next_kind, "rtt_ms": rtt_ms}
+            return {"health": data, "endpoint": next_endpoint, "endpoint_kind": next_kind, "rtt_ms": rtt_ms}
         if operation == "grant":
             return self.arm_grant(record)
         if operation == "stop":
@@ -1141,6 +1217,7 @@ def main():
         studio.revoke("工作台连接已关闭")
         try:
             studio.runtime.shutdown()
+            studio.tunnel.shutdown()
         except Exception as error:
             print(f"关闭工作台模型进程失败：{error}", file=sys.stderr)
         jobs.put(None)
@@ -1148,6 +1225,7 @@ def main():
         studio.revoke("工作台连接已关闭")
         try:
             studio.runtime.shutdown()
+            studio.tunnel.shutdown()
         except Exception as error:
             print(f"关闭工作台模型进程失败：{error}", file=sys.stderr)
         studio.stop_recording()

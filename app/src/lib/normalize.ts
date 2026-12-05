@@ -12,10 +12,13 @@ import type {
   Replay,
   ReplaySegment,
   SavedModelEntry,
+  SavedRemoteEntry,
   SessionSummary,
+  SshTunnelConfig,
   StudioState,
   Telemetry,
   TimelineItem,
+  TunnelRuntimeState,
   WindowCandidate,
 } from './types';
 
@@ -284,9 +287,33 @@ export function normalizeLaunchOptions(value: unknown): ModelLaunchOptions {
   };
 }
 
+export const DEFAULT_SSH_CONFIG: SshTunnelConfig = {
+  host: '',
+  ssh_port: 22,
+  user: 'root',
+  remote_host: '127.0.0.1',
+  remote_port: 8000,
+  local_port: 8000,
+  identity_file: '',
+};
+
+export function normalizeSshConfig(value: unknown): SshTunnelConfig {
+  const raw = asRecord(value);
+  return {
+    host: typeof raw.host === 'string' ? raw.host : '',
+    ssh_port: finite(raw.ssh_port) ?? DEFAULT_SSH_CONFIG.ssh_port,
+    user: string(raw.user) ?? DEFAULT_SSH_CONFIG.user,
+    remote_host: string(raw.remote_host) ?? DEFAULT_SSH_CONFIG.remote_host,
+    remote_port: finite(raw.remote_port) ?? DEFAULT_SSH_CONFIG.remote_port,
+    local_port: finite(raw.local_port) ?? DEFAULT_SSH_CONFIG.local_port,
+    identity_file: typeof raw.identity_file === 'string' ? raw.identity_file : '',
+  };
+}
+
 export function normalizeModelConfig(value: unknown): ModelConfigState {
   const raw = asRecord(value);
   const launch = normalizeLaunchOptions(raw.launch_options);
+  const ssh = normalizeSshConfig(raw.ssh_config);
   const saved: SavedModelEntry[] = asArray(raw.saved_models)
     .filter(isRecord)
     .map((entry, index) => ({
@@ -295,11 +322,44 @@ export function normalizeModelConfig(value: unknown): ModelConfigState {
       path: string(entry.path) ?? '',
     }))
     .filter((entry) => entry.path.length > 0);
+  const savedRemotes: SavedRemoteEntry[] = asArray(raw.saved_remotes)
+    .filter(isRecord)
+    .map((entry, index) => {
+      const mode: 'direct' | 'ssh' = entry.mode === 'ssh' ? 'ssh' : 'direct';
+      const remoteSsh = mode === 'ssh' ? normalizeSshConfig(entry.ssh) : undefined;
+      return {
+        id: string(entry.id) ?? `remote-${index + 1}`,
+        label: string(entry.label) ?? `远端 GPU ${index + 1}`,
+        mode,
+        endpoint: string(entry.endpoint) ?? (remoteSsh ? `http://127.0.0.1:${remoteSsh.local_port}` : 'http://127.0.0.1:8000'),
+        ssh: remoteSsh,
+      };
+    });
   return {
+    backend: raw.backend === 'remote' ? 'remote' : 'local',
     active_model_dir: typeof raw.active_model_dir === 'string' ? raw.active_model_dir : '',
     saved_models: saved,
+    saved_remotes: savedRemotes,
     launch_options: launch,
+    ssh_config: ssh,
     endpoint: string(raw.endpoint) ?? `http://127.0.0.1:${launch.port}`,
+    has_api_token: Boolean(raw.has_api_token),
+  };
+}
+
+export function normalizeTunnelRuntime(value: unknown): TunnelRuntimeState {
+  const raw = asRecord(value);
+  const st = raw.state;
+  const state: TunnelRuntimeState['state'] =
+    st === 'running' || st === 'stopped' || st === 'exited' || st === 'failed' ? st : 'idle';
+  return {
+    state,
+    endpoint: string(raw.endpoint),
+    manual_command: string(raw.manual_command),
+    exit_code: raw.exit_code === null ? null : finite(raw.exit_code),
+    log: string(raw.log),
+    log_tail: asArray(raw.log_tail).filter((line): line is string => typeof line === 'string'),
+    config: isRecord(raw.config) ? normalizeSshConfig(raw.config) : undefined,
   };
 }
 
@@ -344,12 +404,17 @@ export function emptyState(): StudioState {
     last_decision: null,
     planner: { provider: '', model: '' },
     model_config: {
+      backend: 'local',
       active_model_dir: '',
       saved_models: [],
+      saved_remotes: [],
       launch_options: { ...DEFAULT_LAUNCH_OPTIONS },
+      ssh_config: { ...DEFAULT_SSH_CONFIG },
       endpoint: `http://127.0.0.1:${DEFAULT_LAUNCH_OPTIONS.port}`,
+      has_api_token: false,
     },
     model_runtime: { state: 'idle' },
+    tunnel_runtime: { state: 'idle' },
   };
 }
 
@@ -380,6 +445,7 @@ export function coerceState(value: unknown, previous?: StudioState): StudioState
     planner: has('planner') ? normalizePlannerConfig(raw.planner) : base.planner,
     model_config: has('model_config') ? normalizeModelConfig(raw.model_config) : base.model_config,
     model_runtime: has('model_runtime') ? normalizeModelRuntime(raw.model_runtime) : base.model_runtime,
+    tunnel_runtime: has('tunnel_runtime') ? normalizeTunnelRuntime(raw.tunnel_runtime) : base.tunnel_runtime,
   };
 }
 
@@ -450,6 +516,7 @@ export function applyStateDelta(state: StudioState, patch: unknown): StudioState
   if (touched.has('planner')) next.planner = normalizePlannerConfig(next.planner);
   if (touched.has('model_config')) next.model_config = normalizeModelConfig(next.model_config);
   if (touched.has('model_runtime')) next.model_runtime = normalizeModelRuntime(next.model_runtime);
+  if (touched.has('tunnel_runtime')) next.tunnel_runtime = normalizeTunnelRuntime(next.tunnel_runtime);
   return next;
 }
 

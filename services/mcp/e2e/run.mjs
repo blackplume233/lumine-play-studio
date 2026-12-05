@@ -17,7 +17,7 @@ const cliEntry = join(root, "dist", "cli.js");
 const EXPECTED_TOOLS = [
   "list_windows", "attach_window", "launch_game", "list_presets", "import_extension",
   "select_preset", "model_health", "verify_shards", "repair_shard", "control_server",
-  "model_config", "list_planner_models",
+  "model_config", "control_tunnel", "list_planner_models",
   "test_single_frame", "observe_game", "execute_subgoal", "stop_execution",
   "request_handoff", "delegate_goal", "get_goal_status", "abort_goal",
   "list_sessions", "get_decision_evidence", "session_replay",
@@ -52,7 +52,7 @@ function rawPost(url, origin) {
 async function verifyTools(client, label) {
   const { tools } = await client.listTools();
   const names = tools.map((tool) => tool.name).sort();
-  assert.equal(names.length, 23, `${label} 工具数量`);
+  assert.equal(names.length, 24, `${label} 工具数量`);
   assert.deepEqual(names, [...EXPECTED_TOOLS].sort(), `${label} 工具清单`);
   pass(`${label} tools/list`, `${names.length} 个工具`);
 

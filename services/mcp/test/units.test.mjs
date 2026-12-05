@@ -20,6 +20,7 @@ const EXPECTED_TOOLS = [
   "repair_shard",
   "control_server",
   "model_config",
+  "control_tunnel",
   "list_planner_models",
   "test_single_frame",
   "observe_game",
@@ -56,8 +57,8 @@ test("lock discovery order matches the documented contract", () => {
   assert.match(paths[2], /LuminePlayStudio[\\/]runtime\.json$/);
 });
 
-test("MCP exposes 23 official tools with unique names", () => {
-  assert.equal(TOOL_DEFINITIONS.length, 23);
+test("MCP exposes 24 official tools with unique names", () => {
+  assert.equal(TOOL_DEFINITIONS.length, 24);
   assert.deepEqual([...TOOL_NAMES].sort(), [...EXPECTED_TOOLS].sort());
   assert.equal(new Set(TOOL_NAMES).size, TOOL_NAMES.length);
   const execute = TOOL_DEFINITIONS.find((definition) => definition.name === "execute_subgoal");
@@ -65,7 +66,7 @@ test("MCP exposes 23 official tools with unique names", () => {
   assert.equal(execute?.annotations.readOnlyHint, false);
 });
 
-test("CLI parses model restart and launch options cleanly", () => {
+test("CLI parses model restart, tunnel and launch options cleanly", () => {
   const restart = findCommand(["model", "restart", "--mode", "instant", "--max-len", "32768", "--port", "8008"]);
   assert.ok(restart);
   const parsed = parseOptions(restart.rest, restart.spec.options);
@@ -74,6 +75,16 @@ test("CLI parses model restart and launch options cleanly", () => {
   assert.deepEqual(invocation.args, {
     action: "restart",
     launch_options: { mode: "instant", max_len: 32768, port: 8008 },
+  });
+
+  const tunnel = findCommand(["model", "tunnel", "start", "--host", "gpu.example.com", "--ssh-port", "22222", "--user", "root", "--remote-port", "8000", "--local-port", "8001"]);
+  assert.ok(tunnel);
+  const tParsed = parseOptions(tunnel.rest, tunnel.spec.options);
+  const tInvocation = tunnel.spec.build(tParsed);
+  assert.equal(tInvocation.operation, "control_tunnel");
+  assert.deepEqual(tInvocation.args, {
+    action: "start",
+    ssh: { host: "gpu.example.com", ssh_port: 22222, user: "root", remote_port: 8000, local_port: 8001 },
   });
 });
 

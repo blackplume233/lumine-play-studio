@@ -51,8 +51,37 @@ export interface AgentState {
   caller?: string;
 }
 
+export type ModelBackend = 'local' | 'remote';
 export type ModelLaunchMode = 'reasoning' | 'instant';
 export type KvCacheDtype = 'fp8' | 'bf16';
+
+export interface SshTunnelConfig {
+  host: string;
+  ssh_port: number;
+  user: string;
+  remote_host: string;
+  remote_port: number;
+  local_port: number;
+  identity_file: string;
+}
+
+export interface SavedRemoteEntry {
+  id: string;
+  label: string;
+  mode: 'direct' | 'ssh';
+  endpoint: string;
+  ssh?: SshTunnelConfig;
+}
+
+export interface TunnelRuntimeState {
+  state: 'idle' | 'running' | 'stopped' | 'exited' | 'failed';
+  endpoint?: string;
+  manual_command?: string;
+  exit_code?: number | null;
+  log?: string;
+  log_tail?: string[];
+  config?: SshTunnelConfig;
+}
 
 export interface ModelLaunchOptions {
   mode: ModelLaunchMode;
@@ -76,10 +105,14 @@ export interface SavedModelEntry {
 }
 
 export interface ModelConfigState {
+  backend: ModelBackend;
   active_model_dir: string;
   saved_models: SavedModelEntry[];
+  saved_remotes: SavedRemoteEntry[];
   launch_options: ModelLaunchOptions;
+  ssh_config: SshTunnelConfig;
   endpoint: string;
+  has_api_token: boolean;
 }
 
 export interface ModelRuntimeState {
@@ -146,6 +179,7 @@ export interface StudioState {
   planner: PlannerConfigState;
   model_config: ModelConfigState;
   model_runtime: ModelRuntimeState;
+  tunnel_runtime: TunnelRuntimeState;
 }
 
 export interface Profile {

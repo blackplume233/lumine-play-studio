@@ -42,6 +42,24 @@ const savedModelSchema = z.object({
   path: z.string().min(1).max(4096),
 });
 
+const sshConfigSchema = z.object({
+  host: z.string().max(253).optional().describe("远端 SSH 主机名或 IP"),
+  ssh_port: z.coerce.number().int().min(1).max(65535).optional().describe("SSH 端口，默认 22"),
+  user: z.string().min(1).max(64).optional().describe("SSH 用户名，默认 root"),
+  remote_host: z.string().min(1).max(253).optional().describe("远端转发目标地址，默认 127.0.0.1"),
+  remote_port: z.coerce.number().int().min(1).max(65535).optional().describe("远端 Lumine 2 端口，默认 8000"),
+  local_port: z.coerce.number().int().min(1024).max(65535).optional().describe("本地映射端口，默认 8000"),
+  identity_file: z.string().max(4096).optional().describe("可选 SSH 私钥路径"),
+}).optional().describe("远端 GPU SSH 端口转发配置");
+
+const savedRemoteSchema = z.object({
+  id: z.string().min(1).max(64).optional(),
+  label: z.string().min(1).max(80).optional(),
+  mode: z.enum(["direct", "ssh"]),
+  endpoint: z.string().min(1).max(4096).optional(),
+  ssh: sshConfigSchema,
+});
+
 const READ_ONLY: ToolAnnotations = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -128,10 +146,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "model_health",
     operation: "model_health",
-    title: "检查 Lumine 2 健康",
-    description: "查询本机 Lumine 2 推理服务的 /health，可指定回环 HTTP 端点；非回环地址会被拒绝。",
+    title: "检查 Lumine 2 健康与延迟",
+    description: "查询本机、局域网或远端 HTTPS Lumine 2 推理服务的 /health，返回健康状态、端点类型与 RTT 往返耗时（ms）。",
     schema: {
-      endpoint: z.string().min(1).max(4096).optional().describe("回环 HTTP 端点，例如 http://127.0.0.1:8000"),
+      endpoint: z.string().min(1).max(4096).optional().describe("本机、局域网或远端 HTTP(S) 端点，例如 http://127.0.0.1:8000 或 https://gpu.example.com"),
     },
     annotations: { ...READ_ONLY, openWorldHint: true },
   },
@@ -173,15 +191,30 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "model_config",
     operation: "model_config",
-    title: "读写执行模型配置",
-    description: "读取或更新持久化保存的 Lumine 2 默认模型目录、模型列表、回环端点与启动参数。不传参数时仅读取当前配置。",
+    title: "读写执行模型与远端 GPU 配置",
+    description: "读取或更新持久化保存的运行模式（local/remote）、默认模型目录、本机/远端模型列表、远端 HTTP(S) 端点、SSH 隧道配置与启动参数。不传参数时仅读取当前配置。",
     schema: {
-      active_model_dir: z.string().max(4096).optional().describe("当前选中的模型目录"),
+      backend: z.enum(["local", "remote"]).optional().describe("执行位置：local（本机 WSL2）或 remote（远端 GPU）"),
+      active_model_dir: z.string().max(4096).optional().describe("当前选中的本地模型目录"),
       saved_models: z.array(savedModelSchema).max(24).optional().describe("已保存的本地模型目录列表"),
-      endpoint: z.string().min(1).max(4096).optional().describe("本地回环 HTTP 端点"),
+      saved_remotes: z.array(savedRemoteSchema).max(24).optional().describe("已保存的远端 GPU 档案列表"),
+      endpoint: z.string().min(1).max(4096).optional().describe("本机、局域网或远端 HTTP(S) 端点"),
+      ssh_config: sshConfigSchema,
+      api_token: z.string().max(4096).optional().describe("可选远端 Bearer 令牌（传空串清除，仅存本机不回显）"),
       launch_options: launchOptionsSchema,
     },
     annotations: { ...MUTATING, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "control_tunnel",
+    operation: "control_tunnel",
+    title: "管理远端 GPU SSH 隧道",
+    description: "建立、断开或查询由工作台托管的 OpenSSH 本地端口转发隧道（如 AutoDL / Vast.ai / 远端 Linux GPU），建立后自动切换推理端点。",
+    schema: {
+      action: z.enum(["start", "stop", "status"]).describe("start 建立隧道，stop 断开隧道，status 查询状态"),
+      ssh: sshConfigSchema,
+    },
+    annotations: { ...MUTATING, destructiveHint: true, openWorldHint: true },
   },
   {
     name: "list_planner_models",

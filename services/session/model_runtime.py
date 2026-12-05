@@ -1,9 +1,175 @@
-"""Launch and stop only the WSL model jobs owned by this application."""
+"""Launch and stop only the WSL model jobs and SSH tunnels owned by this application."""
 from pathlib import Path
 import math
 import re
+import shutil
+import socket
 import subprocess
+import time
 import uuid
+
+
+_SSH_HOST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:\-\[\]]{0,252}$')
+_SSH_USER_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9._\-]{0,63}$')
+
+
+def normalize_ssh_config(raw):
+    if not isinstance(raw, dict):
+        raise ValueError('ssh 配置必须是对象')
+    host = str(raw.get('host', '')).strip()
+    if not host or not _SSH_HOST_RE.fullmatch(host):
+        raise ValueError('SSH 主机地址无效（仅支持域名或 IP，不能以 - 开头）')
+    user = str(raw.get('user', 'root') or 'root').strip()
+    if not _SSH_USER_RE.fullmatch(user):
+        raise ValueError('SSH 用户名格式无效')
+    remote_host = str(raw.get('remote_host', '127.0.0.1') or '127.0.0.1').strip()
+    if not _SSH_HOST_RE.fullmatch(remote_host):
+        raise ValueError('远端转发目标地址无效')
+    ssh_port = _int_opt(raw.get('ssh_port', 22), 'ssh_port', 1, 65535)
+    remote_port = _int_opt(raw.get('remote_port', 8000), 'remote_port', 1, 65535)
+    local_port = _int_opt(raw.get('local_port', 8000), 'local_port', 1024, 65535)
+    identity_raw = str(raw.get('identity_file', '') or '').strip()
+    identity_file = ''
+    if identity_raw:
+        if identity_raw.startswith('-'):
+            raise ValueError('私钥路径不能以 - 开头')
+        key_path = Path(identity_raw).expanduser().resolve(strict=True)
+        if not key_path.is_file():
+            raise ValueError('指定的 SSH 私钥文件不存在')
+        identity_file = str(key_path)
+    return {
+        'host': host,
+        'ssh_port': ssh_port,
+        'user': user,
+        'remote_host': remote_host,
+        'remote_port': remote_port,
+        'local_port': local_port,
+        'identity_file': identity_file,
+    }
+
+
+def format_ssh_command(config):
+    parts = [
+        'ssh', '-N',
+        '-L', f"127.0.0.1:{config['local_port']}:{config['remote_host']}:{config['remote_port']}",
+        '-p', str(config['ssh_port']),
+    ]
+    if config.get('identity_file'):
+        parts += ['-i', f'"{config["identity_file"]}"']
+    parts.append(f"{config['user']}@{config['host']}")
+    return ' '.join(parts)
+
+
+class SshTunnel:
+    """Manage one OpenSSH local port-forward tunnel owned by this application."""
+
+    def __init__(self, data: Path):
+        self.data = data
+        self.worker = None
+        self.job = None
+        self.stopped = False
+
+    def _port_open(self, port: int) -> bool:
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=0.25):
+                return True
+        except OSError:
+            return False
+
+    def start(self, raw_config):
+        if self.worker and self.worker.poll() is None:
+            raise ValueError('已有由工作台托管的 SSH 隧道正在运行，请先断开')
+        ssh_bin = shutil.which('ssh')
+        if not ssh_bin:
+            raise ValueError('本机未找到 ssh.exe（请启用 Windows OpenSSH 客户端）')
+        config = normalize_ssh_config(raw_config)
+        self.data.mkdir(parents=True, exist_ok=True)
+        log = self.data / f'tunnel-{uuid.uuid4().hex}.log'
+        cmd = [
+            ssh_bin,
+            '-N',
+            '-o', 'ExitOnForwardFailure=yes',
+            '-o', 'ServerAliveInterval=15',
+            '-o', 'ServerAliveCountMax=3',
+            '-o', 'BatchMode=yes',
+            '-o', 'ConnectTimeout=10',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            '-L', f"127.0.0.1:{config['local_port']}:{config['remote_host']}:{config['remote_port']}",
+            '-p', str(config['ssh_port']),
+        ]
+        if config['identity_file']:
+            cmd += ['-i', config['identity_file']]
+        cmd += ['--', f"{config['user']}@{config['host']}"]
+        with log.open('wb') as output:
+            self.worker = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        self.job = {
+            'log': str(log),
+            'config': config,
+            'endpoint': f"http://127.0.0.1:{config['local_port']}",
+            'manual_command': format_ssh_command(config),
+        }
+        self.stopped = False
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            code = self.worker.poll()
+            if code is not None:
+                st = self.status()
+                tail = ' | '.join(st.get('log_tail') or [])
+                hint = '（如果云主机使用密码登录而非免密私钥，请复制 SSH 命令到本机终端执行一次）'
+                raise ValueError(f"SSH 隧道建立失败（退出码 {code}）：{tail or '连接被拒绝'}{hint}")
+            if self._port_open(config['local_port']):
+                break
+            time.sleep(0.15)
+        return self.status()
+
+    def status(self):
+        if self.job is None:
+            return {'state': 'idle'}
+        code = self.worker.poll() if self.worker else 0
+        if code is None:
+            state = 'running'
+        elif self.stopped:
+            state = 'stopped'
+        else:
+            state = 'exited' if code == 0 else 'failed'
+        log = Path(self.job['log'])
+        tail = []
+        if log.is_file():
+            with log.open('rb') as stream:
+                stream.seek(max(0, log.stat().st_size - 4096))
+                tail = stream.read(4096).decode('utf-8', errors='replace').splitlines()[-8:]
+        return {**self.job, 'state': state, 'exit_code': code, 'log_tail': tail}
+
+    def stop(self):
+        if not self.worker or self.worker.poll() is not None:
+            raise ValueError('当前没有正在运行的工作台 SSH 隧道')
+        self.stopped = True
+        self.worker.terminate()
+        try:
+            self.worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.worker.kill()
+            self.worker.wait(timeout=3)
+        return self.status()
+
+    def shutdown(self):
+        if not self.worker or self.worker.poll() is not None:
+            return False
+        try:
+            self.stop()
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            try:
+                self.worker.kill()
+            except OSError:
+                pass
+            return False
 
 
 DEFAULT_LAUNCH_OPTIONS = {

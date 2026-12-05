@@ -99,17 +99,87 @@ function normalizeLaunchOptions(raw, base = DEFAULT_LAUNCH_OPTIONS) {
   };
 }
 
+const BLOCKED_METADATA_HOSTS = new Set(['169.254.169.254', '169.254.170.2', 'fd00:ec2::254', 'metadata.google.internal']);
+const SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._:\-\[\]]{0,252}$/;
+const SSH_USER_RE = /^[A-Za-z0-9_][A-Za-z0-9._\-]{0,63}$/;
+
+const DEFAULT_SSH_CONFIG = Object.freeze({
+  host: '',
+  ssh_port: 22,
+  user: 'root',
+  remote_host: '127.0.0.1',
+  remote_port: 8000,
+  local_port: 8000,
+  identity_file: '',
+});
+
 function normalizeEndpoint(raw, port = 8000) {
   const candidate = typeof raw === 'string' && raw.trim() ? raw.trim() : `http://127.0.0.1:${port}`;
   let parsed;
   try { parsed = new URL(candidate); }
   catch { throw new ControlError('invalid_argument', '服务地址格式无效'); }
-  const hosts = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
-  if (parsed.protocol !== 'http:' || !hosts.has(parsed.hostname) || parsed.username || parsed.password
-      || (parsed.pathname !== '' && parsed.pathname !== '/') || parsed.search || parsed.hash) {
-    throw new ControlError('invalid_argument', '服务地址必须是本地回环 HTTP 端点');
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname
+      || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new ControlError('invalid_argument', '服务地址只支持不含凭据或查询参数的 http:// / https:// 地址');
   }
-  return `http://${parsed.host}`;
+  const host = parsed.hostname.toLowerCase();
+  if (BLOCKED_METADATA_HOSTS.has(host) || host.startsWith('169.254.')) {
+    throw new ControlError('invalid_argument', '拒绝访问云实例元数据或链路本地地址');
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (cleanPath.split('/').includes('..')) {
+    throw new ControlError('invalid_argument', '服务地址路径无效');
+  }
+  return `${parsed.protocol}//${parsed.host}${cleanPath}`;
+}
+
+function normalizeSshConfig(raw, base = DEFAULT_SSH_CONFIG, requireHost = false) {
+  if (raw === undefined || raw === null) return { ...base };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ControlError('invalid_argument', 'ssh_config 必须是对象');
+  }
+  const merged = { ...base };
+  for (const key of Object.keys(DEFAULT_SSH_CONFIG)) {
+    if (raw[key] !== undefined && raw[key] !== null) merged[key] = raw[key];
+  }
+  const host = typeof merged.host === 'string' ? merged.host.trim() : '';
+  if (host && !SSH_HOST_RE.test(host)) throw new ControlError('invalid_argument', 'SSH 主机地址无效');
+  if (requireHost && !host) throw new ControlError('invalid_argument', '请填写远端 SSH 主机地址');
+  const user = typeof merged.user === 'string' && merged.user.trim() ? merged.user.trim() : 'root';
+  if (!SSH_USER_RE.test(user)) throw new ControlError('invalid_argument', 'SSH 用户名格式无效');
+  const remote_host = typeof merged.remote_host === 'string' && merged.remote_host.trim() ? merged.remote_host.trim() : '127.0.0.1';
+  if (!SSH_HOST_RE.test(remote_host)) throw new ControlError('invalid_argument', '远端转发目标地址无效');
+  const identity_file = typeof merged.identity_file === 'string' ? merged.identity_file.trim().slice(0, 4096) : '';
+  if (identity_file.startsWith('-')) throw new ControlError('invalid_argument', '私钥路径无效');
+  return {
+    host,
+    ssh_port: intOption(merged.ssh_port, 'ssh_port', 1, 65535),
+    user,
+    remote_host,
+    remote_port: intOption(merged.remote_port, 'remote_port', 1, 65535),
+    local_port: intOption(merged.local_port, 'local_port', 1024, 65535),
+    identity_file,
+  };
+}
+
+function normalizeSavedRemotes(raw) {
+  if (!Array.isArray(raw)) throw new ControlError('invalid_argument', 'saved_remotes 必须是数组');
+  if (raw.length > 24) throw new ControlError('invalid_argument', '最多保存 24 个远端 GPU 配置');
+  const list = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const mode = item.mode === 'ssh' ? 'ssh' : 'direct';
+    const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim().slice(0, 80) : `远端 GPU ${list.length + 1}`;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 64) : `remote-${list.length + 1}`;
+    if (mode === 'ssh') {
+      const ssh = normalizeSshConfig(item.ssh, DEFAULT_SSH_CONFIG, true);
+      list.push({ id, label, mode: 'ssh', endpoint: `http://127.0.0.1:${ssh.local_port}`, ssh });
+    } else {
+      const endpoint = normalizeEndpoint(item.endpoint, 8000);
+      list.push({ id, label, mode: 'direct', endpoint });
+    }
+  }
+  return list;
 }
 
 function normalizeSavedModels(raw) {
@@ -159,24 +229,40 @@ function readSettings(path, root) {
     if (typeof settings.endpoint === 'string' && settings.endpoint.trim()) {
       try { endpoint = normalizeEndpoint(settings.endpoint, launch_options.port); } catch { /* use derived */ }
     }
+    const backend = settings.backend === 'remote' ? 'remote' : 'local';
+    let ssh_config = { ...DEFAULT_SSH_CONFIG };
+    try { ssh_config = normalizeSshConfig(settings.ssh_config); } catch { /* use defaults */ }
+    let saved_remotes = [];
+    if (Array.isArray(settings.saved_remotes)) {
+      try { saved_remotes = normalizeSavedRemotes(settings.saved_remotes); } catch { saved_remotes = []; }
+    }
+    const remote_api_token = typeof settings.remote_api_token === 'string' ? settings.remote_api_token : '';
     return {
       preset: settings.preset ?? null,
       provider: typeof settings.provider === 'string' ? settings.provider : '',
       model: typeof settings.model === 'string' ? settings.model : '',
+      backend,
       active_model_dir,
       saved_models,
+      saved_remotes,
       launch_options,
+      ssh_config,
       endpoint,
+      remote_api_token,
     };
   } catch {
     return {
       preset: null,
       provider: '',
       model: '',
+      backend: 'local',
       active_model_dir: detected,
       saved_models: fallbackSaved,
+      saved_remotes: [],
       launch_options: { ...DEFAULT_LAUNCH_OPTIONS },
+      ssh_config: { ...DEFAULT_SSH_CONFIG },
       endpoint: `http://127.0.0.1:${DEFAULT_LAUNCH_OPTIONS.port}`,
+      remote_api_token: '',
     };
   }
 }
@@ -208,6 +294,7 @@ export class Kernel extends EventEmitter {
       planner: { provider: this.settings.provider, model: this.settings.model },
       model_config: this.#modelConfigSnapshot(),
       model_runtime: { state: 'idle' },
+      tunnel_runtime: { state: 'idle' },
     };
     this.session.on('record', (record) => this.#onSession(record));
     this.session.on('offline', () => {
@@ -494,10 +581,14 @@ export class Kernel extends EventEmitter {
 
   #modelConfigSnapshot() {
     return {
+      backend: this.settings.backend,
       active_model_dir: this.settings.active_model_dir,
       saved_models: this.settings.saved_models,
+      saved_remotes: this.settings.saved_remotes,
       launch_options: this.settings.launch_options,
+      ssh_config: this.settings.ssh_config,
       endpoint: this.settings.endpoint,
+      has_api_token: Boolean(this.settings.remote_api_token),
     };
   }
 
@@ -512,13 +603,24 @@ export class Kernel extends EventEmitter {
     ];
   }
 
-  #updateModelConfig(args) {
-    const hasChanges = args.active_model_dir !== undefined
+  async #updateModelConfig(args, caller) {
+    const hasChanges = args.backend !== undefined
+      || args.active_model_dir !== undefined
       || args.saved_models !== undefined
+      || args.saved_remotes !== undefined
       || args.launch_options !== undefined
-      || args.endpoint !== undefined;
+      || args.ssh_config !== undefined
+      || args.endpoint !== undefined
+      || args.api_token !== undefined;
     if (!hasChanges) return this.#modelConfigSnapshot();
 
+    let nextBackend = this.settings.backend;
+    if (args.backend !== undefined) {
+      if (args.backend !== 'local' && args.backend !== 'remote') {
+        throw new ControlError('invalid_argument', 'backend 只能是 local 或 remote');
+      }
+      nextBackend = args.backend;
+    }
     const nextLaunch = args.launch_options !== undefined
       ? normalizeLaunchOptions(args.launch_options, this.settings.launch_options)
       : this.settings.launch_options;
@@ -526,6 +628,12 @@ export class Kernel extends EventEmitter {
     const nextSaved = args.saved_models !== undefined
       ? normalizeSavedModels(args.saved_models)
       : this.settings.saved_models;
+    const nextRemotes = args.saved_remotes !== undefined
+      ? normalizeSavedRemotes(args.saved_remotes)
+      : this.settings.saved_remotes;
+    const nextSsh = args.ssh_config !== undefined
+      ? normalizeSshConfig(args.ssh_config, this.settings.ssh_config)
+      : this.settings.ssh_config;
     let nextActive = this.settings.active_model_dir;
     if (args.active_model_dir !== undefined) {
       if (args.active_model_dir === '' || args.active_model_dir === null) nextActive = '';
@@ -533,17 +641,63 @@ export class Kernel extends EventEmitter {
     }
     const nextEndpoint = args.endpoint !== undefined
       ? normalizeEndpoint(args.endpoint, nextLaunch.port)
-      : (portChanged ? `http://127.0.0.1:${nextLaunch.port}` : this.settings.endpoint);
+      : (portChanged && nextBackend === 'local' ? `http://127.0.0.1:${nextLaunch.port}` : this.settings.endpoint);
+    let nextToken = this.settings.remote_api_token;
+    if (args.api_token !== undefined) {
+      if (args.api_token === '' || args.api_token === null) nextToken = '';
+      else if (typeof args.api_token === 'string' && args.api_token.length <= 4096) nextToken = args.api_token.trim();
+      else throw new ControlError('invalid_argument', 'api_token 无效');
+    }
 
+    const endpointChanged = nextEndpoint !== this.settings.endpoint || nextToken !== this.settings.remote_api_token;
+    this.settings.backend = nextBackend;
     this.settings.launch_options = nextLaunch;
     this.settings.saved_models = nextSaved;
+    this.settings.saved_remotes = nextRemotes;
+    this.settings.ssh_config = nextSsh;
     this.settings.active_model_dir = nextActive;
     this.settings.endpoint = nextEndpoint;
+    this.settings.remote_api_token = nextToken;
     if (nextActive) this.#ensureSavedModel(nextActive);
     this.#saveSettings();
     const snapshot = this.#modelConfigSnapshot();
     this.#change({ model_config: snapshot });
+    if (endpointChanged) {
+      try {
+        await this.session.request('set_endpoint', { endpoint: nextEndpoint, api_token: nextToken, caller }, 7000);
+      } catch { /* session will adopt on next health or attach */ }
+    }
     return snapshot;
+  }
+
+  async #controlTunnel(args, caller) {
+    if (args.action === 'status') {
+      const status = await this.session.request('tunnel_status', { caller }, 10_000);
+      this.#change({ tunnel_runtime: status });
+      return status;
+    }
+    if (args.action === 'stop') {
+      await this.stop('断开远端 SSH 隧道', { caller });
+      const status = await this.session.request('tunnel_stop', { caller }, 15_000);
+      this.#change({ tunnel_runtime: status });
+      return status;
+    }
+    if (args.action !== 'start') {
+      throw new ControlError('invalid_argument', '请指定 start、stop 或 status');
+    }
+    const ssh = normalizeSshConfig(args.ssh ?? this.settings.ssh_config, this.settings.ssh_config, true);
+    const status = await this.session.request('tunnel_start', {
+      ssh,
+      api_token: this.settings.remote_api_token,
+      caller,
+    }, 30_000);
+    await this.#updateModelConfig({
+      backend: 'remote',
+      ssh_config: ssh,
+      endpoint: status.endpoint ?? `http://127.0.0.1:${ssh.local_port}`,
+    }, caller);
+    this.#change({ tunnel_runtime: status });
+    return status;
   }
 
   async #controlServer(args, caller) {
@@ -575,11 +729,12 @@ export class Kernel extends EventEmitter {
       }
     }
 
-    this.#updateModelConfig({
+    await this.#updateModelConfig({
+      backend: 'local',
       active_model_dir: rawDir,
       launch_options: launchOptions,
       endpoint: `http://127.0.0.1:${launchOptions.port}`,
-    });
+    }, caller);
     const status = await this.session.request('model_start', {
       model_dir: rawDir,
       launch_options: launchOptions,
@@ -725,7 +880,8 @@ export class Kernel extends EventEmitter {
         return { binding, hwnd: matches ? previous.hwnd : undefined };
       }, caller);
       case 'launch_game': return this.session.request('launch', { ...this.#presetFields(await this.#loadPreset(args)), path: optional(args.path, 'path'), caller });
-      case 'model_config': return this.#updateModelConfig(args);
+      case 'model_config': return this.#updateModelConfig(args, caller);
+      case 'control_tunnel': return this.#controlTunnel(args, caller);
       case 'planner_models': {
         const catalog = await this.planner.request('list_models', { caller });
         return {
@@ -733,7 +889,10 @@ export class Kernel extends EventEmitter {
           configured: { provider: this.settings.provider, model: this.settings.model },
         };
       }
-      case 'model_health': return this.session.request('health', { endpoint: optional(args.endpoint, 'endpoint') ?? this.settings.endpoint, caller }, 7000);
+      case 'model_health': {
+        const targetEndpoint = args.endpoint !== undefined ? normalizeEndpoint(args.endpoint, this.settings.launch_options.port) : this.settings.endpoint;
+        return this.session.request('health', { endpoint: targetEndpoint, api_token: this.settings.remote_api_token, caller }, 15_000);
+      }
       case 'verify_shards':
       case 'repair_shard': return this.session.request(operation === 'verify_shards' ? 'model_verify' : 'model_repair', {
         model_dir: optional(args.model_dir, 'model_dir') ?? text(this.settings.active_model_dir, 'model_dir'),

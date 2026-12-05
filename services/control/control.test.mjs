@@ -144,3 +144,34 @@ test('model_config persists launch options, validates bounds, and protects resta
   assert.equal(badRestart.body.ok, false);
   assert.match(badRestart.body.error.message, /config\.json/);
 });
+
+test('remote GPU endpoints, SSH tunnel validation, SSRF guards, and private api_token handling', async (t) => {
+  const { call } = await setup(t);
+  const remote = await call('model_config', {
+    backend: 'remote',
+    endpoint: 'https://gpu-8000.example.com/',
+    api_token: 'secret-remote-bearer-token',
+    saved_remotes: [
+      { id: 'autodl', label: 'AutoDL 5090', mode: 'ssh', ssh: { host: 'gpu.example.com', ssh_port: 22222, user: 'root', remote_port: 8000, local_port: 8000 } },
+      { id: 'lan', label: '客厅 4090', mode: 'direct', endpoint: 'http://192.0.2.50:8000' },
+    ],
+  });
+  assert.equal(remote.status, 200);
+  assert.equal(remote.body.ok, true);
+  assert.equal(remote.body.result.backend, 'remote');
+  assert.equal(remote.body.result.endpoint, 'https://gpu-8000.example.com');
+  assert.equal(remote.body.result.has_api_token, true);
+  assert.equal('api_token' in remote.body.result, false);
+  assert.equal('remote_api_token' in remote.body.result, false);
+  assert.equal(remote.body.result.saved_remotes.length, 2);
+
+  const ssrf = await call('model_config', { endpoint: 'http://169.254.169.254' });
+  assert.equal(ssrf.status, 400);
+  assert.equal(ssrf.body.ok, false);
+
+  const embedded = await call('model_config', { endpoint: 'https://u:p@gpu.example.com' });
+  assert.equal(embedded.status, 400);
+
+  const badSsh = await call('model_config', { ssh_config: { host: '-oProxyCommand=calc' } });
+  assert.equal(badSsh.status, 400);
+});

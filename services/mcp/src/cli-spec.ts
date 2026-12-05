@@ -69,6 +69,34 @@ function parseFloatOpt(value: string | undefined, name: string): number | undefi
   return parsed;
 }
 
+const SSH_OPTIONS: OptionSpec[] = [
+  { name: "host", placeholder: "<主机>", description: "远端 SSH 主机名或 IP" },
+  { name: "ssh-port", placeholder: "<端口>", description: "SSH 端口（默认 22）" },
+  { name: "user", placeholder: "<用户名>", description: "SSH 用户名（默认 root）" },
+  { name: "remote-host", placeholder: "<地址>", description: "远端转发目标（默认 127.0.0.1）" },
+  { name: "remote-port", placeholder: "<端口>", description: "远端模型端口（默认 8000）" },
+  { name: "local-port", placeholder: "<端口>", description: "本地映射端口（默认 8000）" },
+  { name: "identity-file", placeholder: "<私钥>", description: "可选 SSH 私钥文件路径" },
+];
+
+function parseSshOptions(ctx: BuildInput): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  if (ctx.options.host) out.host = ctx.options.host;
+  if (ctx.options.user) out.user = ctx.options.user;
+  if (ctx.options["remote-host"]) out.remote_host = ctx.options["remote-host"];
+  if (ctx.options["identity-file"]) out.identity_file = ctx.options["identity-file"];
+  const ints: Array<[string, string]> = [
+    ["ssh-port", "ssh_port"],
+    ["remote-port", "remote_port"],
+    ["local-port", "local_port"],
+  ];
+  for (const [flag, key] of ints) {
+    const parsed = parseIntOpt(ctx.options[flag], flag);
+    if (parsed !== undefined) out[key] = parsed;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 function parseLaunchOptions(ctx: BuildInput): Record<string, unknown> | undefined {
   const out: Record<string, unknown> = {};
   if (ctx.options.mode) out.mode = ctx.options.mode;
@@ -360,9 +388,9 @@ export const COMMANDS: CommandSpec[] = [
   {
     key: "model health",
     tokens: ["model", "health"],
-    summary: "检查 Lumine 2 服务健康",
-    usage: "lumine-cli model health [--endpoint http://127.0.0.1:8000]",
-    options: [{ name: "endpoint", placeholder: "<url>", description: "回环 HTTP 端点" }],
+    summary: "检查本机或远端 Lumine 2 健康与 RTT 延迟",
+    usage: "lumine-cli model health [--endpoint http://127.0.0.1:8000 | https://...]",
+    options: [{ name: "endpoint", placeholder: "<url>", description: "本机、局域网或远端 HTTP(S) 端点" }],
     positionals: [],
     build(ctx) {
       noArguments(ctx, "model health");
@@ -477,22 +505,67 @@ export const COMMANDS: CommandSpec[] = [
   {
     key: "model config",
     tokens: ["model", "config"],
-    summary: "读取或保存 Lumine 2 启动参数与默认模型",
-    usage: "lumine-cli model config [--model-dir <目录>] [--endpoint <url>] [--mode reasoning|instant] [--max-len <tokens>]",
+    summary: "读取或保存 Lumine 2 启动参数、默认模型与远端 GPU 配置",
+    usage: "lumine-cli model config [--backend local|remote] [--model-dir <目录>] [--endpoint <url>] [--mode reasoning|instant] [--max-len <tokens>]",
     options: [
-      { name: "model-dir", placeholder: "<目录>", description: "设为默认模型目录" },
-      { name: "endpoint", placeholder: "<url>", description: "回环 HTTP 端点" },
+      { name: "backend", placeholder: "<local|remote>", description: "运行模式（local / remote）" },
+      { name: "model-dir", placeholder: "<目录>", description: "设为默认本地模型目录" },
+      { name: "endpoint", placeholder: "<url>", description: "本机或远端 HTTP(S) 端点" },
       ...LAUNCH_OPTIONS,
+      ...SSH_OPTIONS,
     ],
     positionals: [],
     build(ctx) {
       noArguments(ctx, "model config");
       const args: Record<string, unknown> = {};
+      if (ctx.options.backend) args.backend = ctx.options.backend;
       if (ctx.options["model-dir"]) args.active_model_dir = ctx.options["model-dir"];
       if (ctx.options.endpoint) args.endpoint = ctx.options.endpoint;
       const launchOptions = parseLaunchOptions(ctx);
       if (launchOptions) args.launch_options = launchOptions;
+      const sshConfig = parseSshOptions(ctx);
+      if (sshConfig) args.ssh_config = sshConfig;
       return { operation: "model_config", args };
+    },
+    format: formatJson,
+  },
+  {
+    key: "model tunnel start",
+    tokens: ["model", "tunnel", "start"],
+    summary: "建立到远端 GPU 的 SSH 端口转发隧道",
+    usage: "lumine-cli model tunnel start --host <主机> [--ssh-port 22] [--user root] [--remote-port 8000] [--local-port 8000]",
+    options: SSH_OPTIONS,
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "model tunnel start");
+      const ssh = parseSshOptions(ctx);
+      return { operation: "control_tunnel", args: ssh ? { action: "start", ssh } : { action: "start" } };
+    },
+    format: formatJson,
+  },
+  {
+    key: "model tunnel stop",
+    tokens: ["model", "tunnel", "stop"],
+    summary: "断开工作台托管的远端 SSH 隧道",
+    usage: "lumine-cli model tunnel stop",
+    options: [],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "model tunnel stop");
+      return { operation: "control_tunnel", args: { action: "stop" } };
+    },
+    format: formatJson,
+  },
+  {
+    key: "model tunnel status",
+    tokens: ["model", "tunnel", "status"],
+    summary: "查询工作台托管的远端 SSH 隧道状态",
+    usage: "lumine-cli model tunnel status",
+    options: [],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "model tunnel status");
+      return { operation: "control_tunnel", args: { action: "status" } };
     },
     format: formatJson,
   },

@@ -86,15 +86,19 @@ Pi SDK 使用标准本机配置目录 `%USERPROFILE%\.pi\agent\`，**凭据绝�
 2. 选择 **「启动档位预设」**（`RTX 5080 共存` / `满血 128K` / `Instant 极速`）或展开 **「高级启动参数」** 细调 `PORT`、`MAX_LEN`、`KV_CACHE_DTYPE`、`action_window_frames`、`reasoning_history_rounds`、`force_thinking_steps`、温度与 `top_p`。
 3. 点击 **「启动模型」** 并观察下方实时日志，待「健康检查」返回正常后即可切回 **「游戏库」** 附加游戏窗口。
 
-### 5.3 双机模式（远端 ≥24GB GPU 跑 Lumine 2）
+### 5.3 远端 GPU 双机模式（支持内置 SSH 隧道与直连 HTTPS / 局域网）
 
-在远端 Linux/GPU 机器上运行官方 `Lumine2/server/start.sh`（默认监听 `8000`），然后在 Windows 游戏机上做 SSH 端口转发：
+在远端 Linux/GPU 机器（如 AutoDL 5090/4090、Vast.ai、RunPod 或局域网第二台电脑）运行官方 `Lumine2/server/start.sh` 后，打开 Studio 左侧 **「环境」** → 顶部切换到 **「远端 GPU（云端 / 局域网）」**：
 
-```powershell
-ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 <user>@<remote-gpu-host>
-```
-
-在 Studio **「环境」** 中确认「本地服务端点」为 `http://127.0.0.1:8000`，点 **「健康检查」** 通过即可直接开玩，本机显卡 100% 留给游戏。
+- **SSH 端口转发（推荐 AutoDL / Vast.ai）**：填写远端主机、SSH 端口、用户名与模型端口，点击 **「建立 SSH 隧道」**（免密私钥自动托管并随 Studio 退出清理）；如云主机仅支持密码登录，点 **「复制命令（密码登录）」** 粘贴到 PowerShell 终端运行即可。
+- **直连 HTTP(S) 端点（推荐 RunPod HTTPS / 局域网 / Tailscale）**：直接填写 `https://...` 或 `http://192.168.x.x:8000`（可选填 Bearer 访问令牌，仅存本机不写入日志），点击 **「保存并应用端点」**。
+- 支持将常用云主机保存为快捷档案，点击 **「健康检查（测延迟）」** 会实测并显示 **RTT 往返耗时（ms）**，直观判断当前机房延迟是否适合实时游玩。
+- 同样支持 CLI / MCP 管理：
+  ```powershell
+  node services\mcp\dist\cli.js model tunnel start --host <云主机> --ssh-port <端口> --user root --remote-port 8000 --local-port 8000 --json
+  node services\mcp\dist\cli.js model config --backend remote --endpoint https://<远端地址> --json
+  node services\mcp\dist\cli.js model health --json
+  ```
 
 ---
 
