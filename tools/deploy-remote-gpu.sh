@@ -115,6 +115,21 @@ fi
 LUMINE_DIR="$BASE_DIR/Lumine2"
 MODEL_DIR="$BASE_DIR/Lumine2-model"
 
+# 若缺少基础工具（精简 Ubuntu 容器常见），自动用 apt-get 补齐
+as_root() {
+  if (( EUID == 0 )); then "$@"; else sudo "$@"; fi
+}
+MISSING_PKGS=()
+command -v git >/dev/null 2>&1 || MISSING_PKGS+=(git)
+command -v curl >/dev/null 2>&1 || MISSING_PKGS+=(curl ca-certificates)
+command -v python3 >/dev/null 2>&1 || MISSING_PKGS+=(python3)
+python3 -m pip --version >/dev/null 2>&1 || MISSING_PKGS+=(python3-pip)
+if (( ${#MISSING_PKGS[@]} > 0 )); then
+  log "补齐基础工具：${MISSING_PKGS[*]}"
+  as_root apt-get update -qq
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${MISSING_PKGS[@]}"
+fi
+
 # 3. 克隆固定版本 Lumine 2 服务端源码
 log "3/5 同步官方 Lumine 2 服务端（固定提交 ${LUMINE_COMMIT}）"
 if [[ -d "$LUMINE_DIR/.git" ]]; then
