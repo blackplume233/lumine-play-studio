@@ -15,6 +15,7 @@ HF_REVISION="64536d015fde3c5b519b05b314ada4c64beb646f"
 
 DAEMON=0
 INSTALL_ONLY=0
+CHECK_ONLY=0
 REINSTALL=0
 FORCE=0
 CUSTOM_DIR="${BASE_DIR:-}"
@@ -23,6 +24,7 @@ while (($#)); do
   case "$1" in
     --daemon|-d) DAEMON=1; shift ;;
     --install-only) INSTALL_ONLY=1; shift ;;
+    --check-only) CHECK_ONLY=1; shift ;;
     --reinstall) REINSTALL=1; shift ;;
     --force) FORCE=1; shift ;;
     --dir) CUSTOM_DIR="$2"; shift 2 ;;
@@ -71,6 +73,11 @@ elif (( CUDA_MAJOR < 13 )); then
     die "宿主机驱动仅支持 CUDA ${CUDA_DRV}（驱动 ${DRIVER_VER:-unknown}），但官方 Lumine 2 install.sh 需要 CUDA 13.0+（驱动 >= 580.x）。请更换较新机房/5090 实例，或加 --force 强制尝试。"
   fi
   warn "驱动 CUDA 版本低于 13.0，已由 --force 继续。"
+fi
+
+if (( CHECK_ONLY == 1 )); then
+  echo "  [通过] GPU 与 CUDA 驱动检查完成。"
+  exit 0
 fi
 
 # 2. 自动选择最大可用持久化数据盘
