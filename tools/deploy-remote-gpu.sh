@@ -43,13 +43,17 @@ log "1/5 检查 GPU、驱动 CUDA 版本与系统环境"
 [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || die "请在 Linux x86_64 GPU 主机上运行此脚本。"
 command -v nvidia-smi >/dev/null || die "未检测到 nvidia-smi，当前实例可能没有挂载 NVIDIA GPU。"
 
-GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1 | xargs)
-VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1 | tr -dc '0-9')
-CUDA_DRV=$(nvidia-smi | grep -oE 'CUDA Version:[[:space:]]*[0-9]+\.[0-9]+' | head -n 1 | grep -oE '[0-9]+\.[0-9]+' || echo "0.0")
+SMI_OUT=$(nvidia-smi 2>&1 || true)
+GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | awk 'NR==1 {gsub(/^[ \t]+|[ \t]+$/, ""); print}')
+VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | awk 'NR==1 {gsub(/[^0-9]/, ""); print}')
+DRIVER_VER=$(printf '%s\n' "$SMI_OUT" | awk 'match($0, /Driver Version:[[:space:]]*[0-9.]+/) { s = substr($0, RSTART, RLENGTH); sub(/Driver Version:[[:space:]]*/, "", s); print s; exit }')
+CUDA_DRV=$(printf '%s\n' "$SMI_OUT" | awk 'match($0, /CUDA Version:[[:space:]]*[0-9]+\.[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/CUDA Version:[[:space:]]*/, "", s); print s; exit }')
+[[ -n "$CUDA_DRV" ]] || CUDA_DRV="unknown"
 CUDA_MAJOR=${CUDA_DRV%%.*}
 
 echo "  GPU 型号      : ${GPU_NAME}"
 echo "  总显存        : ${VRAM_MIB} MiB"
+echo "  驱动版本      : ${DRIVER_VER:-unknown}"
 echo "  驱动支持 CUDA : ${CUDA_DRV}"
 grep -E '^(PRETTY_NAME)=' /etc/os-release 2>/dev/null || true
 
@@ -60,9 +64,11 @@ if (( VRAM_MIB < 22000 )); then
   warn "显存低于 24 GB，已由 --force 继续。"
 fi
 
-if (( CUDA_MAJOR < 13 )); then
+if [[ "$CUDA_DRV" == "unknown" ]]; then
+  warn "未能从 nvidia-smi 解析到 CUDA Version（部分容器显示 N/A），继续尝试安装；如后续报 CUDA 驱动版本不足请换较新机房。"
+elif (( CUDA_MAJOR < 13 )); then
   if (( FORCE == 0 )); then
-    die "宿主机驱动仅支持 CUDA ${CUDA_DRV}，但官方 Lumine 2 install.sh 需要 CUDA 13.0+（驱动 >= 580.x）。请更换较新机房/5090 实例，或加 --force 强制尝试。"
+    die "宿主机驱动仅支持 CUDA ${CUDA_DRV}（驱动 ${DRIVER_VER:-unknown}），但官方 Lumine 2 install.sh 需要 CUDA 13.0+（驱动 >= 580.x）。请更换较新机房/5090 实例，或加 --force 强制尝试。"
   fi
   warn "驱动 CUDA 版本低于 13.0，已由 --force 继续。"
 fi
