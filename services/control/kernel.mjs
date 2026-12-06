@@ -5,12 +5,14 @@ import { readFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgentRun, EventType, redact } from './ag-ui.mjs';
+import { StudioLogger } from './logger.mjs';
 import { localMedia, SESSION_ID, sessionFile, sessionFrame } from './media.mjs';
 import { Worker } from './worker.mjs';
 
 const ZERO = { keys: [], dx: 0, dy: 0, wheel: 0, accepted: false };
 const TOOLS = { observe_game: 'observe_game', execute_subgoal: 'execute_subgoal', stop_execution: 'stop_execution', request_handoff: 'request_handoff' };
-const CONTROLLED = new Set(['set_autonomy', 'resolve_approval', 'focus_pause', 'resume', 'planner_config', 'finish_session']);
+const CONTROLLED = new Set(['set_autonomy', 'resolve_approval', 'focus_pause', 'resume', 'planner_config', 'finish_session', 'clear_logs']);
+const QUIET_OPS = new Set(['state', 'get_logs', 'get_goal_status']);
 export const CALLERS = new Set(['cli', 'mcp', 'browser']);
 
 export class ControlError extends Error {
@@ -284,8 +286,14 @@ export class Kernel extends EventEmitter {
     super();
     mkdirSync(data, { recursive: true });
     this.data = data;
+    this.logger = new StudioLogger(data);
     this.settingsPath = join(data, 'control-settings.json');
     this.settings = readSettings(this.settingsPath, root);
+    this.logger.write('info', 'control', '控制内核已启动', {
+      backend: this.settings.backend,
+      endpoint: this.settings.endpoint,
+      log_path: this.logger.path,
+    });
     this.session = new Worker(root, data, 'session');
     this.planner = new Worker(root, data, 'planner');
     this.state = {
@@ -345,6 +353,7 @@ export class Kernel extends EventEmitter {
   }
 
   #onSessionOffline() {
+    this.logger.write('warn', 'session', 'Windows 会话执行进程已离线');
     this.#invalidate('Windows 执行端已退出', { cancelRun: true });
     this.#binding = undefined;
     this.#plannerBinding = undefined;
@@ -352,6 +361,9 @@ export class Kernel extends EventEmitter {
   }
 
   #onSession(record) {
+    if (record.type === 'error' && record.error) {
+      this.logger.write('error', 'session', String(record.error));
+    }
     if (record.session_id === this.state.session_id) {
       if (record.type === 'frame') {
         const { elapsed, frame_id, file, width, height } = record;
@@ -752,7 +764,19 @@ export class Kernel extends EventEmitter {
     Object.assign(this.settings, candidate);
     this.#saveSettings();
     this.#plannerBinding = this.state.session_id;
-    this.#change({ planner: { provider: candidate.provider, model: candidate.model } });
+    this.#change({
+      planner: {
+        provider: candidate.provider,
+        model: candidate.model,
+        image: Boolean(config?.image),
+        source: config?.source,
+      },
+    });
+    this.logger.write('info', 'planner', `已切换规划模型为 ${candidate.provider}/${candidate.model}`, {
+      image: Boolean(config?.image),
+      thinking: Boolean(config?.thinking),
+      source: config?.source ?? 'pi',
+    });
     return config;
   }
 
@@ -777,13 +801,31 @@ export class Kernel extends EventEmitter {
     let error;
     try {
       if (this.#plannerBinding !== run.id) {
-        await this.planner.request('open', { session_id: run.id, pi_prompt: this.#binding.profile.pi_prompt,
+        const opened = await this.planner.request('open', { session_id: run.id, pi_prompt: this.#binding.profile.pi_prompt,
           provider: this.settings.provider, model: this.settings.model });
         this.#plannerBinding = run.id;
+        if (opened?.provider && opened?.model) {
+          this.#change({
+            planner: {
+              provider: opened.provider,
+              model: opened.model,
+              image: Boolean(opened.image),
+              source: opened.source,
+            },
+          });
+          this.logger.write('info', 'planner', `规划会话已连接 ${opened.provider}/${opened.model}`, {
+            image: Boolean(opened.image),
+            thinking: Boolean(opened.thinking),
+            source: opened.source ?? 'pi',
+          });
+        }
       }
       if (!run.cancelled) result = await this.planner.request('prompt', { text }, 12 * 60_000);
-    } catch {
-      if (!run.cancelled) error = 'Pi 请求失败。请检查已配置的 Provider、模型和本机凭据。';
+    } catch (failure) {
+      if (!run.cancelled) {
+        error = 'Pi 请求失败。请检查已配置的 Provider、模型和本机凭据。';
+        this.logger.write('error', 'planner', `Pi 对话执行失败：${failure?.message ?? error}`);
+      }
     } finally {
       this.#dismissApproval(false);
       this.#activeRun = undefined;
@@ -834,6 +876,34 @@ export class Kernel extends EventEmitter {
     this.planner.notify('tool_response', { tool_id: id, result, error });
   }
 
+  #sourceFor(operation) {
+    if (operation === 'control_tunnel') return 'tunnel';
+    if (['control_server', 'model_job', 'model_config', 'model_health', 'verify_shards', 'repair_shard', 'test_single_frame'].includes(operation)) return 'model';
+    if (['planner_config', 'planner_models', 'delegate_goal', 'abort_goal'].includes(operation)) return 'planner';
+    if (['attach_window', 'select_preset', 'launch_game', 'list_windows', 'observe_game', 'execute_subgoal', 'stop_execution', 'request_handoff', 'finish_session'].includes(operation)) return 'session';
+    return 'control';
+  }
+
+  #summarizeLogDetail(result) {
+    if (result === null || result === undefined) return undefined;
+    if (Array.isArray(result)) return { count: result.length };
+    if (typeof result !== 'object') return { value: result };
+    const { image, models, entries, log_tail, ...rest } = result;
+    const summary = { ...rest };
+    if (image !== undefined) summary.has_image = true;
+    if (Array.isArray(models)) summary.models_count = models.length;
+    if (Array.isArray(entries)) summary.entries_count = entries.length;
+    if (Array.isArray(log_tail)) summary.log_tail_lines = log_tail.length;
+    return summary;
+  }
+
+  #shouldLogOperation(operation, args) {
+    if (QUIET_OPS.has(operation) || operation === 'clear_logs') return false;
+    if ((operation === 'model_job' || operation === 'control_tunnel') && args?.action === 'status') return false;
+    if (operation === 'list_windows' || operation === 'list_presets' || operation === 'list_sessions' || operation === 'planner_models') return false;
+    return true;
+  }
+
   async call(operation, args, caller, signal) {
     if (typeof operation !== 'string' || !/^[a-z_]{1,40}$/.test(operation) || !args || typeof args !== 'object' || Array.isArray(args)) {
       throw new ControlError('invalid_request', '无效的控制请求');
@@ -842,9 +912,19 @@ export class Kernel extends EventEmitter {
       if (CONTROLLED.has(operation) && caller !== 'ui') throw denied('此操作需要可信桌面工作台');
       const result = await this.#dispatch(operation, args, caller, signal);
       this.#audit(operation, caller, 'ok', args);
-      return redact(result);
+      const safeResult = redact(result);
+      if (this.#shouldLogOperation(operation, args)) {
+        this.logger.write('info', this.#sourceFor(operation), `${operation} 完成（${caller}）`, this.#summarizeLogDetail(safeResult));
+      }
+      return safeResult;
     } catch (error) {
       this.#audit(operation, caller, error.code ?? 'error', args);
+      if (!QUIET_OPS.has(operation)) {
+        this.logger.write('error', this.#sourceFor(operation), `${operation} 失败：${error.message}`, {
+          caller,
+          code: error.code ?? 'error',
+        });
+      }
       throw error;
     }
   }
@@ -852,6 +932,13 @@ export class Kernel extends EventEmitter {
   async #dispatch(operation, args, caller, signal) {
     switch (operation) {
       case 'state': return this.state;
+      case 'get_logs': return this.logger.query({
+        limit: Number.isInteger(args.limit) ? args.limit : undefined,
+        level: optional(args.level, 'level', 16),
+        source: optional(args.source, 'source', 24),
+        search: optional(args.search, 'search', 200),
+      });
+      case 'clear_logs': return this.logger.clear();
       case 'list_presets': return this.session.request('library', { caller });
       case 'import_extension': return this.session.request('import', { path: text(args.path, 'path'), caller });
       case 'list_windows': {

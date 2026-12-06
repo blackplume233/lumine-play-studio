@@ -175,3 +175,37 @@ test('remote GPU endpoints, SSH tunnel validation, SSRF guards, and private api_
   const badSsh = await call('model_config', { ssh_config: { host: '-oProxyCommand=calc' } });
   assert.equal(badSsh.status, 400);
 });
+
+test('dedicated studio.log persists redacted entries, supports filtering, and restricts clear_logs to UI', async (t) => {
+  const { call, data, secret } = await setup(t);
+  await call('model_config', {
+    backend: 'remote',
+    endpoint: 'https://logs-test.example.com',
+    api_token: 'super-secret-token-value-123456',
+  });
+  await call('model_config', { endpoint: 'http://169.254.169.254' });
+
+  const allLogs = await call('get_logs', { limit: 50 });
+  assert.equal(allLogs.status, 200);
+  assert.equal(allLogs.body.ok, true);
+  assert.equal(allLogs.body.result.path, join(data, 'logs', 'studio.log'));
+  assert.ok(allLogs.body.result.entries.length >= 3);
+
+  const rawFile = await readFile(join(data, 'logs', 'studio.log'), 'utf8');
+  assert.equal(rawFile.includes('super-secret-token-value-123456'), false);
+
+  const errorsOnly = await call('get_logs', { level: 'error', source: 'model' });
+  assert.equal(errorsOnly.status, 200);
+  assert.ok(errorsOnly.body.result.entries.some((item) => item.message.includes('model_config 失败')));
+
+  const cliClear = await call('clear_logs', {}, { caller: 'cli' });
+  assert.equal(cliClear.status, 403);
+  assert.equal(cliClear.body.error.code, 'input_not_authorized');
+
+  const uiClear = await call('clear_logs', {}, { token: secret, caller: 'ui' });
+  assert.equal(uiClear.status, 200);
+  assert.equal(uiClear.body.result.cleared, true);
+  const afterClear = await call('get_logs', { limit: 10 });
+  assert.equal(afterClear.body.result.entries.length, 1);
+  assert.match(afterClear.body.result.entries[0].message, /已清空工作台日志文件/);
+});

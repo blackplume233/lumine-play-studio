@@ -1,8 +1,11 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { AuthStorage, createAgentSession, DefaultResourceLoader, getAgentDir, ModelRegistry, SessionManager } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import YAML from 'yaml';
 
 const output = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const pending = new Map();
@@ -11,6 +14,85 @@ let unsubscribe;
 let binding;
 let opening = false;
 let active;
+
+const EFFORT_SUFFIX = /:(?:minimal|low|medium|high|max|auto|xhigh)$/i;
+
+function getOmpAgentDir() {
+  const custom = process.env.OMP_AGENT_DIR?.trim();
+  return custom || join(homedir(), '.omp', 'agent');
+}
+
+function readStructuredFile(filePath) {
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    if (filePath.endsWith('.json')) return JSON.parse(raw);
+    return YAML.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseModelRole(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim().replace(EFFORT_SUFFIX, '');
+  const slash = cleaned.indexOf('/');
+  if (slash <= 0 || slash >= cleaned.length - 1) return null;
+  return { provider: cleaned.slice(0, slash), id: cleaned.slice(slash + 1) };
+}
+
+function buildRegistry() {
+  const agentDir = getAgentDir();
+  const authStorage = AuthStorage.create(join(agentDir, 'auth.json'));
+  const modelRegistry = ModelRegistry.create(authStorage, join(agentDir, 'models.json'));
+  const ompDir = getOmpAgentDir();
+  const ompProviders = new Set();
+  const sources = [];
+
+  if (existsSync(join(agentDir, 'auth.json')) || existsSync(join(agentDir, 'models.json'))) {
+    sources.push('pi');
+  }
+
+  for (const filename of ['models.yml', 'models.yaml', 'models.json']) {
+    const parsed = readStructuredFile(join(ompDir, filename));
+    const providers = parsed && typeof parsed === 'object' ? parsed.providers : null;
+    if (!providers || typeof providers !== 'object') continue;
+    for (const [providerName, providerConfig] of Object.entries(providers)) {
+      if (!providerName || !providerConfig || typeof providerConfig !== 'object') continue;
+      try {
+        modelRegistry.registerProvider(providerName, providerConfig);
+        ompProviders.add(providerName);
+      } catch { /* ignore malformed custom provider entry */ }
+    }
+    if (ompProviders.size > 0) {
+      sources.push('omp');
+      break;
+    }
+  }
+
+  let ompDefault = null;
+  for (const filename of ['config.yml', 'config.yaml', 'config.json']) {
+    const parsed = readStructuredFile(join(ompDir, filename));
+    const roleDefault = parsed?.modelRoles?.default ?? parsed?.defaultModel ?? null;
+    const candidate = parseModelRole(roleDefault);
+    if (candidate) {
+      ompDefault = candidate;
+      break;
+    }
+  }
+
+  return { agentDir, authStorage, modelRegistry, ompProviders, ompDefault, sources };
+}
+
+function pickDefaultVisionModel(modelRegistry, ompDefault) {
+  const available = typeof modelRegistry.getAvailable === 'function' ? modelRegistry.getAvailable() : [];
+  const isVision = (item) => Array.isArray(item?.input) && item.input.includes('image');
+  if (ompDefault) {
+    const preferred = available.find((item) => item.provider === ompDefault.provider && item.id === ompDefault.id);
+    if (preferred && isVision(preferred)) return preferred;
+  }
+  return available.find(isVision) ?? undefined;
+}
 
 function dispatch(op, args, signal, name, toolCallId, rawArgs) {
   if (signal?.aborted) throw new Error('规划已取消');
@@ -58,11 +140,14 @@ async function open(message) {
     unsubscribe?.();
     session?.dispose();
     session = undefined;
-    const agentDir = getAgentDir();
-    const authStorage = AuthStorage.create(join(agentDir, 'auth.json'));
-    const modelRegistry = ModelRegistry.create(authStorage, join(agentDir, 'models.json'));
-    const model = message.provider && message.model ? modelRegistry.find(message.provider, message.model) : undefined;
-    if ((message.provider || message.model) && !model) throw new Error('Pi provider 或模型不存在');
+    const { agentDir, authStorage, modelRegistry, ompProviders, ompDefault } = buildRegistry();
+    const explicit = Boolean(message.provider || message.model);
+    const model = message.provider && message.model
+      ? modelRegistry.find(message.provider, message.model)
+      : explicit
+        ? undefined
+        : pickDefaultVisionModel(modelRegistry, ompDefault);
+    if (explicit && !model) throw new Error('Pi / omp provider 或模型不存在');
     const loader = new DefaultResourceLoader({
       cwd: process.cwd(), agentDir,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
@@ -84,17 +169,20 @@ async function open(message) {
       if (update.type === 'text_delta') output({ type: 'delta', text: update.delta });
       else if (update.type === 'thinking_delta') output({ type: 'thinking', text: update.delta });
     });
-    return { provider: session.model?.provider, model: session.model?.id,
+    return {
+      provider: session.model?.provider,
+      model: session.model?.id,
       image: session.model?.input.includes('image') ?? false,
-      thinking: session.model?.reasoning ?? false };
+      thinking: session.model?.reasoning ?? false,
+      source: session.model?.provider && ompProviders.has(session.model.provider) ? 'omp' : 'pi',
+    };
   } finally { opening = false; }
 }
 
 function listModels() {
-  const agentDir = getAgentDir();
-  const authStorage = AuthStorage.create(join(agentDir, 'auth.json'));
-  const modelRegistry = ModelRegistry.create(authStorage, join(agentDir, 'models.json'));
+  const { modelRegistry, ompProviders, ompDefault, sources } = buildRegistry();
   const available = typeof modelRegistry.getAvailable === 'function' ? modelRegistry.getAvailable() : [];
+  const recommended = pickDefaultVisionModel(modelRegistry, ompDefault);
   const models = available
     .map((item) => ({
       provider: String(item.provider ?? ''),
@@ -103,22 +191,39 @@ function listModels() {
       image: Array.isArray(item.input) && item.input.includes('image'),
       thinking: Boolean(item.reasoning),
       available: true,
+      source: ompProviders.has(String(item.provider ?? '')) ? 'omp' : 'pi',
     }))
     .filter((item) => item.provider && item.id)
     .sort((left, right) => {
+      const leftRec = recommended && left.provider === recommended.provider && left.id === recommended.id;
+      const rightRec = recommended && right.provider === recommended.provider && right.id === recommended.id;
+      if (leftRec !== rightRec) return leftRec ? -1 : 1;
       if (left.image !== right.image) return left.image ? -1 : 1;
+      if (left.source !== right.source) return left.source === 'omp' ? -1 : 1;
       const byProvider = left.provider.localeCompare(right.provider);
       return byProvider !== 0 ? byProvider : left.id.localeCompare(right.id);
     });
   return {
     models,
     available_count: models.length,
+    vision_count: models.filter((item) => item.image).length,
+    sources,
+    recommended: recommended
+      ? {
+          provider: recommended.provider,
+          model: recommended.id,
+          name: recommended.name ?? recommended.id,
+          image: Array.isArray(recommended.input) && recommended.input.includes('image'),
+          source: ompProviders.has(recommended.provider) ? 'omp' : 'pi',
+        }
+      : null,
     active: session?.model
       ? {
           provider: session.model.provider,
           model: session.model.id,
           image: session.model.input?.includes('image') ?? false,
           thinking: Boolean(session.model.reasoning),
+          source: ompProviders.has(session.model.provider) ? 'omp' : 'pi',
         }
       : null,
   };

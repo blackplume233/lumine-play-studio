@@ -6,7 +6,7 @@ export { EventType };
 export function redact(value) {
   if (Array.isArray(value)) return value.map(redact);
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).filter(([key]) => !/^(?:api[-_]?key|access[-_]?token|refresh[-_]?token|authorization|credential[s]?|password|secret)$/i.test(key))
+    return Object.fromEntries(Object.entries(value).filter(([key]) => !/^(?:api[-_]?key|remote[-_]?api[-_]?token|access[-_]?token|refresh[-_]?token|authorization|credential[s]?|password|secret)$/i.test(key))
       .map(([key, item]) => [key, redact(item)]));
   }
   if (typeof value !== 'string') return value;

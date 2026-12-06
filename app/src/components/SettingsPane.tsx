@@ -5,10 +5,15 @@ import type {
   ModelBackend,
   ModelLaunchOptions,
   PlannerCatalogModel,
+  PlannerCatalogResponse,
   SavedModelEntry,
   SavedRemoteEntry,
   SshTunnelConfig,
 } from '../lib/types';
+
+interface SettingsPaneProps {
+  onOpenLogs?: () => void;
+}
 
 interface RunResult {
   label: string;
@@ -82,15 +87,6 @@ const LAUNCH_PRESETS: LaunchPreset[] = [
     },
   },
 ];
-
-function pretty(value: unknown): string {
-  if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-}
 
 function matchPreset(options: ModelLaunchOptions): string | null {
   for (const preset of LAUNCH_PRESETS) {
@@ -185,7 +181,7 @@ function basenameOf(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
-export function SettingsPane() {
+export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const client = useControlClient();
   const notify = useNotify();
   const connection = useConnection();
@@ -220,6 +216,8 @@ export function SettingsPane() {
   const [provider, setProvider] = useState(plannerState.provider);
   const [model, setModel] = useState(plannerState.model);
   const [plannerModels, setPlannerModels] = useState<PlannerCatalogModel[]>([]);
+  const [plannerRecommended, setPlannerRecommended] = useState<PlannerCatalogResponse['recommended']>(null);
+  const [plannerSources, setPlannerSources] = useState<string[]>([]);
   const [loadingPlannerModels, setLoadingPlannerModels] = useState(false);
 
   const [healthSummary, setHealthSummary] = useState<HealthSummary | null>(null);
@@ -259,8 +257,10 @@ export function SettingsPane() {
     if (!connected) return;
     setLoadingPlannerModels(true);
     try {
-      const response = await client.rpc<{ models?: PlannerCatalogModel[] }>('planner_models', {}, { timeoutMs: 20_000 });
+      const response = await client.rpc<PlannerCatalogResponse>('planner_models', {}, { timeoutMs: 20_000 });
       setPlannerModels(Array.isArray(response?.models) ? response.models : []);
+      setPlannerRecommended(response?.recommended ?? null);
+      setPlannerSources(Array.isArray(response?.sources) ? response.sources : []);
     } catch (error) {
       if (!silent) notify(error instanceof Error ? error.message : '读取 Pi 模型列表失败', 'error');
     } finally {
@@ -572,11 +572,15 @@ export function SettingsPane() {
             <Icon name={result.ok ? 'check' : 'alert'} size={14} />
             <div style={{ minWidth: 0, flex: 1 }}>
               <strong style={{ display: 'block', fontSize: 12 }}>{result.label} · {result.ok ? '成功' : '失败'}</strong>
-              {result.error ? <span>{result.error}</span> : null}
+              {result.error ? <span>{result.error}</span> : <span className="muted" style={{ fontSize: 11 }}>详细输出已记录到工作台日志文件</span>}
             </div>
+            {onOpenLogs ? (
+              <button type="button" className="btn btn-xs" onClick={onOpenLogs}>
+                查看日志 →
+              </button>
+            ) : null}
           </div>
         ) : null}
-        {result?.data !== undefined ? <pre className="result-block">{pretty(result.data)}</pre> : null}
 
         {/* ── Lumine 2 执行模型管理（支持本机 WSL2 与远端 GPU） ── */}
         <article className="box">
@@ -797,8 +801,15 @@ export function SettingsPane() {
                       </button>
                     </div>
 
-                    {tunnelRuntime.log_tail && tunnelRuntime.log_tail.length > 0 ? (
-                      <pre className="log-tail">{tunnelRuntime.log_tail.join('\n')}</pre>
+                    {tunnelRuntime.log_tail && tunnelRuntime.log_tail.length > 0 && onOpenLogs ? (
+                      <div className="result-log-link">
+                        <span className="muted" style={{ fontSize: 11 }}>
+                          SSH 隧道已捕获 {tunnelRuntime.log_tail.length} 行实时输出
+                        </span>
+                        <button type="button" className="btn btn-xs" onClick={onOpenLogs}>
+                          在日志页查看 →
+                        </button>
+                      </div>
                     ) : null}
                   </>
                 ) : (
@@ -1263,12 +1274,14 @@ export function SettingsPane() {
                   </button>
                 </div>
 
-                {modelRuntime.log_tail && modelRuntime.log_tail.length > 0 ? (
-                  <div style={{ display: 'grid', gap: 4 }}>
-                    <span style={{ fontSize: 11, color: 'var(--muted)' }}>
-                      托管进程实时日志（{modelRuntime.phase ?? 'start'} · {modelRuntime.endpoint ?? endpoint}）
+                {modelRuntime.log_tail && modelRuntime.log_tail.length > 0 && onOpenLogs ? (
+                  <div className="result-log-link">
+                    <span className="muted" style={{ fontSize: 11 }}>
+                      托管模型进程已捕获 {modelRuntime.log_tail.length} 行实时输出
                     </span>
-                    <pre className="log-tail">{modelRuntime.log_tail.join('\n')}</pre>
+                    <button type="button" className="btn btn-xs" onClick={onOpenLogs}>
+                      在日志页查看 →
+                    </button>
                   </div>
                 ) : null}
 
@@ -1343,19 +1356,26 @@ export function SettingsPane() {
           </div>
         </article>
 
-        {/* ── Pi 规划模型管理 ── */}
+        {/* ── Pi 规划模型管理（自动合并 ~/.pi/agent 与 ~/.omp/agent） ── */}
         <article className="box">
           <div className="box-pad">
             <div className="box-head">
-              <h3>规划模型 · Pi SDK</h3>
+              <h3>规划模型 · Pi / omp</h3>
               <span className={`pill-tag ${plannerState.provider && plannerState.model ? 'blue' : 'grey'}`}>
-                {plannerState.provider && plannerState.model ? `${plannerState.provider}/${plannerState.model}` : '使用 Pi 默认'}
+                {plannerState.provider && plannerState.model
+                  ? `${plannerState.provider}/${plannerState.model}`
+                  : plannerRecommended
+                    ? `自动推荐：${plannerRecommended.provider}/${plannerRecommended.model}`
+                    : '使用 Pi 默认'}
               </span>
             </div>
 
             <div className="field">
               <div className="box-head">
-                <span>从本机 Pi 已认证模型一键选择</span>
+                <span>
+                  从本机已配置模型选择（支持 {plannerSources.length ? plannerSources.join(' + ') : 'pi + omp'} ·{' '}
+                  {plannerModels.filter((item) => item.image).length} 个视觉模型）
+                </span>
                 <button
                   type="button"
                   className="btn btn-xs"
@@ -1381,11 +1401,12 @@ export function SettingsPane() {
               >
                 <option value="">
                   {plannerModels.length
-                    ? `选择可用模型（已发现 ${plannerModels.length} 个）`
+                    ? `选择可用模型（已发现 ${plannerModels.length} 个，其中 ${plannerModels.filter((item) => item.image).length} 个支持视觉）`
                     : '未发现已认证模型（可在下方手动填写）'}
                 </option>
                 {plannerModels.map((item) => (
                   <option key={`${item.provider}::${item.id}`} value={`${item.provider}::${item.id}`}>
+                    {item.source === 'omp' ? '[omp] ' : '[pi] '}
                     {item.provider} / {item.name || item.id} · {item.image ? '视觉 ✓' : '仅文本'}{item.thinking ? ' · 思考' : ''}
                   </option>
                 ))}
@@ -1398,7 +1419,7 @@ export function SettingsPane() {
                 <input
                   value={provider}
                   onChange={(event) => setProvider(event.target.value)}
-                  placeholder="例如：anthropic / openai / deepseek"
+                  placeholder="例如：magpie / anthropic / openai"
                   spellCheck={false}
                 />
               </label>
@@ -1407,7 +1428,7 @@ export function SettingsPane() {
                 <input
                   value={model}
                   onChange={(event) => setModel(event.target.value)}
-                  placeholder="例如：claude-sonnet-4-5"
+                  placeholder="例如：codex/gpt-6.2-sol 或 claude-sonnet-4-5"
                   spellCheck={false}
                 />
               </label>
@@ -1416,9 +1437,26 @@ export function SettingsPane() {
               <button type="button" className="btn btn-primary" disabled={!connected || busy !== null} onClick={() => void configurePlanner()}>
                 <Icon name="check" size={13} /> 保存并切换规划模型
               </button>
+              {plannerRecommended ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!connected || busy !== null}
+                  onClick={() => {
+                    setProvider(plannerRecommended.provider);
+                    setModel(plannerRecommended.model);
+                    void run('切换推荐视觉模型', 'planner_config', {
+                      provider: plannerRecommended.provider,
+                      model: plannerRecommended.model,
+                    }, 60_000);
+                  }}
+                >
+                  <Icon name="sparkles" size={13} /> 一键使用推荐视觉模型
+                </button>
+              ) : null}
             </div>
             <p className="muted" style={{ fontSize: 11 }}>
-              观察游戏画面需要支持视觉（image）的规划模型；API 凭据仅保存在本机 Pi 配置中，绝不写入会话日志、审计或界面。
+              自动读取本机 ~/.pi/agent 与 ~/.omp/agent/models.yml；在任务聊天栏底部也可随时切换模型。API 凭据绝不写入日志或界面。
             </p>
           </div>
         </article>

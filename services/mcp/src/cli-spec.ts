@@ -246,6 +246,27 @@ function formatObservation(result: unknown): string {
   return lines.join("\n");
 }
 
+function formatLogs(result: unknown): string {
+  if (!isRecord(result)) return formatJson(result);
+  const path = typeof result.path === "string" ? result.path : "";
+  const entries = Array.isArray(result.entries) ? result.entries : [];
+  const lines: string[] = [];
+  if (path) lines.push(`日志文件：${path}（共 ${display(result.total, String(entries.length))} 条）`);
+  if (!entries.length) {
+    lines.push("暂无匹配的日志记录");
+    return lines.join("\n");
+  }
+  for (const item of entries) {
+    if (!isRecord(item)) continue;
+    const rawTs = typeof item.ts === "string" ? item.ts : "";
+    const time = rawTs.length >= 19 ? rawTs.slice(11, 19) : rawTs || "--:--:--";
+    const level = display(item.level, "info").toUpperCase().padEnd(5);
+    const source = display(item.source, "control");
+    lines.push(`[${time}] [${level}] [${source}] ${display(item.message, "")}`);
+  }
+  return lines.join("\n");
+}
+
 function formatExecution(result: unknown): string {
   if (!isRecord(result)) return formatJson(result);
   const lines = [
@@ -802,6 +823,45 @@ export const COMMANDS: CommandSpec[] = [
       };
     },
     format: formatJson,
+  },
+  {
+    key: "logs tail",
+    tokens: ["logs", "tail"],
+    summary: "查看工作台持久化运行日志（studio.log）",
+    usage: "lumine-cli logs tail [--limit 100] [--level info|warn|error] [--source control|model|tunnel|planner|session|rpc] [--search <关键词>]",
+    options: [
+      { name: "limit", placeholder: "<n>", description: "返回条数上限（1-500）" },
+      { name: "level", placeholder: "<level>", description: "级别过滤：info | warn | error" },
+      { name: "source", placeholder: "<source>", description: "模块过滤：control | model | tunnel | planner | session | rpc" },
+      { name: "search", placeholder: "<text>", description: "按关键词过滤" },
+    ],
+    positionals: [],
+    build(ctx) {
+      if (ctx.positionals.length) throw new UsageError("logs tail 不接受位置参数");
+      const args: Record<string, unknown> = {};
+      if (ctx.options.limit !== undefined) {
+        const limit = Number.parseInt(ctx.options.limit, 10);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+          throw new UsageError("--limit 必须是 1 到 500 之间的整数");
+        }
+        args.limit = limit;
+      }
+      if (ctx.options.level) {
+        if (!["info", "warn", "error"].includes(ctx.options.level)) {
+          throw new UsageError("--level 只支持 info、warn 或 error");
+        }
+        args.level = ctx.options.level;
+      }
+      if (ctx.options.source) {
+        if (!["control", "model", "tunnel", "planner", "session", "rpc"].includes(ctx.options.source)) {
+          throw new UsageError("--source 只支持 control、model、tunnel、planner、session 或 rpc");
+        }
+        args.source = ctx.options.source;
+      }
+      if (ctx.options.search) args.search = ctx.options.search;
+      return { operation: "get_logs", args };
+    },
+    format: formatLogs,
   },
 ];
 

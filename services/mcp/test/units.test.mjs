@@ -33,6 +33,7 @@ const EXPECTED_TOOLS = [
   "list_sessions",
   "get_decision_evidence",
   "session_replay",
+  "get_logs",
 ];
 
 test("normalizeBaseUrl accepts only loopback roots", () => {
@@ -57,8 +58,8 @@ test("lock discovery order matches the documented contract", () => {
   assert.match(paths[2], /LuminePlayStudio[\\/]runtime\.json$/);
 });
 
-test("MCP exposes 24 official tools with unique names", () => {
-  assert.equal(TOOL_DEFINITIONS.length, 24);
+test("MCP exposes 25 official tools with unique names", () => {
+  assert.equal(TOOL_DEFINITIONS.length, 25);
   assert.deepEqual([...TOOL_NAMES].sort(), [...EXPECTED_TOOLS].sort());
   assert.equal(new Set(TOOL_NAMES).size, TOOL_NAMES.length);
   const execute = TOOL_DEFINITIONS.find((definition) => definition.name === "execute_subgoal");
@@ -85,6 +86,18 @@ test("CLI parses model restart, tunnel and launch options cleanly", () => {
   assert.deepEqual(tInvocation.args, {
     action: "start",
     ssh: { host: "gpu.example.com", ssh_port: 22222, user: "root", remote_port: 8000, local_port: 8001 },
+  });
+
+  const logs = findCommand(["logs", "tail", "--limit", "50", "--level", "error", "--source", "model", "--search", "health"]);
+  assert.ok(logs);
+  const lParsed = parseOptions(logs.rest, logs.spec.options);
+  const lInvocation = logs.spec.build(lParsed);
+  assert.equal(lInvocation.operation, "get_logs");
+  assert.deepEqual(lInvocation.args, {
+    limit: 50,
+    level: "error",
+    source: "model",
+    search: "health",
   });
 });
 

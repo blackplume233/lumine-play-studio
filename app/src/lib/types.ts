@@ -129,6 +129,8 @@ export interface ModelRuntimeState {
 export interface PlannerConfigState {
   provider: string;
   model: string;
+  image?: boolean;
+  source?: 'omp' | 'pi';
 }
 
 export interface PlannerCatalogModel {
@@ -138,6 +140,50 @@ export interface PlannerCatalogModel {
   image: boolean;
   thinking: boolean;
   available: boolean;
+  source?: 'omp' | 'pi';
+}
+
+export interface PlannerCatalogResponse {
+  models: PlannerCatalogModel[];
+  available_count: number;
+  vision_count?: number;
+  sources?: string[];
+  recommended?: {
+    provider: string;
+    model: string;
+    name: string;
+    image: boolean;
+    source?: 'omp' | 'pi';
+  } | null;
+  active?: {
+    provider: string;
+    model: string;
+    image: boolean;
+    thinking: boolean;
+    source?: 'omp' | 'pi';
+  } | null;
+  configured?: {
+    provider: string;
+    model: string;
+  };
+}
+
+export type StudioLogLevel = 'info' | 'warn' | 'error';
+export type StudioLogSource = 'control' | 'model' | 'tunnel' | 'planner' | 'session' | 'rpc';
+
+export interface StudioLogEntry {
+  id: string;
+  ts: string;
+  level: StudioLogLevel;
+  source: StudioLogSource;
+  message: string;
+  detail?: unknown;
+}
+
+export interface StudioLogsResponse {
+  path: string;
+  total: number;
+  entries: StudioLogEntry[];
 }
 
 export interface TimelineItem {

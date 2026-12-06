@@ -338,6 +338,19 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
     annotations: READ_ONLY,
   },
+  {
+    name: "get_logs",
+    operation: "get_logs",
+    title: "读取工作台日志",
+    description: "返回工作台持久化脱敏日志文件（studio.log）的最近记录与路径，支持按级别、模块与关键词过滤。只读。",
+    schema: {
+      limit: z.number().int().min(1).max(500).optional().describe("返回条数上限（1-500，默认 200）"),
+      level: z.enum(["info", "warn", "error"]).optional().describe("可选：按日志级别过滤"),
+      source: z.enum(["control", "model", "tunnel", "planner", "session", "rpc"]).optional().describe("可选：按来源模块过滤"),
+      search: z.string().min(1).max(200).optional().describe("可选：按关键词模糊过滤"),
+    },
+    annotations: READ_ONLY,
+  },
 ];
 
 export const TOOL_NAMES = TOOL_DEFINITIONS.map((definition) => definition.name);

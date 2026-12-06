@@ -16,16 +16,18 @@ import { Icon } from './lib/icons';
 import { TopBar } from './components/TopBar';
 import { MissionPanel } from './components/MissionPanel';
 import { LibraryPane } from './components/LibraryPane';
+import { LogsPane } from './components/LogsPane';
 import { SettingsPane } from './components/SettingsPane';
 import { Workspace } from './components/Workspace';
 import { Inspector } from './components/Inspector';
 import { EdgePill, OverlayHeader } from './components/OverlayChrome';
 
-type Pane = 'chat' | 'library' | 'settings';
+type Pane = 'chat' | 'library' | 'logs' | 'settings';
 
-const PANES: { id: Pane; label: string; icon: 'chat' | 'grid' | 'settings'; controls: string }[] = [
+const PANES: { id: Pane; label: string; icon: 'chat' | 'grid' | 'file' | 'settings'; controls: string }[] = [
   { id: 'chat', label: '任务', icon: 'chat', controls: 'pane-chat' },
   { id: 'library', label: '游戏库', icon: 'grid', controls: 'pane-library' },
+  { id: 'logs', label: '日志', icon: 'file', controls: 'pane-logs' },
   { id: 'settings', label: '环境', icon: 'settings', controls: 'pane-settings' },
 ];
 
@@ -269,8 +271,10 @@ export function App() {
       />
     ) : pane === 'library' ? (
       <LibraryPane onOpenChat={() => setPane('chat')} onReplay={openLibraryReplay} />
+    ) : pane === 'logs' ? (
+      <LogsPane />
     ) : (
-      <SettingsPane />
+      <SettingsPane onOpenLogs={() => setPane('logs')} />
     );
 
   const banner =

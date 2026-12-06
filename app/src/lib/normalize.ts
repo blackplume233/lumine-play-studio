@@ -385,6 +385,8 @@ export function normalizePlannerConfig(value: unknown): PlannerConfigState {
   return {
     provider: typeof raw.provider === 'string' ? raw.provider : '',
     model: typeof raw.model === 'string' ? raw.model : '',
+    ...(typeof raw.image === 'boolean' ? { image: raw.image } : {}),
+    ...(raw.source === 'omp' || raw.source === 'pi' ? { source: raw.source } : {}),
   };
 }
 
