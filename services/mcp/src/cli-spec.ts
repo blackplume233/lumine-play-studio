@@ -555,6 +555,32 @@ export const COMMANDS: CommandSpec[] = [
     format: formatJson,
   },
   {
+    key: "game action",
+    tokens: ["game", "action"],
+    summary: "按游戏预设的语义动作契约执行程序拆解动作",
+    usage: "lumine-cli game action <action> --expected-epoch <n> [--repeat <1..6>] [--choice <n>] [--session-id <id>]",
+    options: [
+      SESSION_OPTION, EXPECTED_EPOCH_OPTION,
+      { name: "action", placeholder: "<id>", description: "语义动作标识" },
+      { name: "repeat", placeholder: "<1..6>", description: "对白或连续推进次数" },
+      { name: "choice", placeholder: "<n>", description: "select_choice 的选项编号" },
+    ],
+    positionals: [{ name: "action", description: "语义动作标识" }],
+    build(ctx) {
+      if (ctx.positionals.length > 1) throw new UsageError("game action 只接受一个动作标识参数");
+      const action = ctx.positionals[0] ?? ctx.options.action;
+      const args: Record<string, unknown> = {
+        ...sessionArgs(ctx),
+        action,
+        expected_epoch: parseIntOpt(ctx.options["expected-epoch"], "expected-epoch"),
+      };
+      if (ctx.options.repeat !== undefined) args.repeat = parseIntOpt(ctx.options.repeat, "repeat");
+      if (ctx.options.choice !== undefined) args.choice = parseIntOpt(ctx.options.choice, "choice");
+      return gameInvocation("perform_action", args);
+    },
+    format: formatJson,
+  },
+  {
     key: "preset list",
     tokens: ["preset", "list"],
     summary: "列出扩展与游戏预设",

@@ -11,6 +11,7 @@ import { frameAgeMs } from './obs-bridge.mjs';
 import { SessionRuntime } from './session.mjs';
 import { Worker } from './worker.mjs';
 import { GAME_TOOL_NAMES, SEMANTIC_TOOLS, validateGameTool } from './game-tools.mjs';
+import { decomposeSemanticAction, semanticActionCatalog } from './semantic-actions.mjs';
 import { GoalStore } from './goal-store.mjs';
 import { BackgroundTasks } from './background-tasks.mjs';
 
@@ -457,6 +458,7 @@ export class Kernel extends EventEmitter {
   #execution;
   #stoppingInputs;
   #motor;
+  #lastMotor;
   #latestFrame;
   #lastFrameSeen;
   #lastPlannerError;
@@ -565,6 +567,7 @@ export class Kernel extends EventEmitter {
     this.#latestFrame = undefined;
     this.#lastFrameSeen = undefined;
     this.#latestEvent = undefined;
+    this.#lastMotor = undefined;
     this.#change({ target: null, session_id: null, obs: null, preview: null, telemetry: ZERO, sash: null, timeline: [], last_decision: null });
   }
 
@@ -664,8 +667,14 @@ export class Kernel extends EventEmitter {
 
   #traceDecision(id, decision, phase) {
     const { request_id, frame, frame_id, elapsed, after_frame, after_frame_id, thoughts, steps_executed,
-      step, duration, instruction, error, input_sent, stop_reason, source, motor_id, goal_epoch, world_epoch,
+      input_steps, thought_count, step, duration, instruction, error, input_sent, stop_reason, source, motor_id, goal_epoch, world_epoch,
       run_id, tool_call_id, goal_id, request_ms, cursor_frame } = decision;
+    if (id === this.state.session_id && motor_id && this.#lastMotor?.motor_id === motor_id && phase === 'step') {
+      if (Number.isInteger(steps_executed)) this.#lastMotor.steps_executed = steps_executed;
+      if (Number.isInteger(input_steps)) this.#lastMotor.input_steps = input_steps;
+      if (Number.isInteger(thought_count)) this.#lastMotor.thought_count = thought_count;
+      this.#lastMotor.last_step_input = Boolean(input_sent);
+    }
     const actions = phase === 'step' && Array.isArray(decision.actions) ? decision.actions : undefined;
     const slices = phase === 'step' && Array.isArray(decision.slices) ? decision.slices : undefined;
     const diagnostic = phase === 'step' && typeof decision.diagnostic === 'boolean' ? decision.diagnostic : undefined;
@@ -673,7 +682,8 @@ export class Kernel extends EventEmitter {
     const raw = phase === 'step' && typeof decision.raw === 'string' ? this.#safe(decision.raw).slice(0, 800) : undefined;
     this.#timeline('model', { type: 'decision', phase, request_id, frame, frame_id, frame_elapsed: elapsed,
       frame_url: localMedia(id, frame), after_frame, after_frame_id, after_frame_url: localMedia(id, after_frame),
-      thoughts, steps_executed, step, duration, instruction, error, input_sent, stop_reason,
+      thoughts, steps_executed, ...(input_steps !== undefined && { input_steps }), ...(thought_count !== undefined && { thought_count }),
+      step, duration, instruction, error, input_sent, stop_reason,
       source, motor_id, goal_epoch, world_epoch, run_id, tool_call_id, goal_id, thought, raw, request_ms, cursor_frame,
       ...(actions === undefined ? {} : { actions }),
       ...(slices === undefined ? {} : { slices }),
@@ -842,6 +852,7 @@ export class Kernel extends EventEmitter {
       this.#latestFrame = undefined;
       this.#lastFrameSeen = undefined;
       this.#latestEvent = undefined;
+      this.#lastMotor = undefined;
       this.#change({ target: null, session_id: null, obs: null, preview: null, telemetry: ZERO, sash: null, timeline: [], last_decision: null });
       if (!binding) return { finished: true };
       this.#persistPreset(binding);
@@ -1040,6 +1051,10 @@ export class Kernel extends EventEmitter {
 
   #clearMotor(motor = this.#motor, status = 'completed', result) {
     if (!motor || motor !== this.#motor) return;
+    if (this.#lastMotor?.motor_id === motor.id) {
+      this.#lastMotor.state = status;
+      this.#lastMotor.stop_reason = result?.stop_reason ?? null;
+    }
     this.#motor = undefined;
     this.#tacticalEvent = undefined;
     motor.signal?.removeEventListener('abort', motor.onAbort);
@@ -1073,6 +1088,16 @@ export class Kernel extends EventEmitter {
   async #gameOperation(operation, args, caller, signal, options = {}) {
     const { approved = false, source = 'user', tacticalMotor, goalId: ownerGoal, sequence, trace = {} } = options;
     if (this.#stoppingInputs) throw new ControlError('busy', '正在停止当前输入', 409);
+    if (operation === 'perform_action' && !options.decomposedAction) {
+      const fields = validateGameOperation('perform_action', args);
+      if (!this.#binding?.profile) throw new ControlError('invalid_state', '请先选择游戏预设');
+      let decomposed;
+      try { decomposed = decomposeSemanticAction(this.#binding.profile, fields); }
+      catch (error) { throw new ControlError('invalid_argument', error.message); }
+      const receipt = await this.#gameOperation(decomposed.operation, decomposed.args, caller, signal,
+        { ...options, decomposedAction: decomposed.decomposed });
+      return { ...receipt, action: fields.action, decomposed: decomposed.decomposed };
+    }
     if (operation === 'ui_sequence' && !sequence) return this.#sequence(args, caller, signal, options);
     const oneShot = approved && SEMANTIC_TOOLS.has(operation) && this.#canApprove(caller);
     const authority = oneShot ? undefined : this.#requireDelegate(caller);
@@ -1111,6 +1136,8 @@ export class Kernel extends EventEmitter {
         void this.#tasks.cancel(motor.id, '控制请求已取消').catch(() => {});
       };
       this.#motor = motor;
+      this.#lastMotor = { motor_id: motor.id, instruction: fields.instruction, steps_executed: 0,
+        input_steps: 0, thought_count: 0, last_step_input: false, state: 'running', stop_reason: null };
       signal?.addEventListener('abort', motor.onAbort, { once: true });
     }
     const grantId = authority?.grantId ?? randomUUID().replaceAll('-', '');
@@ -1174,6 +1201,7 @@ export class Kernel extends EventEmitter {
           released: result.released }),
         ...(sequence && { sequence_id: sequence.id, steps_executed: result.steps_executed,
           elapsed_ms: result.elapsed_ms, released: result.released, stop_reason: result.stop_reason }),
+        ...(options.decomposedAction && { action: options.decomposedAction.action, decomposed: options.decomposedAction }),
         ...(SEMANTIC_TOOLS.has(operation) ? {
           frame: semantic?.after_frame, frame_id: semantic?.after_frame_id, frame_url: semantic?.after_frame_url,
           before_frame: semantic?.before_frame, before_frame_id: semantic?.before_frame_id, before_frame_url: semantic?.before_frame_url,
@@ -1255,7 +1283,10 @@ export class Kernel extends EventEmitter {
           captured_at: Number.isFinite(this.#lastFrameSeen.captured_at) ? this.#lastFrameSeen.captured_at : null }
       : null;
     const obs = this.state.obs;
-    return { ...context, playbook: this.#binding.profile.playbook, preview, sampled_at: Date.now(), latest_event: this.#latestEvent ?? null,
+    return { ...context, playbook: this.#binding.profile.playbook,
+      semantic_actions: semanticActionCatalog(this.#binding.profile),
+      last_motor: this.#lastMotor ? { ...this.#lastMotor } : null,
+      preview, sampled_at: Date.now(), latest_event: this.#latestEvent ?? null,
       capture: obs && { state: obs.state, capture_backend: obs.capture_backend, fps: obs.fps,
         preview_fps: obs.preview_fps ?? null, frame_age_ms: obs.frame_age_ms ?? null, last_frame: last,
         uipi_elevated: obs.uipi_elevated, target_integrity: obs.target_integrity,
@@ -1301,7 +1332,8 @@ export class Kernel extends EventEmitter {
 
   #gameEvent(record) {
     const { event, world_epoch, interaction_mode, reason, frame_id, session_id } = record;
-    this.#latestEvent = { event, world_epoch, interaction_mode, reason, frame_id };
+    this.#latestEvent = { event, world_epoch, interaction_mode, reason, frame_id,
+      ...(event === 'motor_stalled' && this.#lastMotor && { motor_stats: { ...this.#lastMotor } }) };
     if (Number.isSafeInteger(world_epoch)) this.#tasks.signal({ ...this.#latestEvent, type: 'world_epoch', session_id });
     this.#tasks.signal({ ...this.#latestEvent, type: 'state', session_id });
     this.#timeline('control', { type: 'game_event', ...this.#latestEvent, source: 'tactical_ui' });
@@ -1719,7 +1751,8 @@ export class Kernel extends EventEmitter {
       const id = this.state.session_id;
       const profile = this.#binding?.profile;
       const config = await this.planner.request('open', { ...candidate, session_id: id ?? 'configuration',
-        pi_prompt: profile?.pi_prompt, playbook: profile?.playbook }, 45_000);
+        pi_prompt: profile?.pi_prompt, playbook: profile?.playbook,
+        ...(profile && { semantic_actions: semanticActionCatalog(profile) }) }, 45_000);
       this.#plannerBinding = undefined;
       this.#saveSettings({ ...this.settings, ...candidate });
       Object.assign(this.settings, candidate);
@@ -1824,7 +1857,8 @@ export class Kernel extends EventEmitter {
     try {
       if (this.#plannerBinding !== run.id) {
         const opened = await this.planner.request('open', { ...this.#plannerOptions(), session_id: run.id,
-          pi_prompt: this.#binding.profile.pi_prompt, playbook: this.#binding.profile.playbook });
+          pi_prompt: this.#binding.profile.pi_prompt, playbook: this.#binding.profile.playbook,
+          semantic_actions: semanticActionCatalog(this.#binding.profile) });
         this.#plannerBinding = run.id;
         if (opened?.provider && opened?.model) {
           this.#change({
@@ -2017,7 +2051,10 @@ export class Kernel extends EventEmitter {
       case 'get_studio_context': {
         const { label, controls, scenario, playbook } = this.#binding.profile;
         const { autonomy, owner, sash, allow_external, timeline } = this.state;
-        return { preset: { label, controls, scenario, ...(playbook && { playbook }) }, autonomy, owner, sash, allow_external,
+        const semanticActions = semanticActionCatalog(this.#binding.profile);
+        return { preset: { label, controls, scenario, ...(playbook && { playbook }),
+          ...(semanticActions.length && { semantic_actions: semanticActions }) }, autonomy, owner, sash, allow_external,
+          last_motor: this.#lastMotor ? { ...this.#lastMotor } : null,
           endpoint: this.#activeApi().base_url, timeline: timeline.slice(-8) };
       }
       case 'inspect_recent_decisions': {

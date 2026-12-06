@@ -103,6 +103,7 @@ const GAME_TITLES: Record<string, string> = {
   update_goal: "更新连续执行目标",
   pause_motor: "暂停或恢复连续执行",
   stop_motor: "停止连续执行",
+  perform_action: "执行预设语义动作",
   ui_click: "点击游戏控件",
   ui_type_text: "输入游戏文字",
   ui_tap_key: "按游戏键位",

@@ -116,7 +116,9 @@ test("MCP registers the required operations under unique tool names", () => {
 
 test("shared game tool contract validates epoch, targets, keys, text and defaults", () => {
   assert.deepEqual(GAME_TOOL_NAMES, new Set(GAME_TOOLS.map(({ name }) => name)));
-  assert.deepEqual(SEMANTIC_TOOLS, new Set(["ui_click", "ui_type_text", "ui_tap_key", "ui_hold_keys", "ui_scroll", "ui_sequence"]));
+  assert.deepEqual(SEMANTIC_TOOLS, new Set(["perform_action", "ui_click", "ui_type_text", "ui_tap_key", "ui_hold_keys", "ui_scroll", "ui_sequence"]));
+  assert.deepEqual(validateGameTool("perform_action", { action: " Advance-Dialogue ", repeat: 4, expected_epoch: 7 }),
+    { action: "advance_dialogue", repeat: 4, expected_epoch: 7 });
   assert.deepEqual(validateGameTool("pause_motor", {}), { paused: true });
   assert.deepEqual(validateGameTool("pause_motor", { paused: false }), { paused: false });
   assert.deepEqual(validateGameTool("update_goal", { instruction: "  Next room  ", expected_epoch: 0 }),

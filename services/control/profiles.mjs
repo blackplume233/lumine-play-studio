@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { validateSemanticActions } from './semantic-actions.mjs';
 
 const MAX_MANIFEST_SIZE = 256 * 1024;
 const IDENTIFIER = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -250,6 +251,9 @@ async function loadExtension(path) {
     profile.game_context = gameContext(Object.hasOwn(profile, 'game_context') ? profile.game_context : {}, hasFractionalToken);
     if (Object.hasOwn(profile, 'lumine_profile')) profile.lumine_profile = normalizeLumineProfile(profile.lumine_profile);
     if (Object.hasOwn(profile, 'playbook')) profile.playbook = normalizePlaybook(profile.playbook);
+    if (Object.hasOwn(profile, 'semantic_actions')) {
+      profile.semantic_actions = validateSemanticActions(profile.semantic_actions, normalizeKey, normalizeIntent);
+    }
   }
   data.sha256 = digest(raw);
   return data;

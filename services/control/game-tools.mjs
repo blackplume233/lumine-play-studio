@@ -33,6 +33,13 @@ function step(type, properties, required) {
 }
 
 const semanticTools = [
+  gameTool('perform_action', '按当前游戏预设的语义动作契约执行离散动作或宏序列（如开面板、交互、确认、取消、选编号或快进无分支对白），由程序自动拆解并核验。', {
+    action: { type: 'string', minLength: 1, maxLength: 64, description: '语义动作标识，如 open_footprints、open_bag、interact、advance_dialogue、confirm、cancel、select_choice' },
+    repeat: { type: 'integer', minimum: 1, maximum: 6, description: '对白快进时的连续推进次数（可选，默认 6）' },
+    choice: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: 'select_choice 时从 1 开始的可见选项编号' },
+    target,
+    expected_epoch: expectedEpoch,
+  }, ['action', 'expected_epoch']),
   gameTool('ui_click', '点击画面中可见的游戏控件。受玩家授权和当前游戏状态约束。', {
     target,
     button,
@@ -174,10 +181,14 @@ export function validateGameTool(name, args) {
   if (name === 'ui_type_text' && (!validated.text.isWellFormed() || /[\u0000-\u001f\u007f-\u009f]/u.test(validated.text))) {
     throw new TypeError(`${name}.text 包含控制字符或孤立代理项`);
   }
-  for (const field of ['instruction', 'reason', 'key', 'intent']) {
+  for (const field of ['instruction', 'reason', 'key', 'intent', 'action']) {
     if (validated[field] === undefined) continue;
     validated[field] = validated[field].trim();
     if (!validated[field]) throw new TypeError(`${name}.${field} 不能为空`);
+  }
+  if (validated.action) {
+    validated.action = validated.action.toLowerCase().replace(/[\s-]+/g, '_');
+    if (!/^[a-z][a-z0-9_]{0,63}$/.test(validated.action)) throw new TypeError('perform_action.action 格式无效');
   }
   if (validated.key) validated.key = validated.key.toLowerCase();
   if (validated.intent) validated.intent = validated.intent.toLowerCase().replace(/[\s-]+/g, '_');

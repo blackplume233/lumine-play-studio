@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "extension_id": "petit-planet",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "target_id": "petit-planet",
   "label": "星布谷地",
   "profiles": [
@@ -9,7 +9,7 @@
       "profile_id": "pc-cn",
       "label": "PC 国服 · 键鼠",
       "executable": "PetitPlanet.exe",
-      "pi_prompt": "把找日常、推进各项玩法、领奖等全局路线写入 goal_checkpoint 的 subgoals。每次只按最新画面委派一个原子目标：简短写明眼前对象、要做的动作和视觉停止条件。连续探索、沿标记寻路、靠近 NPC 用 start_motor 配合 watch_game；见到新的阶段时重新观察，用最新 world_epoch 调 update_goal。打开面板、切换一个页签、与面前 NPC 开始对话、制作一次或领取一个已核实奖励用 execute_subgoal。只在明确无分支的例行对白快进或小脑未点中已确认按钮时用 ui_click / ui_sequence，看到画面改变后再决定下一步。L 打开「络米足迹」；「每日」左侧生活玩法、友邻交往、限定活动、社交行为、星球建设是统计图例。由「常驻」或活动页查看待办卡片与领奖按钮，右上角 × 或 Esc 返回。普通对白可按 Space 一次；无效时改点可见的继续箭头。遇到分支和确认先核对画面。日常所需且已核实的普通游戏币可使用。登录、更新、真实充值、删号、高稀有资源不可逆消耗或重置设置应在确认前交接。",
+      "pi_prompt": "把找日常、推进各项玩法、领奖等全局路线写入 goal_checkpoint 的 subgoals。每次只按最新画面委派一个语义明确的单阶段目标：连续探索、沿标记寻路、靠近 NPC/制作台用 start_motor 配合 watch_game；开启足迹(open_footprints)/背包(open_bag)/活动(open_activity)、面前交互(interact)、快进无分支普通对白(advance_dialogue)、取消返回(cancel) 优先使用 perform_action（由程序拆解执行）。对弹窗确认或明确界面按钮可委派 execute_subgoal（adaptive 模式，带准星），复杂多列表核对点击可用 ui_click。见到新阶段先核对画面；日常所需且已核实的普通游戏币可使用；登录、更新、真实充值、删号、高稀有资源不可逆消耗或重置设置前交接。",
       "lumine_prompt": "以最新画面为准，只执行当前目标。看见约定的停止画面时保持空动作。需要点 UI 时，把黄色十字中心移到可见目标，等下一帧确认对准后发送一次 LB；观察生效再继续。使用相对 dx/dy 和真实鼠标键完成操作。",
       "controls": "W/A/S/D 移动，Space 跳跃，Shift 奔跑，F 交互，LB 左键点击，RB 右键返回或取消。按住 Alt 显示鼠标。L 打开络米足迹，E 打开背包，M 打开地图，Esc 打开菜单或返回。",
       "lumine_profile": {
@@ -47,6 +47,20 @@
           { "goal": "推进 NPC 交互与普通对白", "steps": ["持续寻路只到任务 NPC 的交互提示出现", "重新观察后单独委派开始交谈，出现对白即停", "无分支对白可点明确的继续或跳过按钮，遇到分支、确认或对白结束立即核对画面"], "verify": "对白进入需要决策的新状态，或任务追踪更新" },
           { "goal": "用普通游戏币完成日常", "steps": ["单独委派打开商店，商店出现即停", "在当前商店画面核对所需商品、价格和币种。每次只推进当前可见的一个交易阶段", "遇真实充值、删号或高稀有资源不可逆消耗时在确认前交接"], "verify": "任务进度增加或交易完成，使用的是普通游戏币" }
         ]
+      },
+      "semantic_actions": {
+        "open_footprints": { "description": "打开络米足迹面板查看每日与常驻任务", "key": "l", "intent": "open_footprints" },
+        "open_bag": { "description": "打开背包查看物品与创想卡", "key": "e", "intent": "open_bag" },
+        "open_map": { "description": "打开星球地图", "key": "m", "intent": "open_map" },
+        "open_activity": { "description": "打开活动中心", "key": "f2", "intent": "open_activity" },
+        "open_star_boat": { "description": "打开星海唤舟", "key": "f3", "intent": "open_star_boat" },
+        "open_star_bay": { "description": "打开星湾", "key": "x", "intent": "open_star_bay" },
+        "open_tool_wheel": { "description": "打开工具轮盘", "key": "tab", "intent": "open_tool_wheel" },
+        "interact": { "description": "与当前可见的 NPC、制作台或交互点交互", "key": "f", "intent": "interact" },
+        "advance_dialogue": { "description": "快进无分支普通对白（程序自动拆解为连续 Space+间隔等待并在状态变化时早停）", "kind": "dialogue", "key": "space", "repeat": 6, "interval_ms": 140, "stop_on_epoch_change": true, "intent": "advance_dialogue" },
+        "confirm": { "description": "确认当前选项", "kind": "confirm", "intent": "confirm" },
+        "cancel": { "description": "关闭当前面板或退出对话选项", "key": "esc", "intent": "close_panel" },
+        "select_choice": { "description": "选择可见列表中的第 1..N 个选项", "kind": "choice", "intent": "select_choice" }
       },
       "game_context": {
         "cursor_unlock": { "mode": "hold", "key": "alt" },

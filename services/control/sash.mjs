@@ -696,7 +696,7 @@ export class SashRunner {
     const result = { ...run.trace, request_id: run.request_id, submission_session_id: run.session_id, instruction: run.instruction,
       submitted: false, input_sent: false, slices: [], diagnostic: run.diagnostic, grant_id: run.grant_id ?? null,
       grant_mode: boundedAdmission?.grant_mode ?? (continuous ? 'delegate' : null), sash: this.#sash,
-      steps_executed: 0, thoughts: [], stop_reason: run.diagnostic ? 'diagnostic' : 'max_steps' };
+      steps_executed: 0, input_steps: 0, thought_count: 0, thoughts: [], stop_reason: run.diagnostic ? 'diagnostic' : 'max_steps' };
     let lastFrame = 0;
     this.#syncClock(run, boundedAdmission?.elapsed);
     let afterElapsed = this.#elapsed(run.binding);
@@ -858,6 +858,11 @@ export class SashRunner {
             result.thoughts.push(...step.thoughts);
           }
           if (!failure || step.slices.length) result.steps_executed++;
+          if (step.input_sent) result.input_steps++;
+          if (step.thought) result.thought_count++;
+          step.steps_executed = result.steps_executed;
+          step.input_steps = result.input_steps;
+          step.thought_count = result.thought_count;
           step.duration = round((performance.now() - started) / 1000);
           await this.#save(run, { ...step, phase: 'step' });
           const { raw, prompt, submission_session_id, ...publicStep } = step;

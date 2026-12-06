@@ -77,7 +77,8 @@ async function fakeSession(t, { data, service }) {
   t.mock.method(session, 'request', async (op, args) => {
     requests.push({ op, ...args });
     switch (op) {
-      case 'library': return { extensions: [{ extension_id: preset.extension_id, profiles: [{ ...preset, label: 'Test game', controls: 'W', scenario: 'Hall' }] }] };
+      case 'library': return { extensions: [{ extension_id: preset.extension_id,
+        profiles: [{ ...preset, label: 'Test game', controls: 'W', scenario: 'Hall', ...fixture.profile }] }] };
       case 'attach': return { session_id: sessionId, target };
       case 'grant':
         grant = { id: args.grant_id, mode: args.mode };
@@ -1630,3 +1631,50 @@ test('diagnostic snapshot includes the same redacted Pi error as AG-UI and the a
   assert.equal(state.agent.error, expected);
   assert.ok(!JSON.stringify(body).includes('provider-test-credential'));
 });
+
+test('perform_action programmatically decomposes semantic actions and last_motor tracks motor execution telemetry', async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service, data } = studio;
+  const session = await fakeSession(t, studio);
+  await mkdir(join(data, 'sessions', sessionId, 'frames'), { recursive: true });
+  await writeFile(join(data, 'sessions', sessionId, afterFrame), Buffer.from([0xff, 0xd8, 0xff]));
+  session.profile = {
+    game_context: { semantic_bindings: { dialogue_advance_keys: ['space'], confirm_keys: ['enter'], cancel_keys: ['esc'] } },
+    semantic_actions: { open_footprints: { description: '打开足迹', key: 'l', intent: 'open_footprints' } },
+  };
+  session.sequence = (args) => ({ input_sent: true, steps_executed: args.steps.length, released: true,
+    after_frame_id: 3, after_frame: afterFrame, world_epoch: 7 });
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  await attach(call);
+  await call('set_external_access', { allow_external: true }, ui);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  const delegated = await call('delegate_goal', { text: 'Advance dialogue and walk to bench' }, { caller: 'mcp' });
+  assert.equal(delegated.status, 200);
+  await pi.prompted;
+
+  const dialogue = await pi.tool('perform_action', { action: 'advance_dialogue', repeat: 3, expected_epoch: 7 });
+  assert.equal(dialogue.error, undefined);
+  assert.equal(dialogue.result.action, 'advance_dialogue');
+  assert.equal(dialogue.result.decomposed.strategy, 'dialogue_burst');
+  assert.equal(dialogue.result.decomposed.step_count, 5);
+  assert.equal(dialogue.result.steps_executed, 5);
+
+  const started = await pi.tool('start_motor', { instruction: 'Walk to workbench', expected_epoch: 7 });
+  assert.equal(started.error, undefined);
+  const motorId = started.result.motor_id;
+  service.kernel.session.emit('record', {
+    type: 'decision', phase: 'step', session_id: sessionId, motor_id: motorId, request_id: `${motorId}:11`,
+    step: 11, steps_executed: 11, input_steps: 4, thought_count: 1, input_sent: true,
+    frame: firstFrame, frame_id: 1, elapsed: 2.5,
+  });
+  const context = (await pi.tool('get_game_context')).result;
+  assert.deepEqual(context.last_motor, {
+    motor_id: motorId, instruction: 'Walk to workbench', steps_executed: 11,
+    input_steps: 4, thought_count: 1, last_step_input: true, state: 'running', stop_reason: null,
+  });
+  assert.ok(context.semantic_actions.some(({ action }) => action === 'open_footprints'));
+  await pi.tool('stop_motor', { reason: 'done' });
+  pi.finish('Completed semantic decomposition check');
+});
+
