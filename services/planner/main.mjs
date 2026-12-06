@@ -1,3 +1,7 @@
+/**
+ * Planner service bridging Pi SDK (`@earendil-works/pi-coding-agent`, MIT)
+ * with Lumine Play Studio control RPC. See ../../THIRD_PARTY_NOTICES.md.
+ */
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';

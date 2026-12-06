@@ -86,3 +86,9 @@ MCP 客户端可配置标准 stdio 或本机 Streamable HTTP。完整工具、�
 | NSIS | Tauri Windows 安装程序。 [构建说明](https://v2.tauri.app/distribute/windows-installer/) |
 
 本机验收进度见 [实施计划](plan.md#里程碑)。
+
+## 开源许可与引用说明
+
+- 本仓库源码采用 [Apache License 2.0](LICENSE) 开源。
+- 所有集成、改编、参考的第三方项目、SDK、设计规范、模型权重索引、示例截图及游戏商标归属见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [references.md](references.md)。
+- 向 GitHub 等外部远端上传前，必须遵循 [发布脱敏、版权与第三方引用标注规范](.memerig/spec/publishing-and-attribution.md) 完成脱敏检查与引用核对。

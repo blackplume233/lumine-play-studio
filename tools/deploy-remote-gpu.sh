@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Lumine 2 远端 GPU 一键部署与启动脚本（适用于优云智算 / AutoDL / 恒源云 / 阿里云等 Ubuntu 22.04/24.04 GPU 主机）
+# 上游引用：部署并启动 LumineResearch/Lumine2 (commit 149cc3e, Apache-2.0) 及 Hugging Face 权重（见 ../THIRD_PARTY_NOTICES.md）
 # 用法：
 #   bash deploy-remote-gpu.sh                  # 自动检查、下载校验权重、安装并前台启动
 #   bash deploy-remote-gpu.sh --daemon         # 后台启动并等待 /health 就绪

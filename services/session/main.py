@@ -1,4 +1,10 @@
-"""Windows session process. stdin/stdout carry JSON Lines, never input authority from Pi."""
+"""Windows session process. stdin/stdout carry JSON Lines, never input authority from Pi.
+
+Third-party integrations:
+- Integrates LumineResearch/Lumine2 (`lumine2_client.env.windows_input`,
+  `lumine2_client.model.action_protocol`, and SASH server API/prompt; Apache-2.0).
+  See ../../THIRD_PARTY_NOTICES.md.
+"""
 from __future__ import annotations
 
 import base64
