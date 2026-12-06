@@ -1,10 +1,10 @@
 # Lumine Play Studio
 
-中文 Windows 游戏助手。Tauri 工作台、`lumine-cli` 和 `lumine-mcp` 连接同一个本机控制服务。Pi 负责规划与观察，Lumine 2 生成有界键鼠动作。授权、录像和证据由本机管理。
+面向 Windows 的 AI **Player Studio**：利用多种 AI 能力快速构建各类游戏的自动游玩适配器，并在适配完成后真正实现自主游玩。以**全权托管**为核心目标，同时支持逐步迭代**人类陪伴助手**模式。Tauri 工作台、`lumine-cli` 和 `lumine-mcp` 连接同一个本机控制服务，Pi 负责规划与观察，Lumine 2 生成有界键鼠动作，授权、录像和证据由本机管理。
 
 ## 新设备一键部署与打包
 
-换到新 Windows 电脑（推荐 ≥24 GB 显存用于单卡与 3D 游戏共存，或配合远端 GPU 端口转发）时，完整步骤与依赖锁定见 [新设备部署指南](SETUP.md) 与 [外部参考锁定清单](references.lock.json)。
+换到新 Windows 电脑时，安装步骤、显存建议和依赖版本见部署指南和锁定清单。 [新设备部署指南](SETUP.md) · [外部参考锁定清单](docs/references.lock.json)
 
 ```powershell
 # 一键检查环境、克隆固定版本 Lumine2、安装全部依赖并构建 CLI/MCP
@@ -14,7 +14,7 @@ powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Verify
 powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -DownloadModel -InstallWslServer -BuildPackage
 ```
 
-如需手动安装与开发启动（开发机需要 Node.js 22.x、Python 3.13、Rust/MSVC、WebView2、FFmpeg 与官方 Lumine 2 检出）：
+如需手动安装与开发启动，需准备 Node.js 22.x、Rust/MSVC、WebView2 和 FFmpeg。打包脚本使用 Python，官方 Lumine 2 检出供可选本机推理服务使用。
 
 ```powershell
 npm --prefix services/control ci
@@ -22,7 +22,7 @@ npm --prefix services/planner ci
 npm --prefix services/mcp ci
 npm --prefix services/mcp run build
 npm --prefix app ci
-python -m pip install -r services/session/requirements.txt
+cargo build --no-default-features --manifest-path app/src-tauri/Cargo.toml --bin lumine-win --bin lumine-obs
 npm --prefix app run tauri -- dev
 ```
 
@@ -30,13 +30,13 @@ Windows 安装包与便携包使用同一份捆绑运行时。在仓库根目录
 
 ```powershell
 $env:CARGO_BUILD_JOBS = "2"
-python tools/package-windows.py --python-embed .local/python-3.13.5-embed-amd64.zip --output .local/release-tauri
+python tools/package-windows.py --output .local/release-tauri
 ```
 
 只运行 `cargo check` 时，可先用同样的参数替换 `--output` 为 `--stage-only` 准备资源。旧 NSH 源码存于 `legacy/app-nsh/`。
 ## 安装与配置
 
-1. 在支持 x64 的 Windows 10 或 11 运行 `LuminePlayStudio-0.1.0-win64-setup.exe`。便携包解压后打开 `Lumine Play Studio.exe`（控制 HoYoPlay / WeGame 等管理员权限游戏时请**右键以管理员身份运行**）。产品包附带 Python、Node.js 和 FFmpeg。
+1. 在支持 x64 的 Windows 10 或 11 运行 `LuminePlayStudio-0.1.0-win64-setup.exe`。便携包解压后打开 `Lumine Play Studio.exe`。产品包附带 Node.js、`lumine-win`、`lumine-obs` 和 FFmpeg。需要向管理员权限游戏发送输入时，以管理员身份启动 Studio。
 2. 在「环境 → 推理 API」中管理连接档案并运行健康检查或首帧测试。「远端隧道与本机部署」提供可选的 SSH 隧道、WSL2 启停、权重管理和启动参数。顶部「日志」可在任务、游戏库和环境页面随时打开。
 3. Pi 的模型沿用标准 `~/.pi/agent/auth.json` 与 `models.json`。在「环境」中会自动列出本机已认证可用的模型并标注视觉/思考能力，可下拉一键切换。自定义 provider 配置格式见 [Pi 模型配置](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md)。
 4. 游戏库内置《星布谷地》（[petit-planet.json](extensions/petit-planet.json)）、《蓝色星原：旅谣》（[azur-promilia.json](extensions/azur-promilia.json)）与 Steam 版《Samsara Room》（[samsara-room.json](extensions/samsara-room.json)），也可导入任意声明式 JSON 扩展。
@@ -56,6 +56,7 @@ python tools/package-windows.py --python-embed .local/python-3.13.5-embed-amd64.
 
 ```powershell
 node services/mcp/dist/cli.js window list --json
+node services/mcp/dist/cli.js diag --json
 node services/mcp/dist/cli.js session list --json
 node services/mcp/dist/mcp.js
 ```
@@ -70,6 +71,7 @@ MCP 客户端可配置标准 stdio 或本机 Streamable HTTP。完整工具、�
 | 找不到游戏窗口 | 先在发行平台进入游戏。检查目标进程是不是清单指定的可执行文件，窗口是否最小化。 |
 | Pi 报告模型只支持文本 | 改用 Pi 注册表中声明支持图像输入、也能调用工具的模型。 |
 | 启动游戏后没有动作 | 确认前台是已附加的游戏并已授权。检查决策记录中是否收到空动作、发生焦点丢失或旧请求被取消。 |
+| 实时画面停住或输入受限 | 运行 `lumine-cli diag --json` 查看采集后端、FPS、画面变化和窗口与执行端的完整性级别。跨权限观察需要游戏处于前台且客户区可见。 |
 | 录像没有 MP4 | 查看会话目录中的 `frames/` 与帧索引。编码失败时逐帧数据仍会保留。 |
 
 ## 组件与许可
@@ -83,11 +85,11 @@ MCP 客户端可配置标准 stdio 或本机 Streamable HTTP。完整工具、�
 | Pi SDK | 0.74.0，MIT。 [源码](https://github.com/earendil-works/pi) |
 | Lumine 2 | `149cc3e`，Apache-2.0。 [源码与许可](https://github.com/LumineResearch/Lumine2) |
 | Node.js | 22.17.1，MIT 与第三方声明。 [许可](https://github.com/nodejs/node/blob/v22.17.1/LICENSE) |
-| Python | 3.13.5，PSF 许可。 [许可](https://docs.python.org/3.13/license.html) |
+| Python | 供打包和旧版回归测试使用。 [许可](https://docs.python.org/3.13/license.html) |
 | FFmpeg | 本机验证使用 Gyan 9.0.1 full build，启用 GPL 组件。 [FFmpeg 法律说明](https://ffmpeg.org/legal.html) · [构建来源](https://www.gyan.dev/ffmpeg/builds/) |
 | NSIS | Tauri Windows 安装程序。 [构建说明](https://v2.tauri.app/distribute/windows-installer/) |
 
-本机验收进度见 [实施计划](plan.md#里程碑)。
+本机验收进度见 [实施计划](docs/plan.md#里程碑)。
 
 ## 开源许可与引用说明
 

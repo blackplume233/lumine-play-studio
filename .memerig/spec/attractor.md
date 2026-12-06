@@ -4,15 +4,24 @@
 
 ## Purpose and confirmed direction
 
-- **外部 Agent → Studio 内部 Agent → Studio 内部 Runner**。外部 Agent 通过受支持的接口向已启动的 Studio 内部 Agent 提交目标、观察进度和结果，并可停止任务。内部 Agent 负责理解目标与推进任务，内部 Runner 执行实际操作并返回结果。Studio 内的对话与外部委托应进入同一内部 Agent 运行路径。
+- **核心定位：AI 驱动的 Player Studio（用户明确确立）**。项目的首要目标不是做一个普通的桌面辅玩外壳，而是作为一个 **Player Studio**：利用各种 AI 能力**快速为各类游戏构建自动游玩适配器（Adapter）**，并且在适配完成后**能真正把这类游戏玩好**。
+- **游玩模式与优先级（用户明确确立）**：
+  - **全权托管（核心目标）**：AI 端到端理解游戏规则、界面与当前局势，自主规划、持续执行并完成目标，真正把游戏玩好。
+  - **人类陪伴助手（次要目标，渐进迭代）**：在人类主导游玩时提供建议、局部托管、接管/交还与复盘交互，作为在核心能力之上慢慢迭代的模式。
+- **AgentBrain 与 SubBrain 协作**。AgentBrain 理解玩家意图、制定目标与优先级，管理 SubBrain 的执行上下文并委托中轴任务。SubBrain 在目标和玩家授权范围内自主安排局部步骤、观察结果并判断继续、重试、恢复或结束，向 AgentBrain 回报进度、结果和需要交接的情况。AgentBrain 根据反馈决定更新目标、重规划、停止或交接。
+- **AgentBrain 管理完整模型上下文**。Studio 应能控制 AgentBrain 每轮推理使用的系统指令、通用与游戏专属技能、对话和任务历史、画面、状态、工具定义与执行回执。AgentBrain 按当前任务和绑定游戏为 SubBrain 选择并更新所需的上下文。切换游戏时，游戏专属上下文、工具和执行能力一并切换，旧会话的在途决策与动作失效。
+- **游戏适配是一整套能力契约**。为一个游戏提供基础上下文（游戏知识、状态与观察）、工具支持、Action 集（动作语义、适用条件与可观察结果），以及输入约定（如何把 Action 映射为该游戏支持的物理输入）。模型可见的工具和 Action 应与当前会话的实际执行能力对应。执行器编排并核验动作，输入驱动发出物理输入，沿用玩家授权和原生输入安全边界。
+- **SubBrain 支持多种实现**。Lumine 2 是当前主要方案。长期通过稳定的任务、上下文和反馈约定接入其他 SubBrain 实现，根据游戏适配和任务所需能力装配。AgentBrain 的委托和监督逻辑应能复用，具体模型协议与动作表示由各实现处理。
+- **输入输出可追踪**。监控覆盖 AgentBrain 和 SubBrain 的模型输入与输出、委托与回执，以及游戏画面、动作提案、实际输入与执行结果。通过关联同一任务的上下文、决策和执行证据，支持实时观察与历史复盘。
+- **外部 Agent 可组合 Studio 的全部产品操作**。外部 Agent 可以代玩家向 AgentBrain 提交目标，也可以直接委托和控制 SubBrain，还可以制作、校验、试跑及启用游戏适配。桌面和外部委托共用能力契约。各调用主体按身份、会话授权和操作权限执行。具体边界与验收见 [技术架构规划](../../docs/architecture.md)。
 - **AI 友好的程序架构（用户明确确立）**：代码库必须以**模块化、高内聚、低耦合、可扩展**为第一架构准则，让人类开发者与 AI Coding Agent 都能在单一模块边界内安全理解、局部修改并独立验证，避免跨多层大文件联动修改。
 - **控制内核与游戏执行端职责收窄**：控制中枢只负责鉴权、授权状态机、操作注册与事件流；游戏进程执行端只负责与 Windows 游戏窗口的物理交互（绑定、抓帧、安全看门狗、输入注入），不再混杂 WSL2 部署、SSH 隧道、分片校验与历史回放组装。
 - **Lumine2 SDK 内化为 TypeScript（用户明确确立）**：将上游 `Lumine2/client` 中的纯协议与推理客户端能力（`action_protocol` 解析与 6×33ms 切片、SASH `/health`/`/reset`/`/v1/chat/completions`、思考上下文与错误分类、默认提示词模板）内化为仓内独立 TypeScript 模块，消除控制平面/规划层对外部 `../Lumine2/client` 路径的运行时硬依赖。
 
 ## Design qualities
 
-- **目录即边界，接口即契约**：每个领域模块对外只通过明确入口（如 `index.ts`）和显式 Schema/TypeScript 类型暴露能力，不跨边界直接读写内部可变状态。
-- **单一契约真源（Schema-First）**：操作入参、校验规则、错误码、调用方信任边界（`ui_only` / `delegate_or_ui` / `external_mutating` / `readonly`）只定义一次，同时服务 Control Registry、MCP Tool 与 CLI。
+- **模块可拆分、可组合、可调用、可测试**。领域模块各自拥有状态与规则，通过明确入口和显式 Schema 对外提供操作、状态与事件。Agent 可独立使用模块能力，也可按同一会话与版本组合完整流程。AI 与 CI 能根据真实返回、错误码和证据验证操作结果。
+- **单一契约真源（Schema-First）**。操作描述、入参、校验规则、错误码、结果和权限要求来自同一契约，同时服务 Control、MCP、CLI 与桌面工作台。授权按调用主体与会话校验。
 - **Studio 全部操作可由 CI 驱动**。包括启动游戏、绑定窗口、调整权限、审批、撤销、观察和执行。新增或修改 Studio 操作时，对应的 CI 路径应能触发真实操作、核验结果并识别拒绝原因。权限变更必须通过具有对应授权的受信入口执行，外部 Agent 和内部 Agent 都不能自行提升执行权限。涉及真实游戏窗口的场景使用具备相应桌面条件的 Windows CI 执行环境。
 - **可插拔的采集、输入与策略后端**：
   - 采集接口（`FrameSource`）与输入接口（`InputDriver`）相互正交，支持新增 WGC 采集或虚拟手柄（如 ViGEm）驱动而不改微内核主循环；
@@ -28,10 +37,10 @@
 
 ## Open questions and proposals
 
-- **Proposed interpretation — 原生执行端最终收口语言**：在完成“TS Lumine2 SDK 上移 + Python 执行端去运维瘦身”（Phase A）后，长期可评估将纯 Win32 执行端（WGC 抓帧 + `SendInput`/ViGEm + `SetWinEventHook` + `RegisterHotKey`）统一收口到 Rust 原生层，彻底去除嵌入式 Python 运行时并消除 Rust/Python 两份 Win32 逻辑（待阶段验证与成本评估后决定）。
 - **Open question — ViGEm 虚拟手柄优先级**：针对屏蔽 `SendInput` 或需连续摇杆输入的游戏，何时引入 `ViGEmDriver` 及其扩展清单声明字段（如 `input_driver`）。
-- **Open question — UIPI 提权探测交互**：绑定管理员权限游戏进程时，在 `attach_window` 直接硬拒绝还是返回结构化 `elevation_required` 提示以兼容只读观察模式。
 
 ## Evolution notes
 
+- 2026-12-06（核心目标校准）：用户明确校准项目第一性定位为 **Player Studio**——利用各种 AI 能力快速构建各类游戏的自动游玩适配器，并真正把游戏玩好；游玩模式中**全权托管**为核心目标，**人类陪伴助手**在此基础上慢慢迭代。
 - 2026-12-06：基于对 `services/control/kernel.mjs`（1330 行单体）、`services/session/main.py`（1394 行单体）与 `../Lumine2/client/` 的架构拆解，确立 AI 友好模块化方向及 Lumine2 Python SDK 的 TypeScript 内化路线，关联规划任务 `.memerig/tasks/12-06-ai-friendly-control-actuator/`。
+- 采用 Rust `lumine-win` 与 `lumine-obs` 分别承担 Windows 输入和采集归档。Node Control 调度 SASH 与会话。UIPI 更高的游戏保持只读观察，输入授权返回 `elevation_required`。当前接口见 [原生 OBS 与诊断快照](control/native-obs.md)。

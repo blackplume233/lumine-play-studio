@@ -1,6 +1,6 @@
 ---
 status: blocked
-updated_at: 2026-12-05
+updated_at: 2026-12-06
 artifact_language: zh-CN
 execution_mode: simulated-file-goal
 workflow_mode: full
@@ -17,7 +17,13 @@ references: references.md
 
 ## 目标
 
-交付 **Lumine Play Studio**，一个可独立安装的中文 Windows 原生游戏助手。首期支持至少两个真实游戏，由游戏库为每款游戏或自有项目加载各自的预设与轻量扩展。玩家在同一聊天里给出目标，标准 Pi 根据当前预设和画面选择观察、建议、执行或交接工具。Lumine 2 把短时目标和游戏画面转成动作。
+交付 **Lumine Play Studio** —— 一个面向 Windows 的 AI **Player Studio**。项目最主要的目标是利用各种 AI 能力**快速构建自动玩各类游戏的适配器**，并在适配完成后依托该适配器**真正把游戏玩好**。
+
+游玩模式分为两类：
+- **全权托管（核心目标）**：AI 端到端理解游戏并持续自主规划、决策与执行，高水平完成游玩目标。
+- **人类陪伴助手（次要目标，渐进迭代）**：在人类游玩过程中提供建议、局部协同、接管/交还与复盘，在核心托管与适配能力之上逐步完善。
+
+首期通过可独立安装的桌面产品、CLI 与 MCP 工具链验证底座：由游戏库为每款游戏或自有项目加载各自的适配器/轻量扩展，AgentBrain 根据当前适配上下文和画面选择观察、建议、执行或交接工具，SubBrain（当前主方案为 Lumine 2）把短时目标和游戏画面转成动作。
 
 完成所需证据：
 
