@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgentRun, EventType, redact } from './ag-ui.mjs';
@@ -1753,7 +1753,7 @@ export class Kernel extends EventEmitter {
     if (caller !== 'ui') events.send(EventType.CUSTOM, { name: 'external-prompt', value: { caller, text: this.#safe(goalText) } });
     this.#timeline('plan', { type: 'goal', run_id: runId, goal_id: goal.goal_id, text: goalText, caller,
       ...(existing && { resumed: true }) });
-    const prompt = existing ? `恢复目标：${goalText}\n已保存子目标：${JSON.stringify(goal.subgoals)}\n最近核验检查点：${JSON.stringify(goal.checkpoint ?? null)}\n当前会话新观察帧：${observation.frame_id}。先核对当前画面及游戏状态，确认中断前未核验操作的效果，再决定下一步。` : goalText;
+    const prompt = existing ? `恢复目标：${goalText}\n已保存子目标：${JSON.stringify(goal.subgoals)}\n计划摘要：${goal.summary ?? '无'}\n最近核验检查点：${JSON.stringify(goal.checkpoint ?? null)}\n当前会话新观察帧：${observation.frame_id}。先核对当前画面及游戏状态，确认中断前未核验操作的效果，再决定下一步。` : goalText;
     run.done = this.#runPrompt(run, prompt);
     return { goal_id: goal.goal_id, run_id: runId, thread_id: events.threadId };
   }
@@ -1856,12 +1856,16 @@ export class Kernel extends EventEmitter {
     } catch (failure) {
       if (!run.cancelled) {
         error = this.#safe(failure?.message || String(failure));
+        run.goalEnd ??= { status: failure?.name === 'TimeoutError' ? 'interrupted' : 'failed', reason: error };
+        run.controller.abort();
+        this.#dismissApproval(false);
         this.#lastPlannerError = { message: error, at: new Date().toISOString() };
         this.logger.write('error', 'planner', error);
+        await this.planner.request('cancel', {}, 15_000).catch(() => {});
       }
     } finally {
-      const end = run.goalEnd ?? (error ? { status: 'failed', reason: error }
-        : run.hasGameplay ? { status: 'paused', reason: '大脑回合结束，待核验目标完成条件' } : { status: 'completed' });
+      const end = run.goalEnd ?? (run.hasGameplay
+        ? { status: 'paused', reason: '大脑回合结束，待核验目标完成条件' } : { status: 'completed' });
       run.goalEnd = end;
       try { await this.#tasks.cancelWhere((task) => task.goal_id === run.goalId, '目标回合已结束'); }
       catch (failure) { error ??= this.#safe(failure.message); }
@@ -1908,15 +1912,16 @@ export class Kernel extends EventEmitter {
     if (name === 'goal_checkpoint') {
       const patch = {};
       if (args.subgoals !== undefined) patch.subgoals = args.subgoals;
-      if (args.summary !== undefined || args.frame_id !== undefined) {
+      if (args.frame_id !== undefined) {
         const summary = text(args.summary, 'summary', 2000);
         const frame_id = intOption(args.frame_id, 'frame_id', 0, 99_999_999);
         const path = `frames/${String(frame_id).padStart(8, '0')}.jpg`;
-        if (!await sessionFile(this.data, run.id, path).catch(() => false)) {
+        const evidence = await sessionFile(this.data, run.id, path).then(stat).catch(() => undefined);
+        if (!evidence?.isFile()) {
           throw new ControlError('evidence_not_found', '找不到当前会话的检查点取证帧', 404);
         }
         patch.checkpoint = { summary, frame_id, session_id: run.id };
-      }
+      } else if (args.summary !== undefined) patch.summary = text(args.summary, 'summary', 2000);
       const status = args.finish;
       const reason = optional(args.reason, 'reason', 500);
       if (status !== undefined && !['completed', 'failed', 'handoff', 'paused'].includes(status)) {
@@ -1928,10 +1933,14 @@ export class Kernel extends EventEmitter {
         && !previous.subgoals.some((saved) => saved.id === step.id && saved.status === 'completed'))) {
         throw new ControlError('invalid_argument', '新完成的子目标需要已核验取证帧');
       }
-      if (status === 'completed' && !patch.checkpoint && !previous.checkpoint) {
+      if (status === 'completed' && !patch.checkpoint) {
         throw new ControlError('invalid_argument', '目标完成需要已核验检查点');
       }
-      const goal = Object.keys(patch).length ? this.#goals.update(run.goalId, patch) : previous;
+      let goal = previous;
+      if (Object.keys(patch).length) {
+        goal = this.#goals.update(run.goalId, patch);
+        run.hasGameplay = true;
+      }
       if (status) {
         run.goalEnd = { status, reason };
         await this.#tasks.cancelWhere((task) => task.goal_id === run.goalId, reason ?? '目标已请求结束');

@@ -43,9 +43,10 @@
   - `max_steps` 范围 `[1, 40]`（默认 `12`），`max_seconds` 范围 `[1, 25]`（默认 `8`）；
   - `delegate` 首次等待前台时为 `pending`，失焦释放输入并进入 `suspended`。目标再次满足前台、身份和完整性校验时，原生端自动激活同一授权。旧动作租约失效，后续动作重新核对 `world_epoch`。退出委托挡位、主动停止或结束会话、`Ctrl+F12`、切换或关闭目标都会收回授权。`/events` 连接关闭只清理订阅。单次操作等待前台超时只结束该请求。
   - `auto_focus` 默认开启，存入 `control-settings.json` 并广播至 `state.auto_focus`。授予委托后主动请求聚焦，动作开始前有界重试。关闭开关时等待目标回到前台，显式 `focus_game` 仍可使用。CLI/MCP 显式聚焦需要当前会话委托和 `allow_external`。Windows 未授予前台时不发键鼠，也不收回授权。
-- **Runner 构造与节拍**：`lumine_sash` 的稳定系统提示由扩展预设、运行模式、当前指令和历史轮数编译。每轮用户内容只有 JPEG，Adaptive Thinking 提交 `include_reasoning_context:true`，Instant 提交 `action_only:true`。指令改变由 SASH 清空旧上下文，Adaptive Thinking 切入 Instant 先显式重置。通用 `openai_compat` 保留图文消息和逐轮动作窗口说明。每批固定 6 片，首个有界批次及诊断使用 200 ms，其余批次按观测和推理耗时平滑值选取 200–360 ms。`action_window_ms`、`action_slice_ms` 和原生回执分别记录选定窗口、片长和实际输入时间。有界执行启动可容忍连续 10 个空步骤，首个有效动作或非空思考后为连续 4 个，达到上限时返回 `no_input`。
+- 原生聚焦在独立线程尝试激活目标。回退路径临时关联当前线程、前台窗口和目标窗口的输入队列，短轮询确认焦点，退出时解除关联。聚焦操作只调用窗口 API，物理键鼠仍走授权和前台校验。
+- **Runner 构造与节拍**。`lumine_sash` 的稳定系统提示由扩展预设、运行模式、当前指令和历史轮数编译。每轮用户内容只有 JPEG。Adaptive Thinking 提交 `include_reasoning_context:true`，Instant 提交 `action_only:true`，从 Adaptive Thinking 切入 Instant 先显式重置。Pi 的 `execute_subgoal` 默认使用 Adaptive Thinking。通用 `openai_compat` 保留图文消息和逐轮动作窗口说明。每批固定 6 片，首个有界批次及诊断使用 200 ms，其余批次按观测和推理耗时平滑值选取 200–360 ms。`action_window_ms`、`action_slice_ms` 和原生回执分别记录选定窗口、片长和实际输入时间。有界执行在第 12 个连续空步骤返回 `no_input`，出现非空思考或有效动作后阈值为 4。原生 Motor 在首次输入前也采用 12 步阈值，首次输入后采用 4 步。可见的 `UiCursorFree` 仍在两个空步骤后触发 `ui_mode_entered`。
 - **扩展提示**：预设可选 `lumine_profile`，`language` 为 `zh` 或 `en`，`game_name` 为显示名，`control_groups` 为 `{label,controls:string[]}` 数组，`gameplay_tips` 和 `safety_rules` 为文本数组。旧扩展继续提供 `lumine_prompt` 与 `controls`。编译器把快捷键和交互约定与运行模式拼接成系统提示。
-- 连续动作允许在上一批首片成功后，基于更新取证帧发出一次下一批推理。同一运行的模型请求串行。取用预取结果前以新 `begin_execution` 回执核对租约、世界代次、目标代次及指令。当前批的原生回执和模型决策分别记录，`movement_bridged` 来自实际原生回执。
+- 连续和有界执行都可在上一批首片成功后，基于更新取证帧发出一次下一批推理。同一运行的模型请求串行。取用结果前，连续执行核对新的 `begin_execution` 回执，有界执行核对上一批的 `end_execution` 回执。两条路径都校验运行代次、输入租约、世界与目标代次，以及当前指令。仅连续执行可请求续持，`movement_bridged` 来自实际原生回执。
 - 原生端只暂留已持有的 WASD 或方向键，立即释放其余键鼠。续持截止时间为 66 ms，由原生看门狗检查，下一批 `begin_execution` 和 `apply_slice` 也会检查截止时间。失焦、急停、撤销、语义抢占、暂停或代次变化释放暂留键。下一批仍需重新通过全部输入检查。
 - **定时按键**：`keys` 为 1–4 个互异的游戏键名，修饰键按调用顺序先按，`duration_ms` 范围为 1–3000。`expected_epoch` 必须来自本次观察。原生占用 `semantic_ui` 租约期间拒绝 Motor 写入，并按单调时钟释放。前台、热键、授权、租约和世界代次均参与熔断。`input_sent` 表明是否实际发过键，`released` 表明是否成功松键。完整执行返回 `held_ms`；动作之后再获取画面并报告 `after_frame_id` 或取证错误。
 - **热键双保险**：Tauri `hotkey.rs` 注册 `Ctrl+F12` 并向 Control 请求停止。`lumine-win` 独立维护约 20 ms 的物理热键与焦点看门狗。
@@ -112,6 +113,7 @@
 1. **范围**。Control 的目标存储与后台任务登记表供工作台、CLI、MCP 和 Pi 使用。
 2. **接口**。`list_goals`、`goal_status({goal_id})`、`resume_goal({goal_id,session_id?})`、`pause_goal`、`cancel_goal` 操作持久目标。`list_tasks({goal_id?,session_id?,active?})`、`task_status({task_id})`、`cancel_task({task_id})` 操作进程内任务。Pi 使用 `goal_checkpoint`、`set_timer`、`watch_game` 和 `cancel_timer`。
 3. **契约**。每条 Goal 以原子替换保存 `active`、`paused`、`handoff`、`completed`、`failed`、`aborted` 或 `interrupted` 状态、已核验子目标及帧引用。重启时将残留 active 记录标为 interrupted。Goal 挂起或结束回收计时器及输入任务。Motor、Watcher、Timer、Sequence 共享结构化任务事件。Pi 串行处理唤醒回合。动作、租约和世界代次属于当前会话。
+   `goal_checkpoint` 单独接收 `subgoals` 和计划 `summary`，已核验检查点仍持有独立的 `summary`、`frame_id` 和 `session_id`。将子目标首次标为完成或提交 `finish: 'completed'` 时，调用须提供当前会话中实际存在的取证帧和摘要。Planner 请求异常会取消活动回合，RPC 超时将未结束的 Goal 标为 `interrupted`，从当前会话的新观察恢复。
 4. **错误**。并发恢复返回 `busy`。不匹配预设返回 `goal_preset_mismatch`。无有效图像时返回 `observation_unavailable`。过期审批和输入代次分别返回 `stale_approval` 和 `stale_world_epoch`。
 5. **场景**。重启后通过原 Goal ID 查询检查点，在相同游戏预设和本次最新画面上恢复。旧会话的未核验效果需要重新观察。
 6. **验证**。`goal-runtime.test.mjs` 模拟失败写入和重启。Control 测试覆盖并发恢复、后台事件、取消和流程权限。Rust 序列测试覆盖验证、截止、取消范围和代次早停。MCP 测试覆盖同一操作的真实 Schema 和 CLI 参数。

@@ -111,6 +111,7 @@ export class GoalStore {
     const now = Date.now();
     const next = { ...previous, updated_at: now, status };
     if (patch.subgoals !== undefined) next.subgoals = subgoals(patch.subgoals);
+    if (patch.summary !== undefined) next.summary = text(patch.summary, 'summary', 2000);
     if (patch.checkpoint !== undefined) next.checkpoint = checkpoint(patch.checkpoint);
     if (patch.result !== undefined) next.result = text(patch.result, 'result', 16_000);
     if (patch.reason !== undefined) next.reason = text(patch.reason, 'reason', 16_000);

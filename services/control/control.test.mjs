@@ -191,6 +191,17 @@ function fakePlanner(t, service) {
   } };
 }
 
+function waitForRunEvent(kernel, type) {
+  return new Promise((resolve) => {
+    const listener = (event) => {
+      if (event.type !== type) return;
+      kernel.off('event', listener);
+      resolve(event);
+    };
+    kernel.on('event', listener);
+  });
+}
+
 async function attach(call) {
   assert.equal((await call('attach_window', { ...preset, hwnd: target.hwnd })).status, 200);
 }
@@ -885,6 +896,93 @@ test('aborting a Pi wait cancels observation and records the interrupted tool', 
   assert.ok(!requests.some(({ op }) => op === 'observe'));
 });
 
+test('Goal saves a plan summary without evidence and requires a current frame for completion', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  const { data, service, secret, call } = studio;
+  await fakeSession(t, studio);
+  const planner = fakePlanner(t, service);
+  await attach(call);
+  const goal = (await call('delegate_goal', { text: 'Open the door' }, { token: secret })).body.result;
+  await planner.prompted;
+  const subgoals = [{ id: 'open', text: 'Open door', status: 'pending' }];
+  const summary = 'Find the door and open it';
+  const saved = await planner.tool('goal_checkpoint', { subgoals, summary });
+  assert.deepEqual([saved.result.subgoals, saved.result.summary, saved.result.checkpoint], [subgoals, summary, null]);
+  const completed = [{ ...subgoals[0], status: 'completed' }];
+  assert.equal((await planner.tool('goal_checkpoint', { subgoals: completed, summary })).code, 'invalid_argument');
+  assert.equal((await planner.tool('goal_checkpoint', { summary, finish: 'completed' })).code, 'invalid_argument');
+  assert.equal((await planner.tool('goal_checkpoint', { summary, frame_id: -1 })).code, 'invalid_argument');
+  assert.equal((await planner.tool('goal_checkpoint', { summary, frame_id: 8 })).code, 'evidence_not_found');
+  await mkdir(join(data, 'sessions', sessionId, 'frames', '00000008.jpg'), { recursive: true });
+  assert.equal((await planner.tool('goal_checkpoint', { summary, frame_id: 8 })).code, 'evidence_not_found');
+  await writeFile(join(data, 'sessions', sessionId, afterFrame), 'jpeg');
+  const verified = await planner.tool('goal_checkpoint', { subgoals: completed, summary: 'Door opened', frame_id: 3 });
+  assert.deepEqual(verified.result.checkpoint, { summary: 'Door opened', frame_id: 3, session_id: sessionId });
+  const updated = await planner.tool('goal_checkpoint', { summary: 'Check the hallway next' });
+  assert.equal(updated.result.summary, 'Check the hallway next');
+  assert.deepEqual(updated.result.checkpoint, verified.result.checkpoint);
+  assert.equal((await planner.tool('goal_checkpoint', { finish: 'completed' })).code, 'invalid_argument');
+  assert.equal((await planner.tool('goal_checkpoint', { summary: 'Door opened', frame_id: 3, finish: 'completed' })).result.finishing, 'completed');
+  const finished = waitForRunEvent(service.kernel, EventType.RUN_FINISHED);
+  planner.finish({});
+  await finished;
+  const persisted = (await call('goal_status', { goal_id: goal.goal_id })).body.result;
+  assert.deepEqual([persisted.status, persisted.summary, persisted.checkpoint.frame_id], ['completed', 'Check the hallway next', 3]);
+});
+
+test('a timed-out Pi prompt cancels the outstanding turn before new prompts and goal resume', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  const { service, call, secret } = studio;
+  const ui = { token: secret, caller: 'ui' };
+  const session = await fakeSession(t, studio);
+  await attach(call);
+  const cancelStarted = Promise.withResolvers();
+  const cancelFinished = Promise.withResolvers();
+  const planner = service.kernel.planner;
+  const prompts = [];
+  let active = false;
+  t.after(() => cancelFinished.resolve());
+  t.mock.method(planner, 'request', async (op, args, timeout) => {
+    if (op === 'cancel') {
+      assert.equal(timeout, 15_000);
+      cancelStarted.resolve();
+      await cancelFinished.promise;
+      active = false;
+      return { cancelled: true };
+    }
+    if (op === 'prompt') {
+      assert.equal(active, false, 'the previous worker prompt must have been cleared');
+      prompts.push(args);
+      if (prompts.length === 1) {
+        assert.equal(timeout, 12 * 60_000);
+        active = true;
+        throw new DOMException('planner 操作 prompt 超时', 'TimeoutError');
+      }
+      return { text: 'Ready again' };
+    }
+    if (op === 'open') assert.equal(active, false);
+    return {};
+  });
+  const failed = waitForRunEvent(service.kernel, EventType.RUN_ERROR);
+  const original = (await call('delegate_goal', { text: 'Find the door' }, ui)).body.result;
+  await cancelStarted.promise;
+  assert.equal((await call('delegate_goal', { text: 'Too early' }, ui)).body.error.code, 'busy');
+  cancelFinished.resolve();
+  assert.match((await failed).message, /prompt 超时/);
+  assert.equal((await call('goal_status', { goal_id: original.goal_id })).body.result.status, 'interrupted');
+
+  const newPrompt = waitForRunEvent(service.kernel, EventType.RUN_FINISHED);
+  assert.equal((await call('delegate_goal', { text: 'Read the screen' }, ui)).status, 200);
+  await newPrompt;
+  const resumedDone = waitForRunEvent(service.kernel, EventType.RUN_FINISHED);
+  const resumed = (await call('resume_goal', { goal_id: original.goal_id }, ui)).body.result;
+  assert.equal(resumed.goal_id, original.goal_id);
+  assert.notEqual(resumed.run_id, original.run_id);
+  await resumedDone;
+  assert.match(prompts[2].text, /当前会话新观察帧：3/);
+  assert.equal(session.requests.filter(({ op }) => op === 'observe').length, 1);
+});
+
 test('Goal checkpoints survive Control restart and resume once with newly observed state', async (t) => {
   const studio = await setup(t);
   const { data, service, secret, call } = studio;
@@ -895,6 +993,7 @@ test('Goal checkpoints survive Control restart and resume once with newly observ
   await writeFile(join(data, 'sessions', sessionId, afterFrame), 'jpeg');
   const goal = (await call('delegate_goal', { text: 'Open and verify the door' }, { token: secret })).body.result;
   await planner.prompted;
+  await planner.tool('goal_checkpoint', { summary: 'Verify the door from the hallway' });
   const saved = await planner.tool('goal_checkpoint', {
     summary: 'Door is open', frame_id: 3,
     subgoals: [{ id: 'open', text: 'Open door', status: 'completed' }],
@@ -911,6 +1010,7 @@ test('Goal checkpoints survive Control restart and resume once with newly observ
     assert.equal(interrupted.status, 'interrupted');
     assert.equal(interrupted.subgoals[0].status, 'completed');
     assert.equal(interrupted.checkpoint.summary, 'Door is open');
+    assert.equal(interrupted.summary, 'Verify the door from the hallway');
     await rpc('attach_window', { ...preset, hwnd: target.hwnd });
     await assert.rejects(rpc('resume_goal', { goal_id: goal.goal_id }, 'cli'), { code: 'input_not_authorized' });
     assert(!session.requests.some(({ op }) => op === 'observe'));

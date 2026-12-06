@@ -22,7 +22,7 @@ const DEFAULT_TIMING = { observe_ms: 120, request_ms: 360 };
 const WINDOW_HEADROOM_MS = 100;
 const BASE_WINDOW_MS = NUM_CHUNK * 1000 / ACTION_FPS;
 const MAX_WINDOW_MS = 360;
-const COLD_IDLE_STEPS = 10;
+const COLD_IDLE_STEPS = 12;
 const ACTIVE_IDLE_STEPS = 4;
 const MOVEMENT_KEYS = new Set(['w', 'a', 's', 'd', 'left', 'up', 'right', 'down']);
 const BRIDGE_REJECTION = /bridge|movement|unsupported|unknown|invalid/i;
@@ -574,7 +574,7 @@ export class SashRunner {
    * One speculative next-step inference. It starts during the current batch's slices,
    * but never before the current model request has settled, so a shared SASH server
    * still sees strictly serial model turns. The result is advisory until the next
-   * begin_execution receipt confirms the same world, goal and lease epochs.
+   * native checkpoint (begin for continuous, release for bounded) confirms the same epochs.
    */
   #prefetch(run, { model, before, instruction, admission, deadline, startAfter, floorElapsed }) {
     const controller = new AbortController();
@@ -627,7 +627,7 @@ export class SashRunner {
     return prefetch;
   }
 
-  async #takePrefetch(run, prefetch, admission, lastFrame) {
+  async #takePrefetch(run, prefetch, admission, instruction, lastFrame) {
     if (!prefetch) return undefined;
     if (prefetch.phase === 'scheduled' || prefetch.phase === 'observing') {
       // The speculative model request has not started; its window is gone. A fresh canonical
@@ -644,7 +644,7 @@ export class SashRunner {
       && prefetch.expected.world_epoch === admission.world_epoch
       && prefetch.expected.goal_epoch === admission.goal_epoch
       && prefetch.expected.lease_revision === admission.lease_revision
-      && prefetch.expected.instruction === admission.instruction;
+      && prefetch.expected.instruction === instruction;
     if (!current) return undefined;
     if (prefetch.error) {
       // A failed SASH turn for the still-current epochs is a normal terminal inference error.
@@ -724,7 +724,7 @@ export class SashRunner {
         try {
           remaining(deadline);
           const observedAt = performance.now();
-          const prefetched = await this.#takePrefetch(run, prefetch, admission, lastFrame);
+          const prefetched = await this.#takePrefetch(run, prefetch, admission, instruction, lastFrame);
           if (prefetch) {
             if (run.prefetch === prefetch) run.prefetch = undefined;
             prefetch = undefined;
@@ -786,8 +786,11 @@ export class SashRunner {
           sampleTiming(run.timing, 'request_ms', requestMs);
           signal.throwIfAborted();
           remaining(deadline);
-          const startPrefetch = !continuous || run.diagnostic ? undefined : (first) => {
-            if (performance.now() >= deadline) return;
+          const proposedInput = step.actions.some(([motion, keys]) => keys.length || motion.some(Boolean));
+          const idleLimit = activitySeen ? ACTIVE_IDLE_STEPS : COLD_IDLE_STEPS;
+          const startPrefetch = run.diagnostic || (!continuous && number >= run.maxSteps) ? undefined : (first) => {
+            if (performance.now() >= deadline || (!continuous && idleSteps + 1 >= idleLimit
+              && !proposedInput && !parsed.thought && !first.input_sent)) return;
             const timing = this.#timing(run);
             const lead = Math.min(PREFETCH_MAX_MS, Math.max(PREFETCH_MIN_MS,
               timing.observe_ms + timing.request_ms + PREFETCH_MARGIN_MS));
@@ -796,7 +799,7 @@ export class SashRunner {
               startAfter: Math.max(0, actionWindow - lead) });
           };
           if (!run.diagnostic) await this.#slices(run, step, admission, deadline, startPrefetch);
-          idle = !step.input_sent && !step.actions.some(([motion, keys]) => keys.length || motion.some(Boolean));
+          idle = !step.input_sent && !proposedInput;
           if (!continuous) {
             if (!idle || parsed.thought) {
               activitySeen = true;
@@ -804,14 +807,15 @@ export class SashRunner {
             } else idleSteps++;
           }
         } catch (error) {
-          if (!step && error.attempt && continuous) {
+          if (!step && error.attempt) {
             const { frame } = error.attempt;
             step = { ...trace, request_id: requestId, submission_session_id: run.session_id, instruction,
               step: number, frame: frame.file, frame_id: frame.frame_id, elapsed: frame.elapsed,
               cursor_frame: frame.cursor_frame, prompt: error.attempt.prompt,
-              input_sent: false, slices: [], thoughts: [], motor_id: run.motor_id, source: 'motor_slice',
-              world_epoch: admission.world_epoch, goal_epoch: admission.goal_epoch, prefetched: true,
+              input_sent: false, slices: [], thoughts: [], prefetched: true,
               observation_ms: millis(error.attempt.observation_ms ?? 0) };
+            if (continuous) Object.assign(step, { motor_id: run.motor_id, source: 'motor_slice',
+              world_epoch: admission.world_epoch, goal_epoch: admission.goal_epoch });
             if (error.attempt.request_ms !== undefined) step.request_ms = millis(error.attempt.request_ms);
             if (error.attempt.raw !== undefined) step.raw = error.attempt.raw;
             if (error.attempt.response) Object.assign(result, { raw: error.attempt.raw, submitted: true,

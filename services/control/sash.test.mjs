@@ -254,10 +254,11 @@ test('SASH holds the same objective prefix, refreshes it for a new objective, an
   native.worldEpoch++;
   const second = await execute({ instruction: 'Stay here' });
   assert.equal(second.stop_reason, 'no_input');
-  assert.equal(second.steps_executed, 10);
+  assert.equal(second.steps_executed, 12);
   assert.equal(second.input_sent, false);
   assert.equal(requests.filter(({ path }) => path === '/reset').length, 1);
   const turns = requests.filter(({ path }) => path.endsWith('/chat/completions'));
+  assert.equal(turns.length, 14, 'the last empty batch does not enqueue another model request');
   assert.deepEqual(turns[0].body.messages[0], turns[1].body.messages[0]);
   assert.match(turns[0].body.messages[0].content, /\*\*总体目标\*\*\nMove\n\n\*\*历史思考\*\*.*最多 15 轮/s);
   assert.match(turns.at(-1).body.messages[0].content, /\*\*总体目标\*\*\nStay here\n/);
@@ -271,9 +272,9 @@ test('SASH holds the same objective prefix, refreshes it for a new objective, an
   assert.equal(observations.at(-1).cursor_frame, undefined, 'the after frame is clean');
   assert.equal(turns.at(-1).auth, `Bearer ${TEST_BEARER}`);
   assert.equal(decisions.filter(({ phase }) => phase === 'response').length, 2);
-  assert.equal(records.filter(({ type, state }) => type === 'telemetry' && state === 'slice').length, 72);
+  assert.equal(records.filter(({ type, state }) => type === 'telemetry' && state === 'slice').length, 84);
   const stepEvents = records.filter(({ type }) => type === 'decision');
-  assert.equal(stepEvents.length, 12);
+  assert.equal(stepEvents.length, 14);
   assert.equal(stepEvents[0].request_id, first.request_id);
   assert.deepEqual(stepEvents[0].actions, parseActionOutput(MOVE).actions);
   assert.equal(stepEvents[0].slices.length, 6);
@@ -294,36 +295,37 @@ test('SASH holds the same objective prefix, refreshes it for a new objective, an
   assert.ok(stepEvents[2].slices.every(({ sent, input_sent }) => !sent && !input_sent));
 });
 
-test('cold SASH tolerates nine empty frames and treats a thought without input as activity', { timeout: 9000 }, async (t) => {
+test('cold SASH tolerates eleven empty frames and treats a thought without input as activity', { timeout: 9000 }, async (t) => {
   const thought = 'Look at the current menu. '.repeat(40).trim();
   const raw = `<|thought_start|>${thought}<|thought_end|>${EMPTY}`;
-  const replies = [...Array(9).fill(EMPTY), raw, ...Array(3).fill(EMPTY), MOVE, ...Array(4).fill(EMPTY)];
-  const { execute, decisions, records } = await fixture(t, () => replies.shift());
-  const result = await execute({ max_steps: 20, max_seconds: 8, run_id: 'run', tool_call_id: 'tool' });
+  const replies = [...Array(11).fill(EMPTY), raw, ...Array(3).fill(EMPTY), MOVE, ...Array(4).fill(EMPTY)];
+  const { execute, decisions, records, chats } = await fixture(t, () => replies.shift());
+  const result = await execute({ max_steps: 22, max_seconds: 8, run_id: 'run', tool_call_id: 'tool' });
   assert.equal(result.stop_reason, 'no_input');
-  assert.equal(result.steps_executed, 18);
+  assert.equal(result.steps_executed, 20);
+  assert.equal(chats.length, 20, 'no speculative turn is sent after the fourth active idle batch');
   assert.equal(result.input_sent, true);
   assert.deepEqual(result.thoughts, [thought, 'Keep moving']);
-  const thinking = records.find(({ type, step }) => type === 'decision' && step === 10);
+  const thinking = records.find(({ type, step }) => type === 'decision' && step === 12);
   assert.equal(thinking.thought, thought);
   assert.equal(thinking.raw, raw.slice(0, 800));
   assert.equal(thinking.input_sent, false);
   assert.equal(thinking.run_id, 'run');
   assert.equal(thinking.tool_call_id, 'tool');
-  assert.equal(decisions[9].raw, raw);
+  assert.equal(decisions[11].raw, raw);
 });
 
 test('switching into SASH Instant discards adaptive history and sends the action-only request', { timeout: 5000 }, async (t) => {
   const { execute, requests, chats } = await fixture(t, (entry) => entry.body.action_only ? EMPTY : MOVE);
   await execute({ max_steps: 1 });
-  await execute({ instruction: 'Close the current menu', thinking_mode: 'instant', max_steps: 1 });
-  await execute({ instruction: 'Close the current menu', thinking_mode: 'instant', max_steps: 1 });
+  await execute({ instruction: 'Keep running straight', thinking_mode: 'instant', max_steps: 1 });
+  await execute({ instruction: 'Keep running straight', thinking_mode: 'instant', max_steps: 1 });
   assert.equal(requests.filter(({ path }) => path === '/reset').length, 2);
   const firstInstant = chats[1].body;
   assert.equal(firstInstant.action_only, true);
   assert.equal(firstInstant.include_reasoning_context, false);
   assert.equal(firstInstant.messages[1].content.length, 1);
-  assert.match(firstInstant.messages[0].content, /\*\*运行模式\*\*\nInstant\n\n\*\*当前目标\*\*\nClose the current menu$/);
+  assert.match(firstInstant.messages[0].content, /\*\*运行模式\*\*\nInstant\n\n\*\*当前目标\*\*\nKeep running straight$/);
   assert.deepEqual(chats[2].body.messages[0], firstInstant.messages[0]);
 });
 
@@ -666,8 +668,12 @@ test('a native that rejects the optional bridge grace still releases normally', 
   assert.ok(decisions.some(({ phase, bridge_rejected: rejected }) => phase === 'step' && rejected === true));
 });
 
-test('bounded execution stays serial without prefetch or bridge', { timeout: 7000 }, async (t) => {
-  const { execute, native, chats, state, decisions } = await fixture(t, () => MOVE);
+test('bounded execution prefetches adaptive turns during slices and never bridges or prefetches past max_steps', { timeout: 7000 }, async (t) => {
+  const { execute, native, chats, state, decisions } = await fixture(t, (entry) => {
+    assert.equal(entry.body.include_reasoning_context, true);
+    assert.equal('action_only' in entry.body, false);
+    return entry === chats[0] ? MOVE : DRIVE;
+  });
   const result = await execute({ max_steps: 2 });
   assert.equal(result.stop_reason, 'max_steps');
   assert.equal(result.released, true);
@@ -677,12 +683,50 @@ test('bounded execution stays serial without prefetch or bridge', { timeout: 700
   const ends = native.calls.filter(({ op, complete }) => op === 'end_execution' && complete === false);
   assert.equal(ends.length, 2);
   assert.ok(ends.every(({ bridge_movement: bridge }) => bridge === undefined));
-  assert.ok(chats[1].at > ends[0].at, 'the next bounded turn starts after the previous release');
+  const firstSlice = native.calls.find(({ op, step }) => op === 'apply_slice' && step === 1);
+  assert.ok(chats[1].at > firstSlice.at && chats[1].at < ends[0].at);
   const steps = decisions.filter(({ phase }) => phase === 'step');
-  assert.ok(steps.every(({ prefetched, movement_bridged: bridged }) =>
-    prefetched === undefined && bridged === undefined));
+  assert.deepEqual(steps.map(({ prefetched }) => prefetched), [undefined, true]);
+  assert.ok(steps[1].elapsed > steps[0].slices[0].elapsed);
+  assert.ok(steps.every(({ movement_bridged }) => movement_bridged === undefined));
   assert.ok(steps.every(({ observation_ms, request_ms, release_ms }) => Number.isFinite(observation_ms)
     && Number.isFinite(request_ms) && Number.isFinite(release_ms)));
+});
+
+test('bounded execution discards a speculative turn when release returns a newer world epoch', { timeout: 5000 }, async (t) => {
+  const stale = MOVE.replace('>W<', '>A<');
+  const fresh = MOVE.replace('>W<', '>D<');
+  const replies = [MOVE, stale, fresh];
+  const { execute, native, chats, decisions, state } = await fixture(t, () => replies.shift());
+  const request = native.request.bind(native);
+  t.mock.method(native, 'request', (op, fields) => {
+    if (op === 'end_execution' && fields.complete === false) native.worldEpoch++;
+    return request(op, fields);
+  });
+  const result = await execute({ max_steps: 2 });
+  assert.equal(result.stop_reason, 'max_steps');
+  assert.equal(chats.length, 3);
+  assert.equal(state.maxActive, 1);
+  assert.ok(chats[2].at >= chats[1].doneAt);
+  const second = decisions.find(({ step }) => step === 2);
+  assert.equal(second.raw, fresh);
+  assert.equal(second.prefetched, undefined);
+  assert.deepEqual(native.keyChanges, [['w', true], ['w', false], ['d', true], ['d', false]]);
+});
+
+test('bounded prefetch reaching its time limit releases the last batch with no further input', { timeout: 5000 }, async (t) => {
+  const stale = Promise.withResolvers();
+  const { execute, native, chats, runner } = await fixture(t, () => chats.length === 2 ? stale.promise : MOVE);
+  t.after(() => stale.resolve(DRIVE));
+  const result = await execute({ max_steps: 3, max_seconds: 1 });
+  assert.equal(result.stop_reason, 'max_seconds');
+  assert.equal(result.steps_executed, 1);
+  assert.equal(result.released, true);
+  assert.equal(chats.length, 2);
+  assert.deepEqual(native.keyChanges, [['w', true], ['w', false]]);
+  assert.ok(!native.calls.some(({ op, step }) => op === 'apply_slice' && step > 1));
+  stale.resolve(DRIVE);
+  assert.equal((await runner.request('model_test', { session_id: SESSION })).stop_reason, 'diagnostic');
 });
 
 test('a terminal prefetch SASH failure propagates instead of being retried', { timeout: 8000 }, async (t) => {

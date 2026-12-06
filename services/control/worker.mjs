@@ -79,7 +79,7 @@ export class Worker extends EventEmitter {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
-        reject(new Error(`${this.kind} 操作 ${op} 超时`));
+        reject(Object.assign(new Error(`${this.kind} 操作 ${op} 超时`), { name: 'TimeoutError' }));
       }, timeout);
       this.#pending.set(id, { resolve, reject, timer });
       child.stdin.write(`${JSON.stringify({ ...fields, op, id })}\n`, (error) => {

@@ -1,4 +1,4 @@
-use std::{mem::size_of, path::Path};
+use std::{mem::size_of, path::Path, thread, time::{Duration, Instant}};
 
 use serde::{Deserialize, Serialize};
 use windows::{
@@ -11,9 +11,9 @@ use windows::{
         Graphics::Gdi::ClientToScreen,
         Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY},
-        System::Threading::{GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-            QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
+        System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, GetProcessTimes,
+            OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::{GetAsyncKeyState, SetActiveWindow}, WindowsAndMessaging::*},
     },
 };
 
@@ -165,6 +165,25 @@ pub(super) fn enumerate(profile: &Profile) -> Result<Vec<Target>> {
     Ok(state.targets)
 }
 
+struct AttachedInput { current: u32, target: u32 }
+
+impl AttachedInput {
+    fn new(current: u32, target: u32) -> Option<Self> {
+        unsafe { AttachThreadInput(current, target, true).as_bool() }.then_some(Self { current, target })
+    }
+}
+
+impl Drop for AttachedInput {
+    fn drop(&mut self) {
+        unsafe { let _ = AttachThreadInput(self.current, self.target, false); }
+    }
+}
+
+fn focus_threads(current: u32, foreground: u32, target: u32) -> [Option<u32>; 2] {
+    [Some(foreground).filter(|&id| id != 0 && id != current),
+        Some(target).filter(|&id| id != 0 && id != current && id != foreground)]
+}
+
 impl Target {
     pub fn bind(hwnd: isize, profile: &Profile) -> Result<Self> {
         inspect(HWND(hwnd as _), profile, integrity(unsafe { GetCurrentProcess() }))
@@ -237,7 +256,30 @@ impl Target {
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
         }
-        Ok(self.foreground())
+        if self.foreground() { return Ok(true); }
+
+        let (current, foreground, target) = unsafe {
+            // The dedicated focus worker needs a Win32 message queue before attaching.
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+            (GetCurrentThreadId(), GetWindowThreadProcessId(GetForegroundWindow(), None),
+                GetWindowThreadProcessId(hwnd, None))
+        };
+        let attached = focus_threads(current, foreground, target)
+            .map(|id| id.and_then(|id| AttachedInput::new(current, id)));
+        if !self.identity_valid() { return Err(Fault::new("target_closed", "目标窗口已关闭")); }
+        unsafe {
+            let _ = BringWindowToTop(hwnd);
+            if !SetForegroundWindow(hwnd).as_bool() && attached.iter().flatten().any(|input| input.target == target) {
+                let _ = SetActiveWindow(hwnd);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(140);
+        loop {
+            if self.foreground() { return Ok(true); }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Ok(false); }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
     }
 }
 
@@ -259,4 +301,19 @@ pub(super) fn takeover_pressed() -> bool {
 
 pub(super) fn use_physical_coordinates() {
     unsafe { let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::focus_threads;
+
+    #[test]
+    fn focus_thread_attachment_skips_missing_current_and_duplicate_queues() {
+        assert_eq!(focus_threads(1, 2, 3), [Some(2), Some(3)]);
+        assert_eq!(focus_threads(1, 2, 2), [Some(2), None]);
+        assert_eq!(focus_threads(1, 1, 3), [None, Some(3)]);
+        assert_eq!(focus_threads(1, 2, 1), [Some(2), None]);
+        assert_eq!(focus_threads(1, 0, 3), [None, Some(3)]);
+        assert_eq!(focus_threads(1, 0, 0), [None, None]);
+    }
 }

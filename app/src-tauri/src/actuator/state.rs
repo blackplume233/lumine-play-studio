@@ -10,6 +10,9 @@ const ONCE_ARM: Duration = Duration::from_secs(30);
 const ONCE_MAX_MS: u64 = 3_600_000;
 const SLICE_TIMEOUT: Duration = Duration::from_millis(250);
 const BRIDGE_GRACE: Duration = Duration::from_millis(66);
+const COLD_IDLE_STEPS: usize = 12;
+const ACTIVE_IDLE_STEPS: usize = 4;
+const VISIBLE_UI_IDLE_STEPS: usize = 2;
 const RELEASE_FAILED: &str = "系统没有释放全部输入";
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
@@ -117,6 +120,7 @@ struct Motor {
     signature: Option<[u8; 144]>,
     static_frames: usize,
     idle_steps: usize,
+    activity_seen: bool,
     stalled: bool,
     last_motion: Option<Instant>,
 }
@@ -143,9 +147,12 @@ impl Motor {
         if self.static_frames == 3 && !self.stalled { self.stalled = true; true } else { false }
     }
 
-    fn step(&mut self, idle: bool) -> bool {
+    fn step(&mut self, idle: bool, visible_ui: bool) -> bool {
+        self.activity_seen |= !idle;
         self.idle_steps = if idle { self.idle_steps + 1 } else { 0 };
-        if self.idle_steps == 2 && !self.stalled { self.stalled = true; true } else { false }
+        let limit = if visible_ui { VISIBLE_UI_IDLE_STEPS }
+            else if self.activity_seen { ACTIVE_IDLE_STEPS } else { COLD_IDLE_STEPS };
+        if self.idle_steps == limit && !self.stalled { self.stalled = true; true } else { false }
     }
 }
 
@@ -973,9 +980,10 @@ impl State {
         } else if let Some(run) = self.execution.as_mut() {
             run.lease_revision = self.arbiter.revision;
         }
-        if continuous && current && record.get("idle").is_some() && self.motor.step(idle) {
+        let visible_ui = self.context.visible && self.context.mode == Mode::UiCursorFree;
+        if continuous && current && record.get("idle").is_some() && self.motor.step(idle, visible_ui) {
             let frame_id = record["frame_id"].as_u64();
-            if self.context.visible && self.context.mode == Mode::UiCursorFree {
+            if visible_ui {
                 self.context.mode = Mode::ModalDialogue;
                 self.world("ui_mode_entered", "visible_cursor_and_no_input", frame_id);
             } else {
@@ -1637,10 +1645,30 @@ mod tests {
     }
 
     #[test]
-    fn motor_emits_one_stall_after_two_idle_batches() {
+    fn motor_tolerates_eleven_cold_idle_batches_then_emits_one_stall() {
         let mut motor = Motor::default();
-        assert!(!motor.step(true));
-        assert!(motor.step(true));
-        assert!(!motor.step(true));
+        for _ in 0..11 { assert!(!motor.step(true, false)); }
+        assert!(motor.step(true, false));
+        assert!(!motor.step(true, false));
+    }
+
+    #[test]
+    fn motor_counts_four_consecutive_idle_batches_after_input() {
+        let mut motor = Motor::default();
+        for _ in 0..9 { assert!(!motor.step(true, false)); }
+        assert!(!motor.step(false, false));
+        for _ in 0..3 { assert!(!motor.step(true, false)); }
+        assert!(!motor.step(false, false));
+        for _ in 0..3 { assert!(!motor.step(true, false)); }
+        assert!(motor.step(true, false));
+        assert!(!motor.step(true, false));
+    }
+
+    #[test]
+    fn motor_flags_visible_ui_earlier_during_cold_start() {
+        let mut motor = Motor::default();
+        assert!(!motor.step(true, true));
+        assert!(motor.step(true, true));
+        assert!(!motor.step(true, true));
     }
 }

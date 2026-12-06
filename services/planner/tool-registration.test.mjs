@@ -199,6 +199,8 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
     const call = tactical ? { id: 'call_continue', name: 'continue_motor' } : { id: 'call_stop', name: 'stop_execution' };
     const toolDelta = { tool_calls: [{ index: 0, id: call.id, type: 'function',
       function: { name: call.name, arguments: '{}' } }] };
+    if (stopping) toolDelta.tool_calls.push({ index: 1, id: 'call_execute', type: 'function',
+      function: { name: 'execute_subgoal', arguments: JSON.stringify({ instruction: 'Open the settings panel' }) } });
     const events = tactical ? [[toolDelta, 'tool_calls']]
       : stopping ? [[{ reasoning_content: 'I should release movement.' }, null],
         [{ content: 'Pausing movement.' }, null], [toolDelta, 'tool_calls']]
@@ -268,14 +270,16 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   const run_id = 'strategic-run';
   assert.equal((await send('prompt', { text: 'Open settings', context, run_id })).result?.text, 'Strategic reply');
   assert.deepEqual(emitted.map(({ type }) => type),
-    ['thinking_delta', 'delta', 'assistant_turn', 'tool', 'thinking_delta', 'delta', 'assistant_turn']);
+    ['thinking_delta', 'delta', 'assistant_turn', 'tool', 'tool', 'thinking_delta', 'delta', 'assistant_turn']);
   assert.ok(emitted.every((event) => event.run_id === run_id));
   assert.deepEqual(emitted.filter(({ type }) => type === 'thinking_delta').map(({ text }) => text),
     ['I should release movement.', 'I can continue after release.']);
   assert.deepEqual(emitted.filter(({ type }) => type === 'assistant_turn').map(({ status, text, thinking }) => [status, text, thinking]),
     [['toolUse', 'Pausing movement.', 'I should release movement.'], ['stop', 'Strategic reply', 'I can continue after release.']]);
-  const stop = emitted.find(({ type }) => type === 'tool');
+  const stop = emitted.find(({ name }) => name === 'stop_execution');
   assert.deepEqual([stop.name, stop.op, stop.call_id, stop.session_id], ['stop_execution', 'stop', 'call_stop', session]);
+  const execute = emitted.find(({ name }) => name === 'execute_subgoal');
+  assert.deepEqual([execute.op, execute.args], ['execute', { instruction: 'Open the settings panel', thinking_mode: 'adaptive' }]);
   const [slow] = requests;
   assert.equal(slow.model, 'slow-vision');
   assert.equal(slow.reasoning_effort, 'high');
@@ -285,6 +289,12 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   assert.match(slowPrompt, /祈使句指定一个动作和对象，并给出可见的停止标志/);
   assert.match(slowPrompt, /start_motor.*watch_game/);
   assert.match(slowPrompt, /有界的菜单、NPC 交互或制作阶段，用 execute_subgoal/);
+  assert.match(slowPrompt, /早期 no_input.*不构成 stop_motor.*优先用 watch_game/);
+  assert.match(slowPrompt, /打开面板、点击 UI、选择对话选项、寻找目标必须使用 adaptive.*instant 仅用于/);
+  assert.match(slowPrompt, /无分支普通对白.*ui_sequence.*5–6 次 space tap.*wait 150 ms.*stop_on_epoch_change.*ui_tap_key/);
+  const executeTool = slow.tools.find(({ function: tool }) => tool.name === 'execute_subgoal').function;
+  assert.match(executeTool.description, /默认 adaptive.*打开面板、点击 UI、选择对话选项、寻找目标必须使用 adaptive.*instant 仅用于/);
+  assert.ok(!executeTool.parameters.required.includes('thinking_mode'));
   const tools = new Map(slow.tools.map(({ function: tool }) => [tool.name, tool.parameters]));
   assert.ok(tools.has('set_timer') && tools.has('watch_game'));
   assert.equal(tools.get('wait_and_observe').properties.stop_on_epoch_change.type, 'boolean');

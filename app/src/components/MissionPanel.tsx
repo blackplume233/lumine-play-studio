@@ -20,6 +20,7 @@ interface SavedGoal {
   text: string;
   status: string;
   preset: PresetRef;
+  summary?: string;
   checkpoint?: { summary: string };
 }
 
@@ -113,7 +114,7 @@ export function MissionPanel({ layout, draft, onDraft, onEvidence }: MissionPane
             <div className="mission-goal-list">
               {savedGoals.length ? savedGoals.map((goal) => (
                 <div key={goal.goal_id} className="mission-goal-entry">
-                  <div className="mission-goal" title={goal.checkpoint?.summary}>{goal.text}</div>
+                  <div className="mission-goal" title={goal.checkpoint?.summary ?? goal.summary}>{goal.text}</div>
                   <span>{GOAL_STATUSES[goal.status] ?? goal.status}</span>
                   {Object.hasOwn(RESUMABLE, goal.status) && <button type="button" className="btn btn-xs" disabled={goalBusy || !sessionId
                     || goal.preset?.extension_id !== preset?.extension_id || goal.preset?.profile_id !== preset?.profile_id}
