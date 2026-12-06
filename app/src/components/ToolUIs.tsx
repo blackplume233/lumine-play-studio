@@ -3,8 +3,10 @@ import { makeAssistantToolUI } from '@assistant-ui/react';
 import type { ToolCallMessagePartProps } from '@assistant-ui/react';
 import { useMediaUrl, useStudioState } from '../lib/use-control';
 import { isRecordValue } from '../lib/normalize';
+import { durationMsOf, sentReceiptCount } from '../lib/trace';
 import { Icon } from '../lib/icons';
 import { ApprovalGate } from './ApprovalGate';
+import { LiveSashStepFeed } from './SashStepFeed';
 
 type AnyProps = ToolCallMessagePartProps<Record<string, unknown>, unknown>;
 
@@ -33,16 +35,15 @@ function statusOf(props: AnyProps, result: Record<string, unknown>): { label: st
   if (props.status?.type === 'requires-action') return { label: '待审批', className: 'pill-tag amber' };
   if (props.status?.type === 'incomplete' || props.isError || result.error) return { label: '✕ 失败', className: 'pill-tag red' };
   if (props.status?.type === 'running' || result.message && !props.result) return { label: '● 运行中', className: 'pill-tag cyan' };
-  if (props.result !== undefined) return { label: '✓ 已完成', className: 'pill-tag green' };
+  if (props.result !== undefined) return { label: props.toolName === 'start_motor' ? '✓ 已启动' : '✓ 已完成', className: 'pill-tag green' };
   return { label: '等待回报', className: 'pill-tag grey' };
 }
 
 function msOf(record: Record<string, unknown>): string | null {
   const explicit = Number(record.latency_ms ?? record.latencyMs ?? record.elapsed_ms);
   if (Number.isFinite(explicit) && explicit > 0) return `${Math.round(explicit)} ms`;
-  const seconds = Number(record.duration);
-  if (Number.isFinite(seconds) && seconds > 0) return `${Math.round(seconds * 1000)} ms`;
-  return null;
+  const duration = durationMsOf(record);
+  return duration === undefined ? null : `${Math.round(duration)} ms`;
 }
 
 function ToolShell({
@@ -51,12 +52,14 @@ function ToolShell({
   children,
   foot,
   error,
+  steps,
 }: {
   props: AnyProps;
   result: Record<string, unknown>;
   children: ReactNode;
   foot?: ReactNode;
   error?: string;
+  steps?: ReactNode;
 }) {
   const status = statusOf(props, result);
   return (
@@ -67,6 +70,7 @@ function ToolShell({
         {msOf(result) ? <span className="tool-meta">{msOf(result)}</span> : null}
       </div>
       <div className="tool-body">{children}</div>
+      {steps}
       {foot ? <div className="tool-foot">{foot}</div> : null}
     </div>
   );
@@ -119,21 +123,22 @@ function ExecuteCard(props: AnyProps) {
   const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
   const instruction = textOf(args.instruction) || textOf(result.instruction);
   const pending = approval && approval.id === props.toolCallId;
-  const slices = Array.isArray(result.slices) ? result.slices.length : 0;
-  const sent = Array.isArray(result.slices)
-    ? result.slices.reduce((count, row) => count + (isRecordValue(row) && row.input_sent ? 1 : 0), 0)
-    : 0;
+  const receipts = Array.isArray(result.slices) ? result.slices : [];
+  const slices = receipts.length;
+  const sent = sentReceiptCount(receipts);
   const inputSent = Boolean(result.input_sent);
   const sash = isRecordValue(result.sash) ? result.sash : null;
+  const pendingResult = props.result === undefined && props.status?.type !== 'incomplete' && props.status?.type !== 'requires-action';
   return (
     <>
       <ToolShell
         props={props}
         result={result}
         error={error}
+        steps={<LiveSashStepFeed name={props.toolName} toolCallId={props.toolCallId} result={result} pending={pendingResult} />}
         foot={
           <>
-            <span>{inputSent ? `SendInput ${sent}/${slices || 6}` : slices ? `SendInput 0/${slices}` : '尚未发送键鼠'}</span>
+            <span>{slices ? `SendInput ${sent}/${slices}` : inputSent ? '已发送键鼠' : '尚未发送键鼠'}</span>
             {textOf(result.request_id) ? <span className="mono">REQ {textOf(result.request_id).slice(0, 8)}</span> : null}
           </>
         }
@@ -142,7 +147,7 @@ function ExecuteCard(props: AnyProps) {
           <p>{instruction || '短时目标'}</p>
           <p className="mono sub">
             {[
-              slices ? `${slices} 个 33ms 切片` : '',
+              slices ? `${slices} 条切片回执` : '',
               sash ? `SASH ${textOf(sash.episode ?? sash.episode_index ?? '') || '—'}` : '',
               error ? '执行失败' : inputSent ? '键鼠已发送' : '零键鼠',
             ].filter(Boolean).join(' · ') || '等待执行端回报'}
@@ -157,6 +162,28 @@ function ExecuteCard(props: AnyProps) {
         </div>
       ) : null}
     </>
+  );
+}
+
+function MotorCard(props: AnyProps) {
+  const args = isRecordValue(props.args) ? props.args : {};
+  const result = recordOf(props.result);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const instruction = textOf(args.instruction) || textOf(result.instruction);
+  const motorId = textOf(result.motor_id ?? result.request_id);
+  return (
+    <ToolShell
+      props={props}
+      result={result}
+      error={error}
+      steps={<LiveSashStepFeed name={props.toolName} toolCallId={props.toolCallId} result={result} pending={props.result === undefined && props.status?.type !== 'incomplete'} />}
+      foot={motorId ? <span className="mono" title={motorId}>MOTOR {motorId.slice(0, 8)}</span> : undefined}
+    >
+      <div className="tool-detail no-thumb" style={{ gridColumn: '1 / -1' }}>
+        <p>{instruction || '连续执行'}</p>
+        {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
+      </div>
+    </ToolShell>
   );
 }
 
@@ -241,6 +268,12 @@ const ExecuteToolUI = makeAssistantToolUI({
   render: (props: AnyProps) => <ExecuteCard {...props} />,
 });
 
+const MotorToolUI = makeAssistantToolUI({
+  toolName: 'start_motor',
+  display: 'standalone',
+  render: (props: AnyProps) => <MotorCard {...props} />,
+});
+
 const StopToolUI = makeAssistantToolUI({
   toolName: 'stop_execution',
   display: 'standalone',
@@ -258,6 +291,7 @@ export function ToolUIs() {
     <>
       <ObserveToolUI />
       <ExecuteToolUI />
+      <MotorToolUI />
       <StopToolUI />
       <HandoffToolUI />
     </>

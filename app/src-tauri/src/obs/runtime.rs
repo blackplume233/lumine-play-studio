@@ -1,5 +1,7 @@
 #[path = "archive.rs"]
 mod archive;
+#[path = "cursor.rs"]
+mod cursor;
 #[path = "http.rs"]
 mod http;
 #[path = "pipeline.rs"]
@@ -96,7 +98,7 @@ struct FrameMetadata {
 struct Frame {
     meta: FrameMetadata,
     jpeg: Arc<Vec<u8>>,
-    epoch: u64,
+    raw: Arc<RawFrame>,
     observed: Instant,
 }
 
@@ -194,16 +196,18 @@ impl State {
         })
     }
 
+    fn frame_is_live(&self, frame: &Frame) -> bool {
+        self.live_raw(Instant::now()).is_some_and(|raw| {
+            frame.raw.epoch == raw.epoch && frame.observed.elapsed() < FRAME_FRESHNESS
+        })
+    }
+
     fn live(&self) -> Option<&Arc<Frame>> {
-        let raw = self.live_raw(Instant::now())?;
-        self.preview.as_ref().filter(|frame| frame.epoch == raw.epoch && frame.observed.elapsed() < FRAME_FRESHNESS)
+        self.preview.as_ref().filter(|frame| self.frame_is_live(frame))
     }
 
     fn evidence(&self) -> Option<&Arc<Frame>> {
-        let raw = self.live_raw(Instant::now())?;
-        self.latest_evidence.as_ref().filter(|frame| {
-            frame.epoch == raw.epoch && frame.observed.elapsed() < FRAME_FRESHNESS
-        })
+        self.latest_evidence.as_ref().filter(|frame| self.frame_is_live(frame))
     }
 
     fn wants_snapshot(&self) -> bool {
@@ -326,7 +330,7 @@ pub(super) fn run() -> Result<(), String> {
 
     let shared_http = Arc::clone(&shared);
     let token = config.token;
-    let server = thread::spawn(move || http::serve(listener, port, token.as_bytes(), &shared_http));
+    let server = thread::spawn(move || http::serve(listener, port, token.as_bytes(), &shared_http, bounds));
     let (frame_tx, frame_rx) = mpsc::sync_channel(ARCHIVE_QUEUE);
     let shared_archive = Arc::clone(&shared);
     let ffmpeg = config.ffmpeg;

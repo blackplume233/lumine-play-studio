@@ -168,6 +168,12 @@ def stage_resources(args: argparse.Namespace) -> Path:
         if not (mcp / "dist" / "cli.js").is_file():
             raise SystemExit("--skip-npm 但 services/mcp/dist 未构建")
 
+    # Node runs the compiled modules directly. Source maps can exceed NSIS's Windows path limit.
+    for directory in (planner, control, mcp):
+        for path in (directory / "node_modules").rglob("*.map"):
+            if path.name.endswith((".js.map", ".mjs.map", ".cjs.map", ".ts.map", ".mts.map", ".cts.map")):
+                path.unlink()
+
     shutil.copytree(ROOT / "extensions", RESOURCES / "extensions", dirs_exist_ok=True)
     shutil.copytree(ROOT / "models", RESOURCES / "models", dirs_exist_ok=True)
     print("暂存可选的 Lumine2 服务端", flush=True)
@@ -291,8 +297,9 @@ def build_app(args: argparse.Namespace) -> Path:
     if not (APP / "node_modules" / "@tauri-apps" / "cli").is_dir():
         raise SystemExit("app/node_modules 缺少 Tauri CLI，请先执行：(cd app && npm ci)")
     print(f"构建 Tauri 安装包（bundles={args.bundles}）", flush=True)
+    command = "bundle" if args.skip_build else "build"
     subprocess.run(
-        [npm, "run", "tauri", "--", "build", "--bundles", args.bundles],
+        [npm, "run", "tauri", "--", command, "--bundles", args.bundles],
         cwd=APP,
         check=True,
     )
@@ -315,12 +322,10 @@ def copy_portable(release: Path, output: Path, version: str) -> tuple[Path, Path
     executable = locate_executable(release)
     shutil.copy2(executable, portable / "Lumine Play Studio.exe")
     for name in RESOURCE_TARGETS:
-        for candidate in (release / name, RESOURCES / name):
-            if candidate.is_dir() and any(candidate.iterdir()):
-                shutil.copytree(candidate, portable / name)
-                break
-        else:
+        staged = RESOURCES / name
+        if not staged.is_dir() or not any(staged.iterdir()):
             raise SystemExit(f"产品资源缺失：{name}")
+        shutil.copytree(staged, portable / name)
     for dll in release.glob("*.dll"):
         shutil.copy2(dll, portable / dll.name)
     archive = shutil.make_archive(
@@ -368,7 +373,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path, help="空的输出目录，用于安装包与便携包")
     parser.add_argument("--stage-only", action="store_true", help="只暂存并校验资源，不构建 Tauri")
-    parser.add_argument("--skip-build", action="store_true", help="使用已存在的 Tauri release 产物")
+    parser.add_argument("--skip-build", action="store_true", help="复用现有 Tauri release 程序，重新生成安装包")
     parser.add_argument("--skip-npm", action="store_true", help="使用源码目录已安装的依赖和已构建的 MCP dist")
     parser.add_argument("--no-checks", action="store_true", help="跳过资源启动校验")
     parser.add_argument("--bundles", default="nsis", help="传给 tauri build 的 bundle 目标（默认 nsis）")
@@ -396,9 +401,7 @@ def main() -> None:
     if output.exists() and any(output.iterdir()):
         raise SystemExit("请选择空的输出路径")
     output.mkdir(parents=True, exist_ok=True)
-    release = SRC_TAURI / "target" / "release"
-    if not args.skip_build:
-        release = build_app(args)
+    release = build_app(args)
     version = tauri_version()
     portable, archive = copy_portable(release, output, version)
     installers = copy_installers(release, output, version, args.bundles)

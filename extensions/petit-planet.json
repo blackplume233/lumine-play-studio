@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "extension_id": "petit-planet",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "target_id": "petit-planet",
   "label": "星布谷地",
   "profiles": [
@@ -9,9 +9,28 @@
       "profile_id": "pc-cn",
       "label": "PC 国服 · 键鼠",
       "executable": "PetitPlanet.exe",
-      "pi_prompt": "委托托管且 Lumine 2 可用时，把角色探索、寻路、NPC 对话交互、商店采购、家具制作、钓鱼、采集和日常玩法拆成明确子目标，默认交给 execute_subgoal 或 start_motor。大脑核对阶段结果，用 watch_game 等候变化，持续目标转段时用最新 world_epoch 调 update_goal。只有固定文本、无分支对白快进或小脑连续点不中精确控件时用 ui_*，处理后立即委派下一阶段。L 打开「络米足迹」。「每日」左侧的生活玩法、友邻交往、限定活动、社交行为、星球建设是不可点击的统计图例。让小脑去「常驻」或活动页找待办卡片与领奖按钮，或用右上角 × / Esc 退出后按大世界左侧任务追踪推进。菜单仍在淡入时观察稳定画面。普通对白用明确的跳过按钮或用 ui_sequence 连按 5–6 次 space，间隔 150–250 ms 并开启 stop_on_epoch_change，遇到分支、消费确认或对白结束时核对新画面。日常所需且明确标注的普通游戏币可正常使用。遇到真实充值、删号、高稀有资源不可逆消耗、登录或重置设置时停在确认前交接。",
-      "lumine_prompt": "Game: Petit Planet (星布谷地). Use W/A/S/D for movement and the mouse for camera. Hold Alt to show the cursor, L opens 络米足迹, and E opens the backpack. Skip routine dialogue where offered, or use Space to advance ordinary lines. Stop at branch choices or confirmation prompts. Never confirm login, update, real-money payments, rare irreversible spending, settings reset, or account deletion.",
-      "controls": "W/A/S/D 移动，鼠标控制视角与点击，按住 Alt 显示鼠标，L 打开络米足迹，E 打开背包；其他交互键以画面提示为准。",
+      "pi_prompt": "把找日常、推进各项玩法、领奖等全局路线写入 goal_checkpoint 的 subgoals。每次只按最新画面委派一个原子目标：简短写明眼前对象、要做的动作和视觉停止条件。连续探索、沿标记寻路、靠近 NPC 用 start_motor 配合 watch_game；见到新的阶段时重新观察，用最新 world_epoch 调 update_goal。打开面板、切换一个页签、与面前 NPC 开始对话、制作一次或领取一个已核实奖励用 execute_subgoal。只在明确无分支的例行对白快进或小脑未点中已确认按钮时用 ui_click / ui_sequence，看到画面改变后再决定下一步。L 打开「络米足迹」；「每日」左侧生活玩法、友邻交往、限定活动、社交行为、星球建设是统计图例。由「常驻」或活动页查看待办卡片与领奖按钮，右上角 × 或 Esc 返回。普通对白可按 Space 一次；无效时改点可见的继续箭头。遇到分支和确认先核对画面。日常所需且已核实的普通游戏币可使用。登录、更新、真实充值、删号、高稀有资源不可逆消耗或重置设置应在确认前交接。",
+      "lumine_prompt": "以最新画面为准，只执行当前目标。看见约定的停止画面时保持空动作。需要点 UI 时，把黄色十字中心移到可见目标，等下一帧确认对准后发送一次 LB；观察生效再继续。使用相对 dx/dy 和真实鼠标键完成操作。",
+      "controls": "W/A/S/D 移动，Space 跳跃，Shift 奔跑，F 交互，LB 左键点击，RB 右键返回或取消。按住 Alt 显示鼠标。L 打开络米足迹，E 打开背包，M 打开地图，Esc 打开菜单或返回。",
+      "lumine_profile": {
+        "language": "zh",
+        "game_name": "星布谷地（Petit Planet）",
+        "control_groups": [
+          { "label": "移动和视角", "controls": ["W 前进，A 左移，S 后退，D 右移。", "Space 跳跃，Shift 奔跑。", "移动鼠标转动视角，滚轮缩放。"] },
+          { "label": "交互和点击", "controls": ["F 交互或拾取，以画面提示为准。", "LB 确认或点击，RB 取消或返回。", "按住 Alt 显示鼠标，有需要时在瞄准和点击各片保持 Alt。"] },
+          { "label": "菜单", "controls": ["L 打开「络米足迹」，E 打开背包，M 打开地图，Esc 打开菜单或退出当前面板。"] }
+        ],
+        "gameplay_tips": [
+          "黄色十字和黑环标记当前指针位置。相对移动 dx 向右为正、dy 向下为正。先移动，再从新帧重新对准，点一次后核对画面。",
+          "普通对白按画面提示用 Space 或 Enter 推进一次。遇到只接受鼠标的对白或按键无效时，用 LB 点击可见对白框或继续箭头。看到分支、交易确认或对白结束后，等待下一条目标。",
+          "大世界中连续输出所需方向键才会持续移动。保持目标或黄色任务标记在视野内；镜头贴墙时先后退并转向可见通路。接近对象后按画面提示使用 F。",
+          "络米足迹「每日」左侧类别是统计图例。待办卡片和领奖按钮以「常驻」或活动页上的可见内容为准。"
+        ],
+        "safety_rules": [
+          "只点击已识别且符合当前目标的按钮。遇到登录、版本更新、下载、真实支付、删号、稀有资源不可逆消耗、设置重置或未知确认时保持空动作。",
+          "普通游戏币仅用于当前明确任务中已核实价格和币种的交易。"
+        ]
+      },
       "scenario": "在星球场景中自由移动、采集或与角色互动；普通剧情与奖励提示可继续，遇未知或不可逆界面交还玩家。",
       "playbook": {
         "shortcuts": [
@@ -19,13 +38,14 @@
           { "action": "按住显示鼠标", "keys": ["alt"] },
           { "action": "打开络米足迹", "keys": ["l"] },
           { "action": "打开背包", "keys": ["e"] },
+          { "action": "打开地图", "keys": ["m"] },
           { "action": "推进普通对白", "keys": ["space"] },
           { "action": "关闭络米足迹等面板", "keys": ["esc"] }
         ],
         "flows": [
-          { "goal": "检查并推进当日日常", "steps": ["用 execute_subgoal 委派：打开络米足迹，等菜单稳定，从常驻或活动页找到未完成卡片；每日左侧图例只读", "短任务用 execute_subgoal 委派交互、采集或制作。需要持续寻路时用 start_motor，例如沿左侧任务追踪走到标记 NPC 附近", "用 watch_game 等待状态或任务变化，核对阶段画面；需要换目标时用最新 world_epoch 调 update_goal"], "verify": "同一项任务显示已完成、进度增加或奖励已领取" },
-          { "goal": "推进 NPC 交互与普通对白", "steps": ["用 execute_subgoal 委派：靠近任务 NPC 并开始交谈，出现对白时停下", "明确无分支时可点跳过，或用 ui_sequence 连按 5–6 次 space，间隔 150–250 ms 并开启 stop_on_epoch_change", "在分支、消费确认或对白结束处核对画面，随后用 execute_subgoal 委派下一阶段"], "verify": "对白进入需要决策的新状态，或任务追踪更新" },
-          { "goal": "用普通游戏币完成日常", "steps": ["用 execute_subgoal 委派：打开商店，找到日常所需商品并核对价格和币种", "确认是普通游戏币后用 execute_subgoal 委派采购。遇真实充值、删号或高稀有资源不可逆消耗时在确认前交接"], "verify": "任务进度增加或交易完成，使用的是普通游戏币" }
+          { "goal": "检查并推进当日日常", "steps": ["先委派打开络米足迹，看到面板稳定即停", "重新观察后逐次查看当前可见的常驻或活动页、定位一个待办卡片", "根据该待办单独委派当前交互。持续寻路用 start_motor 并用 watch_game 等待阶段变化"], "verify": "同一项任务显示已完成、进度增加或奖励已领取" },
+          { "goal": "推进 NPC 交互与普通对白", "steps": ["持续寻路只到任务 NPC 的交互提示出现", "重新观察后单独委派开始交谈，出现对白即停", "无分支对白可点明确的继续或跳过按钮，遇到分支、确认或对白结束立即核对画面"], "verify": "对白进入需要决策的新状态，或任务追踪更新" },
+          { "goal": "用普通游戏币完成日常", "steps": ["单独委派打开商店，商店出现即停", "在当前商店画面核对所需商品、价格和币种。每次只推进当前可见的一个交易阶段", "遇真实充值、删号或高稀有资源不可逆消耗时在确认前交接"], "verify": "任务进度增加或交易完成，使用的是普通游戏币" }
         ]
       },
       "game_context": {

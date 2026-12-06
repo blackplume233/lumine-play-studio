@@ -1,7 +1,7 @@
 //! Independent Windows observation and recording process.
 
 #[cfg(windows)]
-#[path = "obs/runtime.rs"]
+#[path = "../obs/runtime.rs"]
 mod runtime;
 
 fn main() {

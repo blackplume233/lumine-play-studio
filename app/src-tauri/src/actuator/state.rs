@@ -696,8 +696,33 @@ impl State {
         Ok(receipt)
     }
 
+    pub(super) fn input_generation(&self) -> u64 { self.generation }
+
     pub fn stop(&mut self, record: &Value) -> Result<Value> {
         if present(record, "session_id") { self.check_session(record)?; }
+        if flag(record, "preserve_delegate", false)? {
+            id(record, "session_id")?;
+            let grant_id = id(record, "grant_id")?;
+            let valid = self.grant.as_ref().or(self.suspended.as_ref())
+                .is_some_and(|grant| grant.mode == GrantMode::Delegate && grant.id == grant_id);
+            if !valid { return Err(not_authorized()); }
+            let reason = record["reason"].as_str().unwrap_or("停止当前执行");
+            self.generation += 1;
+            self.timed_hold = None;
+            let execution = self.execution.take();
+            let motor = self.motor.stop(reason);
+            self.arbiter.revoke();
+            let released = self.release_or_revoke();
+            if let Some(sequence) = self.sequence.as_mut().filter(|sequence| !sequence.input_finished) {
+                sequence.stop.get_or_insert_with(|| Fault::new("cancelled", reason));
+                sequence.released = released.is_ok();
+            }
+            if let Some(id) = motor { self.motor_event(&id); }
+            self.idle(execution.as_ref().map(|state| state.id.as_str()));
+            released?;
+            return Ok(json!({"granted":self.grant.as_ref().is_some_and(Grant::active),"released":true,
+                "grant_pending":self.grant.as_ref().is_some_and(|grant| !grant.active()),"input_sent":false}));
+        }
         if record.get("motor_id").is_some() || present(record, "expected_epoch") {
             self.check_authority(record, true)?;
             self.motor_reference(record)?;
@@ -1059,8 +1084,9 @@ impl State {
             && self.source_revision == guard.source_revision && self.source_url.is_some()
     }
 
-    pub fn semantic_context(&mut self, record: &Value) -> Result<SemContext> {
+    pub fn semantic_context(&mut self, record: &Value, generation: u64) -> Result<SemContext> {
         if record["op"] == "ui_sequence" { self.check_pending_sequence()?; }
+        if self.generation != generation { return Err(Fault::new("revoked", "UI 输入授权已变化")); }
         self.check_authority(record, false)?;
         self.observe_window();
         self.motor_reference(record)?;
@@ -1444,6 +1470,51 @@ mod tests {
     }
 
     #[test]
+    fn scoped_stop_releases_inputs_and_fences_old_workers_without_regranting() {
+        use super::super::keys::TEST_TRANSITIONS;
+        let (events, receiver) = mpsc::channel();
+        let mut state = State::new(events);
+        state.session = Some("session".into());
+        let now = Instant::now();
+        let mut grant = Grant::new("grant".into(), GrantMode::Delegate, &Value::Null, now, 0.0).unwrap();
+        grant.activated_at = Some(0.0);
+        state.grant = Some(grant);
+        state.arbiter.begin_motor("motor").unwrap();
+        state.motor.id = Some("motor".into());
+        let record = sequence_record(&state, true);
+        state.register_sequence(&record, now).unwrap();
+        let lease = state.arbiter.begin_semantic();
+        state.sequence.as_mut().unwrap().lease = Some(lease);
+        state.execution = Some(Execution { id: "request".into(), motor: Some("motor".into()), diagnostic: false,
+            lease_revision: lease, world_epoch: state.world_epoch,
+            goal_epoch: state.context.goal.goal_epoch, last_slice: now });
+        let key = Key::keyboard("w").unwrap();
+        TEST_TRANSITIONS.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+        assert!(state.held.transition(key, "w", true));
+
+        let generation = state.input_generation();
+        let stop = json!({"session_id":"session","grant_id":"grant","preserve_delegate":true});
+        let receipt = state.stop(&stop).unwrap();
+        assert_eq!(receipt, json!({"granted":true,"released":true,"grant_pending":false,"input_sent":false}));
+        assert_eq!(state.grant.as_ref().unwrap().id, "grant");
+        assert!(state.execution.is_none() && state.motor.id.is_none() && state.held.empty());
+        assert!(state.arbiter.semantic.is_none() && state.arbiter.revision > lease);
+        assert!(matches!(state.check_pending_sequence(), Err(error) if error.code == "cancelled"));
+        let late = json!({"op":"ui_tap_key","session_id":"session","grant_id":"grant"});
+        assert!(matches!(state.semantic_context(&late, generation), Err(error) if error.code == "revoked"));
+        assert!(receiver.try_iter().all(|event| event["type"] != "grant"));
+        let sends = TEST_TRANSITIONS.with(|trace| trace.borrow_mut().take().unwrap());
+        assert!(sends.as_ref() == [(key, true), (key, false)]);
+
+        state.revoke("游戏窗口失去前台焦点", "suspended");
+        assert_eq!(state.stop(&stop).unwrap()["granted"], false);
+        assert_eq!(state.suspended.as_ref().unwrap().id, "grant");
+        state.stop(&json!({})).unwrap();
+        assert_eq!(state.stop(&stop).unwrap_err().code, "input_not_authorized");
+        assert!(state.grant.is_none() && state.suspended.is_none());
+    }
+
+    #[test]
     fn cancellation_before_sequence_admission_preserves_an_unrelated_lease() {
         let (events, _) = mpsc::channel();
         let mut state = State::new(events);
@@ -1459,7 +1530,7 @@ mod tests {
         assert_eq!(state.cancel_sequence(&cancel).unwrap()["cancelled"], false);
         cancel["sequence_id"] = json!("00112233-4455-6677-8899-aabbccddeeff");
         assert_eq!(state.cancel_sequence(&cancel).unwrap()["cancelled"], true);
-        assert!(matches!(state.semantic_context(&record), Err(error) if error.code == "cancelled"));
+        assert!(matches!(state.semantic_context(&record, state.input_generation()), Err(error) if error.code == "cancelled"));
         assert!(state.arbiter.writable("motor").is_ok());
         assert_eq!(state.held.names(), ["w"]);
     }

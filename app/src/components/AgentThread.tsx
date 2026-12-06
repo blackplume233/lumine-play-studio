@@ -4,6 +4,7 @@ import {
   ThreadPrimitive,
   useAuiState,
 } from '@assistant-ui/react';
+import { useMemo } from 'react';
 import type {
   DataMessagePartProps,
   MessageStatus,
@@ -13,10 +14,12 @@ import type {
 } from '@assistant-ui/react';
 import { Icon } from '../lib/icons';
 import { isRecordValue } from '../lib/normalize';
-import { useStudioState } from '../lib/use-control';
-import type { Approval } from '../lib/types';
+import { useRunTrace, useStudioState } from '../lib/use-control';
+import { buildExternalTurns, stoppedMotorIds } from '../lib/trace';
+import type { Approval, TimelineItem } from '../lib/types';
 import { ApprovalGate } from './ApprovalGate';
-import { ExternalTurns, useExternalTurns } from './ExternalTurns';
+import { ExternalTurns } from './ExternalTurns';
+import { ThreadTraceContext } from './SashStepFeed';
 import { GenericCard } from './ToolUIs';
 
 function BubbleText({ text }: TextMessagePartProps) {
@@ -124,13 +127,15 @@ function AssistantMessage() {
   );
 }
 
-export function AgentThread({ approval }: { approval: Approval | null }) {
+export function AgentThread({ approval, onEvidence }: { approval: Approval | null; onEvidence: (item: TimelineItem) => void }) {
   const agent = useStudioState((state) => state.agent);
   const agentError = agent.error;
-  const externalTurns = useExternalTurns();
-  const externalOwnsError = externalTurns.some((turn) =>
-    turn.runId === agent.run_id && (agent.status === 'error' || turn.replies.some((reply) => reply.error)),
-  );
+  const sessionId = useStudioState((state) => state.session_id);
+  const timeline = useRunTrace();
+  const externalTurns = useMemo(() => buildExternalTurns(timeline, agent, sessionId), [timeline, agent, sessionId]);
+  const stoppedMotors = useMemo(() => stoppedMotorIds(timeline), [timeline]);
+  const trace = useMemo(() => ({ timeline, stoppedMotors, sessionId, onEvidence }), [timeline, stoppedMotors, sessionId, onEvidence]);
+  const externalOwnsError = externalTurns.some((turn) => turn.runId === agent.run_id && Boolean(turn.error));
   const lastMessageFailed = useAuiState((state) => {
     const message = state.thread.messages.at(-1);
     return message?.role === 'assistant' && message.status?.type === 'incomplete' && message.status.reason === 'error';
@@ -144,19 +149,21 @@ export function AgentThread({ approval }: { approval: Approval | null }) {
       : true,
   );
   return (
-    <ThreadPrimitive.Root className="thread-root">
-      <ThreadPrimitive.Viewport className="thread-viewport" autoScroll>
-        <AuiIf condition={(state) => state.thread.isEmpty && externalTurns.length === 0}>
-          <div className="thread-empty">
-            <span className="pi-orb" aria-hidden="true">π</span>
-            <h2>把目标交给 Pi</h2>
-          </div>
-        </AuiIf>
-        <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
-        <ExternalTurns turns={externalTurns} agent={agent} />
-        {agentError && !lastMessageFailed && !externalOwnsError ? <ErrorNotice message={agentError} /> : null}
-        {approval && !approvalRendered ? <ApprovalGate key={approval.id} approval={approval} /> : null}
-      </ThreadPrimitive.Viewport>
-    </ThreadPrimitive.Root>
+    <ThreadTraceContext.Provider value={trace}>
+      <ThreadPrimitive.Root className="thread-root">
+        <ThreadPrimitive.Viewport className="thread-viewport" autoScroll>
+          <AuiIf condition={(state) => state.thread.isEmpty && externalTurns.length === 0}>
+            <div className="thread-empty">
+              <span className="pi-orb" aria-hidden="true">π</span>
+              <h2>把目标交给 Pi</h2>
+            </div>
+          </AuiIf>
+          <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+          <ExternalTurns turns={externalTurns} sessionId={sessionId} onEvidence={onEvidence} />
+          {agentError && !lastMessageFailed && !externalOwnsError ? <ErrorNotice message={agentError} /> : null}
+          {approval && !approvalRendered ? <ApprovalGate key={approval.id} approval={approval} /> : null}
+        </ThreadPrimitive.Viewport>
+      </ThreadPrimitive.Root>
+    </ThreadTraceContext.Provider>
   );
 }

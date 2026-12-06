@@ -49,7 +49,8 @@ export class SessionRuntime extends EventEmitter {
     this.obs = new ObsBridge(root);
     this.sash = new SashRunner(root, {
       native: this.native,
-      observe: (id, signal) => this.observe(id, signal),
+      observe: (id, signal, options) => this.observe(id, { ...options, signal }),
+      safe,
       emit: (record) => this.#record(record),
       persist: async (id, file, row) => this.#append(id, file, row),
     });
@@ -92,12 +93,12 @@ export class SessionRuntime extends EventEmitter {
     this.emit('record', record);
   }
 
-  async observe(session_id = this.#binding?.session_id, signal, wait_ms = 0) {
+  async observe(session_id = this.#binding?.session_id, options) {
     const binding = this.#binding;
     if (!binding || binding.session_id !== session_id) {
       throw Object.assign(new Error('观察请求已过期'), { code: 'stale_session', status: 409 });
     }
-    const frame = await this.obs.evidence(session_id, signal, wait_ms);
+    const frame = await this.obs.evidence(session_id, options);
     return { ...frame, title: binding.target.title };
   }
 
@@ -135,7 +136,7 @@ export class SessionRuntime extends EventEmitter {
     }
     this.#faulted = false;
     this.#binding = { session_id, directory, manifest, target };
-    this.sash.bind(session_id, profile.lumine_prompt);
+    this.sash.bind(session_id, { profile, extension });
     this.#record({ type: 'attached', session_id, elapsed: 0, ...target });
     this.obs.bind({ hwnd: target.hwnd, pid: target.pid, started: target.started, origin_unix_ms: origin, session_id, directory });
     return { target, session_id, extension_id: extension.extension_id, profile_id: profile.profile_id, manifest };
@@ -161,7 +162,7 @@ export class SessionRuntime extends EventEmitter {
     if (op === 'import') return this.library.importFile(fields.path);
     if (op === 'history') return listSessions(this.data);
     if (op === 'replay') return readReplay(this.data, fields.session_id);
-    if (op === 'observe') return this.observe(fields.session_id, fields.signal, fields.wait_ms);
+    if (op === 'observe') return this.observe(fields.session_id, { signal: fields.signal, waitMs: fields.wait_ms });
     if (['windows', 'attach', 'launch'].includes(op)) {
       const binding = await this.library.resolve(fields);
       if (op === 'attach') return this.#attach(binding, fields.hwnd, timeout);
@@ -171,8 +172,11 @@ export class SessionRuntime extends EventEmitter {
         executable: binding.profile.executable }));
     }
     if (op === 'stop') {
-      this.sash.cancel();
-      return accepted(await this.native.request(op, fields, timeout));
+      const scoped = fields.preserve_delegate === true;
+      const settled = this.sash.cancel('revoked', { abortRequest: scoped });
+      const result = accepted(await this.native.request(op, fields, timeout));
+      if (scoped) await settled;
+      return result;
     }
     if (op === 'finish') {
       this.sash.cancel();

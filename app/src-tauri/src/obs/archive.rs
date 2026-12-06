@@ -95,7 +95,7 @@ impl Archive {
             let evidence = Arc::new(Frame {
                 meta,
                 jpeg: Arc::clone(&frame.jpeg),
-                epoch: frame.epoch,
+                raw: Arc::clone(&frame.raw),
                 observed: frame.observed,
             });
             update(state, |state| state.latest_evidence = Some(evidence));

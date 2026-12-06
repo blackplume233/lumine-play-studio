@@ -115,6 +115,35 @@ function text(value, field) {
   return value;
 }
 
+function normalizeLumineProfile(value) {
+  const name = 'lumine_profile';
+  const raw = checkObject(value, ['language', 'game_name', 'control_groups', 'gameplay_tips', 'safety_rules'], name);
+  const result = {};
+  const entries = (items, field, parse) => {
+    if (!Array.isArray(items)) throw new Error(`${field} 必须是数组`);
+    return items.map(parse);
+  };
+  const lines = (items, field) => entries(items, field, (entry) => text(entry, field).trim());
+  if (Object.hasOwn(raw, 'language')) {
+    if (!['zh', 'en'].includes(raw.language)) throw new Error(`${name}.language 必须是 zh 或 en`);
+    result.language = raw.language;
+  }
+  if (Object.hasOwn(raw, 'game_name')) result.game_name = text(raw.game_name, `${name}.game_name`).trim();
+  if (Object.hasOwn(raw, 'control_groups')) {
+    const field = `${name}.control_groups`;
+    result.control_groups = entries(raw.control_groups, field, (item) => {
+      const { label, controls } = checkObject(item, ['label', 'controls'], field);
+      const keys = lines(controls, `${field}.controls`);
+      if (!keys.length) throw new Error(`${field}.controls 不能为空`);
+      return { label: text(label, `${field}.label`).trim(), controls: keys };
+    });
+  }
+  for (const field of ['gameplay_tips', 'safety_rules']) {
+    if (Object.hasOwn(raw, field)) result[field] = lines(raw[field], `${name}.${field}`);
+  }
+  return result;
+}
+
 function normalizePlaybook(value) {
   const raw = checkObject(value, ['shortcuts', 'flows'], 'playbook');
   const entries = (items, name, parse) => {
@@ -219,6 +248,7 @@ async function loadExtension(path) {
     if (Object.hasOwn(profile, 'playnite_id')) matching(profile.playnite_id, PLAYNITE_ID, 'playnite_id');
     if (Object.hasOwn(profile, 'window_title')) text(profile.window_title, 'window_title');
     profile.game_context = gameContext(Object.hasOwn(profile, 'game_context') ? profile.game_context : {}, hasFractionalToken);
+    if (Object.hasOwn(profile, 'lumine_profile')) profile.lumine_profile = normalizeLumineProfile(profile.lumine_profile);
     if (Object.hasOwn(profile, 'playbook')) profile.playbook = normalizePlaybook(profile.playbook);
   }
   data.sha256 = digest(raw);

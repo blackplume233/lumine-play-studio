@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import {
   useConnection,
@@ -234,9 +234,9 @@ export function App() {
     setInspector({ item, sessionId: stageMode === 'replay' && replay ? replaySessionId : currentSession });
   };
 
-  const openLiveEvidence = (item: TimelineItem) => {
+  const openLiveEvidence = useCallback((item: TimelineItem) => {
     setInspector({ item, sessionId: currentSession });
-  };
+  }, [currentSession]);
 
   const bindLeftDivider = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;

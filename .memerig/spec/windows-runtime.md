@@ -13,6 +13,8 @@
 ## 契约
 
 - Windows 产品包暂存 `runtime/{node,lumine-win,lumine-obs,ffmpeg}.exe`、Control/Pi/MCP Node 服务、预设和可选模型服务端。开发打包脚本使用 Python。Windows OBS、执行端和 Control 主链路由 Rust 与 Node 运行。
+- 安装包与便携包读取本次 `tools/package-windows.py` 下的暂存资源。便携包的完整性清单记录资源和安装程序的 SHA-256。
+- Windows 暂存排除 Node 依赖中的 JavaScript 和 TypeScript 源映射，避免 NSIS 的路径长度限制。`--skip-build` 复用已编译的 Tauri 程序并从本次暂存资源重新生成安装包。
 - `lumine-play-studio.exe --headless` 通过 `LUMINE_STUDIO_DATA` 指定独立数据目录，启动本机 Control 并从 stdout 提供就绪记录。该模式不创建工作台窗口，关闭 stdin 触发收尾。
 - Windows 打包阶段把随附 `.sh` 文件转为 LF。WSL 将安装运行环境放在 `${XDG_DATA_HOME:-$HOME/.local/share}/lumine-play-studio/server`。`setsid --fork --wait` 让 Windows 保留实际工作的退出码。停止只发送信号给本工作台启动且仍在运行的进程组。
 - 关闭 Pi 的 stdin 后取消活动会话、清理 SDK 监听和会话，再结束该子进程。模型连接可以在会话清理后保留 Node 句柄。
@@ -22,7 +24,7 @@
 - 游戏扩展的 `game_context` 可声明 `input_backend` 和 `background_policy`。默认使用 `sendinput` 与 `foreground`。语义动作的同桌面降级使用游戏上下文的重定位和绑定键，录屏后端独立选择。
 - 回放事件使用会话单调时间。`start` 是录像首帧时间。选择事件时调用 `Video.seek(max(0, elapsed - start))`，以媒体时长裁剪。
 - Control 持久化 `autonomy` 与 `allow_external`。认证调用方通过 `set_external_access({allow_external})` 独立修改外部执行权限。`delegate` 的 `grant_id` 在绑定会话内持续有效，失焦释放输入并挂起，回到通过验证的前台后沿用同一授权。显式收回授权或绑定失效后需要重新授权。
-- `model_config` 返回 `api_profiles`、`active_api_profile` 及活动的 `inference_api`。响应使用 `has_api_token` 表示令牌状态。兼容字段 `endpoint` 和 `api_token` 更新活动档案。切换 API 来源时需为新来源配置令牌。SASH 在同一 `generation` 使用固定系统提示，每轮在用户消息附上当前子目标和新画面。
+- `model_config` 返回 `api_profiles`、`active_api_profile` 及活动的 `inference_api`。响应使用 `has_api_token` 表示令牌状态。兼容字段 `endpoint` 和 `api_token` 更新活动档案。切换 API 来源时需为新来源配置令牌。Lumine SASH 将当前指令写在系统提示中，每轮用户消息仅传 JPEG。OpenAI 兼容推理使用图文用户消息。
 - Control 使用会话单调时间追加 `control-events.jsonl`。模型输入帧的时间单独保存在 `frame_elapsed`，避免推理完成事件回写到时间轴过去的位置。逐步推理明细使用 `decisions.jsonl`。
 - 新轨迹标注 `strategic_goal`、`semantic_ui`、`motor_slice` 和 `world_epoch`。保留历史回放字段。持续电机的每一步使用独立的 `request_id` 并携带 `motor_id`。
 
@@ -34,7 +36,7 @@
 | 安装或启动进程退出 | `state` 反映真实退出结果，可读取日志末尾定位阶段 |
 | 请求会话已过期、未授权或游戏失焦 | 拒绝发送该请求的动作 |
 | CLI/MCP 缺少外部执行权限或请求对应的会话授权 | HTTP 403 `input_not_authorized`，`input_sent: false` |
-| 诊断推理或有界执行遇到连续两轮空动作、解析失败或达到上限 | 记录实际完成步数并结束。有界执行的空动作早停保持兼容。诊断最多推理一帧，保持零输入 |
+| 诊断达到一轮，或有界执行遇到连续空动作、解析失败或达到上限 | 记录实际完成步数并结束。诊断保持零输入。有界启动允许 10 个连续空步骤，出现非空思考或有效动作后允许 4 个 |
 | 录像尚未编码 | `video` 为 `null`，仍可读取已保留的事件和决策 |
 
 ## 代表场景

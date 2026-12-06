@@ -477,10 +477,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "get_decision_evidence",
     operation: "get_decision_evidence",
     title: "读取决策证据",
-    description: "返回指定会话与请求的单调时间、输入帧引用、最终提示、原始输出、解析动作、逐切片发送结果与耗时。只读，自动脱敏。",
+    description: "返回指定会话与请求的单调时间、输入帧、提示、原始输出、解析动作、逐切片发送结果与耗时。可按步号读取单步记录。只读，自动脱敏。",
     schema: {
       session_id: z.string().regex(/^[a-f0-9]{32}$/i).describe("会话标识"),
       request_id: z.string().min(1).max(150).describe("决策请求标识"),
+      step: z.number().int().positive().optional().describe("执行步号，从 1 开始，省略时返回请求级证据"),
     },
     annotations: READ_ONLY,
   },

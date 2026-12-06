@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ACTION_FPS, NUM_CHUNK, parseActionOutput } from './action-protocol.mjs';
+import { compileLuminePrompt } from './lumine-prompt.mjs';
 
 const DEFAULT_API = { endpoint: 'http://127.0.0.1:8000', api_token: '', protocol: 'lumine_sash', model: '', thinking_mode: 'adaptive' };
 const BLOCKED_HOSTS = new Set(['metadata.google.internal', 'fd00:ec2::254']);
@@ -21,7 +21,9 @@ const PREFETCH_MAX_MS = 1600;
 const DEFAULT_TIMING = { observe_ms: 120, request_ms: 360 };
 const WINDOW_HEADROOM_MS = 100;
 const BASE_WINDOW_MS = NUM_CHUNK * 1000 / ACTION_FPS;
-const MAX_WINDOW_MS = 900;
+const MAX_WINDOW_MS = 360;
+const COLD_IDLE_STEPS = 10;
+const ACTIVE_IDLE_STEPS = 4;
 const MOVEMENT_KEYS = new Set(['w', 'a', 's', 'd', 'left', 'up', 'right', 'down']);
 const BRIDGE_REJECTION = /bridge|movement|unsupported|unknown|invalid/i;
 const IDLE = { keys: [], held: [], dx: 0, dy: 0, wheel: 0, accepted: false, input_sent: false };
@@ -67,7 +69,7 @@ async function callApi(api, route, payload, timeout, signal) {
   });
   if (!response.ok) {
     await response.body?.cancel();
-    throw new Error(`HTTP Error ${response.status}: ${response.statusText}`.trim());
+    throw Object.assign(new Error(`HTTP Error ${response.status}: ${response.statusText}`.trim()), { status: response.status });
   }
   return response.json();
 }
@@ -137,6 +139,10 @@ function options(fields, api, diagnostic) {
   return { instruction, maxSteps, maxSeconds, actionOnly: thinking === 'instant' };
 }
 
+function traceIds({ run_id, tool_call_id, goal_id }) {
+  return { run_id, tool_call_id, goal_id };
+}
+
 function sashCounters(health) {
   if (!health || typeof health !== 'object' || !SASH_KEYS.slice(1).some((key) => Object.hasOwn(health, key))) return null;
   const counters = Object.fromEntries(SASH_KEYS.map((key) => [key,
@@ -162,6 +168,7 @@ export class SashRunner {
   #observe;
   #emit;
   #persist;
+  #safe;
   #binding;
   #api = { ...DEFAULT_API };
   #run;
@@ -173,18 +180,19 @@ export class SashRunner {
   #healthTimer;
   #healthPending = false;
 
-  constructor(_root, { native, observe, emit, persist }) {
+  constructor(_root, { native, observe, emit, persist, safe = (value) => value }) {
     this.#native = native;
     this.#observe = observe;
     this.#emit = emit;
     this.#persist = persist;
+    this.#safe = safe;
     native.on?.('record', (record) => this.#onNative(record));
   }
 
-  bind(sessionId, luminePrompt) {
+  bind(sessionId, preset) {
     this.cancel();
     clearInterval(this.#healthTimer);
-    this.#binding = sessionId ? { id: sessionId, prompt: luminePrompt, origin: performance.now() } : undefined;
+    this.#binding = sessionId ? { id: sessionId, preset, origin: performance.now() } : undefined;
     this.#sash = null;
     this.#sashSignature = undefined;
     if (this.#binding) {
@@ -192,10 +200,14 @@ export class SashRunner {
     }
   }
 
-  cancel(reason = 'revoked') {
+  cancel(reason = 'revoked', { abortRequest = false } = {}) {
     this.#generation++;
     this.#resetFor = undefined;
-    if (this.#run) this.#cancelRun(this.#run, reason);
+    const run = this.#run;
+    if (!run) return;
+    this.#cancelRun(run, reason);
+    if (abortRequest) run.httpAbort.abort(run.controller.signal.reason);
+    return run.settled.promise;
   }
 
   snapshot() { return this.#sash; }
@@ -299,10 +311,13 @@ export class SashRunner {
     }
     const settings = options(fields, this.#api, diagnostic);
     if (settings.code) return settings;
+    const httpAbort = new AbortController();
     const { session_id, grant_id, expected_epoch, reset } = fields;
     const run = { session_id, grant_id, expected_epoch, reset,
       request_id: motorId ?? fields.request_id ?? randomUUID(), motor_id: motorId,
       diagnostic, controller: new AbortController(), binding, api: this.#api, generation: this.#generation,
+      httpAbort, requestSignal: fields.signal ? AbortSignal.any([httpAbort.signal, fields.signal]) : httpAbort.signal,
+      settled: Promise.withResolvers(), trace: traceIds(fields), motorTraces: motorId ? new Map() : undefined,
       timing: {}, ...settings };
     this.#run = run;
     return run;
@@ -312,7 +327,6 @@ export class SashRunner {
     const run = this.#admit(fields, diagnostic);
     if (run.code) return run;
     const { signal } = fields;
-    run.requestSignal = signal;
     const abort = () => this.#cancelRun(run, 'revoked');
     if (signal?.aborted) abort();
     else signal?.addEventListener('abort', abort, { once: true });
@@ -324,6 +338,7 @@ export class SashRunner {
     } finally {
       signal?.removeEventListener('abort', abort);
       if (this.#run === run) this.#run = undefined;
+      run.settled.resolve();
     }
   }
 
@@ -335,13 +350,20 @@ export class SashRunner {
     try {
       const result = await this.#native.request('start_motor', { ...fields, motor_id: motorId }, timeout);
       if (result.code || result.error) return result;
+      run.motorTraces.set(result.goal_register?.goal_epoch ?? result.goal_epoch, run.trace);
       this.#syncClock(run, result.elapsed);
       launched = true;
       void this.#infer(run).catch((error) => this.#emit({ type: 'error', session_id: run.session_id, error: error.message }))
-        .finally(() => { if (this.#run === run) this.#run = undefined; });
+        .finally(() => {
+          if (this.#run === run) this.#run = undefined;
+          run.settled.resolve();
+        });
       return result;
     } finally {
-      if (!launched && this.#run === run) this.#run = undefined;
+      if (!launched) {
+        if (this.#run === run) this.#run = undefined;
+        run.settled.resolve();
+      }
     }
   }
 
@@ -349,6 +371,9 @@ export class SashRunner {
     const run = this.#run;
     if (run && (op === 'update_goal' || op === 'pause_motor') && run.prefetch) run.prefetch.discarded = true;
     const result = await this.#native.request(op, fields, timeout);
+    if (op === 'update_goal' && !result.code && !result.error && run?.motor_id && run.motor_id === fields.motor_id) {
+      run.motorTraces.set(result.goal_register?.goal_epoch ?? result.goal_epoch, traceIds(fields));
+    }
     if (op === 'stop_motor' && !result.code && !result.error && run?.motor_id && run.motor_id === fields.motor_id) {
       this.#cancelRun(run, 'revoked');
     }
@@ -407,7 +432,8 @@ export class SashRunner {
     }
   }
 
-  async #frame(run, deadline, previous, afterElapsed, signal) {
+  async #frame(run, deadline, previous, afterElapsed, signal, forModel = true) {
+    const options = forModel && run.api.protocol === 'lumine_sash' ? { cursor: true } : undefined;
     while (performance.now() < deadline) {
       signal.throwIfAborted();
       const timeout = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - performance.now())));
@@ -415,7 +441,7 @@ export class SashRunner {
       let onAbort;
       let frame;
       try {
-        frame = await Promise.race([this.#observe(run.session_id, observationSignal), new Promise((resolve) => {
+        frame = await Promise.race([this.#observe(run.session_id, observationSignal, options), new Promise((resolve) => {
           onAbort = () => resolve(undefined);
           if (observationSignal.aborted) onAbort();
           else observationSignal.addEventListener('abort', onAbort, { once: true });
@@ -435,26 +461,41 @@ export class SashRunner {
     throw new Stopped('observation_unavailable', '没有新鲜的目标窗口画面');
   }
 
-  async #prompt(run) {
-    const template = await readFile(new URL('./default_prompt.txt', import.meta.url), 'utf8');
-    return template.replace('<thinking_mode>', run.diagnostic ? 'Instant' : 'Adaptive Thinking')
-      .replace('<instruction>', () => `${run.binding.prompt}\nFollow the current subgoal in the latest user turn.`);
+  #prompt(run, instruction) {
+    const mode = run.actionOnly ? 'instant' : 'adaptive';
+    const historyRounds = this.#sash?.reasoning_history_rounds ?? 15;
+    const cached = run.binding.compiled;
+    if (cached?.mode === mode && cached.instruction === instruction && cached.historyRounds === historyRounds) return cached.prompt;
+    const prompt = compileLuminePrompt({ ...run.binding.preset, mode, instruction, historyRounds });
+    run.binding.compiled = { mode, instruction, historyRounds, prompt };
+    return prompt;
   }
 
   async #prepareModel(run, deadline) {
     const { api } = run;
     const generation = `${run.generation}:${run.session_id}:${run.grant_id}`;
     if (api.protocol === 'lumine_sash') {
-      if (run.diagnostic || run.reset || this.#resetFor !== generation) {
+      // SASH validates action-only history before it checks for a new system prompt.
+      if (run.diagnostic || run.reset || this.#resetFor?.generation !== generation
+          || (run.actionOnly && !this.#resetFor.actionOnly)) {
         this.#resetFor = undefined;
-        await callApi(api, '/reset', {}, remaining(deadline));
+        // A disconnected client can leave one decode holding the SASH request slot.
+        for (;;) {
+          try {
+            await callApi(api, '/reset', {}, remaining(deadline), run.requestSignal);
+            break;
+          } catch (error) {
+            if (error.status !== 409) throw error;
+            await delay(Math.min(80, remaining(deadline)), undefined, { signal: run.controller.signal });
+          }
+        }
         run.controller.signal.throwIfAborted();
-        if (!run.diagnostic) this.#resetFor = generation;
       }
+      if (!run.diagnostic) this.#resetFor = { generation, actionOnly: run.actionOnly };
       return undefined;
     }
     if (api.model || this.#resolvedModel) return api.model || this.#resolvedModel;
-    const response = await callApi(api, chatPath(api.endpoint, '/models'), undefined, remaining(deadline));
+    const response = await callApi(api, chatPath(api.endpoint, '/models'), undefined, remaining(deadline), run.requestSignal);
     run.controller.signal.throwIfAborted();
     const model = response.data?.find((entry) => typeof entry?.id === 'string' && entry.id)?.id;
     if (!model) throw new Error('推理 API 未提供可用模型，请在 API 配置中指定 model');
@@ -517,11 +558,16 @@ export class SashRunner {
   }
 
   #payload(run, prompt, model, before, instruction, actionWindow) {
+    const content = [{ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${before.image}` } }];
+    const messages = [{ role: 'system', content: prompt }, { role: 'user', content }];
+    if (run.api.protocol === 'lumine_sash') {
+      return { messages, max_tokens: 512, include_reasoning_context: !run.actionOnly,
+        ...(run.actionOnly && { action_only: true }) };
+    }
     const interval = actionWindow / NUM_CHUNK;
     const turn = `${instruction}\nAction 时间窗口 ${actionWindow}ms，共 ${NUM_CHUNK} 片，每片约 ${millis(interval)}ms（${millis(1000 / interval)} Hz）。${run.actionOnly ? '\nOutput actions only (Instant mode).' : ''}`;
-    return { messages: [{ role: 'system', content: prompt }, { role: 'user', content: [
-      { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${before.image}` } }, { type: 'text', text: turn },
-    ] }], max_tokens: 512, ...(run.api.protocol === 'lumine_sash' ? { action_only: run.actionOnly } : { model }) };
+    content.push({ type: 'text', text: turn });
+    return { messages, max_tokens: 512, model };
   }
 
   /**
@@ -530,7 +576,7 @@ export class SashRunner {
    * still sees strictly serial model turns. The result is advisory until the next
    * begin_execution receipt confirms the same world, goal and lease epochs.
    */
-  #prefetch(run, { prompt, model, before, instruction, admission, deadline, startAfter, floorElapsed }) {
+  #prefetch(run, { model, before, instruction, admission, deadline, startAfter, floorElapsed }) {
     const controller = new AbortController();
     const onAbort = () => controller.abort(run.controller.signal.reason);
     if (run.controller.signal.aborted) onAbort();
@@ -558,6 +604,8 @@ export class SashRunner {
         prefetch.phase = 'requesting';
         prefetch.requestAt = performance.now();
         const actionWindow = this.#actionWindow(run);
+        const prompt = this.#prompt(run, instruction);
+        prefetch.attempt.prompt = prompt;
         const response = await callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
           this.#payload(run, prompt, model, frame, instruction, actionWindow), remaining(deadline), signal);
         const request_ms = performance.now() - prefetch.requestAt;
@@ -566,7 +614,7 @@ export class SashRunner {
         let parsed;
         try { parsed = parseActionOutput(raw); }
         catch (error) { throw new Stopped('parse_error', error.message); }
-        prefetch.result = { frame, response, raw, parsed, observation_ms, request_ms, actionWindow };
+        prefetch.result = { frame, response, raw, parsed, prompt, observation_ms, request_ms, actionWindow };
       } catch (error) {
         if (prefetch.requestAt && prefetch.attempt) prefetch.attempt.request_ms ??= performance.now() - prefetch.requestAt;
         prefetch.error = error;
@@ -645,7 +693,7 @@ export class SashRunner {
     const continuous = Boolean(run.motor_id);
     const signal = run.controller.signal;
     let deadline = start + run.maxSeconds * 1000;
-    const result = { request_id: run.request_id, submission_session_id: run.session_id, instruction: run.instruction,
+    const result = { ...run.trace, request_id: run.request_id, submission_session_id: run.session_id, instruction: run.instruction,
       submitted: false, input_sent: false, slices: [], diagnostic: run.diagnostic, grant_id: run.grant_id ?? null,
       grant_mode: boundedAdmission?.grant_mode ?? (continuous ? 'delegate' : null), sash: this.#sash,
       steps_executed: 0, thoughts: [], stop_reason: run.diagnostic ? 'diagnostic' : 'max_steps' };
@@ -654,15 +702,20 @@ export class SashRunner {
     let afterElapsed = this.#elapsed(run.binding);
     let boundedCheckpoint = boundedAdmission;
     let idleSteps = 0;
+    let activitySeen = false;
     let prefetch;
     try {
       signal.throwIfAborted();
-      const prompt = await this.#prompt(run);
       const model = await this.#prepareModel(run, deadline);
       for (let number = 1; continuous || number <= run.maxSteps; number++) {
         signal.throwIfAborted();
         const requestId = continuous ? `${run.motor_id}:${number}` : run.request_id;
         const admission = continuous ? await this.#motorBatch(run, requestId) : boundedCheckpoint;
+        const instruction = continuous ? admission.instruction : run.instruction;
+        const trace = continuous ? run.motorTraces.get(admission.goal_epoch) ?? run.motorTraces.get(undefined) : run.trace;
+        if (continuous) {
+          for (const epoch of run.motorTraces.keys()) if (epoch < admission.goal_epoch) run.motorTraces.delete(epoch);
+        }
         const started = performance.now();
         if (continuous) deadline = started + run.maxSeconds * 1000;
         let step;
@@ -683,25 +736,29 @@ export class SashRunner {
           let observationMs;
           let requestMs;
           let actionWindow;
+          let prompt;
           if (prefetched) {
-            ({ frame: before, parsed, raw, response } = prefetched);
+            ({ frame: before, parsed, raw, response, prompt } = prefetched);
             observationMs = prefetched.observation_ms;
             requestMs = prefetched.request_ms;
             actionWindow = prefetched.actionWindow;
           } else {
             before = await this.#frame(run, Math.min(deadline, started + OBSERVATION_MS), lastFrame, afterElapsed, signal);
             observationMs = performance.now() - observedAt;
+            prompt = this.#prompt(run, instruction);
           }
           lastFrame = before.frame_id;
-          const frame = { frame: before.file, frame_id: lastFrame, elapsed: before.elapsed };
+          const frame = { frame: before.file, frame_id: lastFrame, elapsed: before.elapsed, cursor_frame: before.cursor_frame };
           if (!result.frame) Object.assign(result, frame, { prompt, action_only: run.actionOnly });
-          const instruction = continuous ? admission.instruction : run.instruction;
-          step = { request_id: requestId, submission_session_id: run.session_id, instruction,
+          step = { ...trace, request_id: requestId, submission_session_id: run.session_id, instruction,
             step: number, ...frame, input_sent: false, slices: [], thoughts: [] };
+          step.observation_ms = millis(observationMs);
+          if (continuous || prompt !== result.prompt) step.prompt = prompt;
           if (continuous) Object.assign(step, { motor_id: run.motor_id, source: 'motor_slice',
             world_epoch: admission.world_epoch, goal_epoch: admission.goal_epoch });
           if (prefetched) {
             step.prefetched = true;
+            step.request_ms = millis(requestMs);
             step.raw = raw;
             Object.assign(result, { raw, submitted: true, finish_reason: response.choices?.[0]?.finish_reason,
               usage: response.usage, server_latency_ms: response._latency_ms });
@@ -711,6 +768,7 @@ export class SashRunner {
             response = await callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
               this.#payload(run, prompt, model, before, instruction, actionWindow), remaining(deadline), run.requestSignal);
             requestMs = performance.now() - requestedAt;
+            step.request_ms = millis(requestMs);
             const choice = response.choices?.[0];
             raw = choice?.message?.content;
             Object.assign(result, { raw, submitted: true, finish_reason: choice?.finish_reason,
@@ -720,9 +778,8 @@ export class SashRunner {
             catch (error) { throw new Stopped('parse_error', error.message); }
           }
           step.actions = result.actions = parsed.actions;
+          step.thought = parsed.thought;
           if (parsed.thought && !run.actionOnly) step.thoughts.push(parsed.thought);
-          step.observation_ms = millis(observationMs);
-          step.request_ms = millis(requestMs);
           step.action_window_ms = actionWindow;
           step.action_slice_ms = millis(actionWindow / NUM_CHUNK);
           sampleTiming(run.timing, 'observe_ms', observationMs);
@@ -734,18 +791,24 @@ export class SashRunner {
             const timing = this.#timing(run);
             const lead = Math.min(PREFETCH_MAX_MS, Math.max(PREFETCH_MIN_MS,
               timing.observe_ms + timing.request_ms + PREFETCH_MARGIN_MS));
-            prefetch = this.#prefetch(run, { prompt, model, before, instruction, admission, deadline,
+            prefetch = this.#prefetch(run, { model, before, instruction, admission, deadline,
               floorElapsed: first.elapsed,
               startAfter: Math.max(0, actionWindow - lead) });
           };
           if (!run.diagnostic) await this.#slices(run, step, admission, deadline, startPrefetch);
           idle = !step.input_sent && !step.actions.some(([motion, keys]) => keys.length || motion.some(Boolean));
-          idleSteps = idle ? idleSteps + 1 : 0;
+          if (!continuous) {
+            if (!idle || parsed.thought) {
+              activitySeen = true;
+              idleSteps = 0;
+            } else idleSteps++;
+          }
         } catch (error) {
           if (!step && error.attempt && continuous) {
             const { frame } = error.attempt;
-            step = { request_id: requestId, submission_session_id: run.session_id, instruction: admission.instruction,
+            step = { ...trace, request_id: requestId, submission_session_id: run.session_id, instruction,
               step: number, frame: frame.file, frame_id: frame.frame_id, elapsed: frame.elapsed,
+              cursor_frame: frame.cursor_frame, prompt: error.attempt.prompt,
               input_sent: false, slices: [], thoughts: [], motor_id: run.motor_id, source: 'motor_slice',
               world_epoch: admission.world_epoch, goal_epoch: admission.goal_epoch, prefetched: true,
               observation_ms: millis(error.attempt.observation_ms ?? 0) };
@@ -793,12 +856,13 @@ export class SashRunner {
           if (!failure || step.slices.length) result.steps_executed++;
           step.duration = round((performance.now() - started) / 1000);
           await this.#save(run, { ...step, phase: 'step' });
-          const { raw, submission_session_id, ...publicStep } = step;
-          this.#emit({ ...publicStep, type: 'decision', session_id: run.session_id,
+          const { raw, prompt, submission_session_id, ...publicStep } = step;
+          this.#emit({ ...publicStep, type: 'decision', phase: 'step', session_id: run.session_id,
+            ...(typeof raw === 'string' && { raw: this.#safe(raw).slice(0, 800) }),
             ...(run.diagnostic && { diagnostic: true }) });
         }
         if (failure && !superseded) throw failure;
-        if (!continuous && idleSteps >= 2) {
+        if (!continuous && idleSteps >= (activitySeen ? ACTIVE_IDLE_STEPS : COLD_IDLE_STEPS)) {
           result.stop_reason = 'no_input';
           break;
         }
@@ -840,9 +904,9 @@ export class SashRunner {
           }, NATIVE_TIMEOUT_MS).catch(() => {});
         }
       }
-      if (!continuous && lastFrame && this.#binding === run.binding) {
+      if (!continuous && lastFrame && this.#binding === run.binding && !run.httpAbort.signal.aborted) {
         const afterSignal = AbortSignal.timeout(400);
-        const after = await this.#frame(run, performance.now() + 400, lastFrame, this.#elapsed(run.binding), afterSignal).catch(() => null);
+        const after = await this.#frame(run, performance.now() + 400, lastFrame, this.#elapsed(run.binding), afterSignal, false).catch(() => null);
         if (after && this.#binding === run.binding) Object.assign(result, { after_frame: after.file,
           after_frame_id: after.frame_id, after_elapsed: after.elapsed, after_image: after.image });
       }

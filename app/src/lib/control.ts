@@ -3,9 +3,11 @@ import type {
   ControlConfig,
   RpcEnvelope,
   StudioState,
+  TimelineItem,
   ToastMessage,
 } from './types';
-import { applyStateDelta, coerceState, emptyState, isRecordValue } from './normalize';
+import { applyStateDelta, coerceState, emptyState, isRecordValue, normalizeReplay, normalizeTimeline } from './normalize';
+import { isSashStep, sessionMatches } from './trace';
 
 export class ControlError extends Error {
   readonly code: string;
@@ -33,6 +35,7 @@ export interface ActivityEntry {
 
 export interface ControlSnapshot {
   readonly state: StudioState;
+  readonly runTrace: readonly TimelineItem[];
   readonly connection: Connection;
   readonly error: string | null;
   readonly config: ControlConfig | null;
@@ -81,6 +84,8 @@ function readRunId(event: AguiEvent): string | undefined {
 
 export class ControlClient {
   #state: StudioState = emptyState();
+  #runTrace: TimelineItem[] = [];
+  #traceIds = new Set<string>();
   #connection: Connection = 'booting';
   #error: string | null = null;
   #config: ControlConfig | null = null;
@@ -107,6 +112,7 @@ export class ControlClient {
     if (!this.#snapshot) {
       this.#snapshot = {
         state: this.#state,
+        runTrace: this.#runTrace,
         connection: this.#connection,
         error: this.#error,
         config: this.#config,
@@ -122,8 +128,45 @@ export class ControlClient {
     for (const listener of this.#listeners) listener();
   }
 
+  #mergeRunTrace(timeline: readonly TimelineItem[], sessionId: string): boolean {
+    const added: TimelineItem[] = [];
+    for (const item of timeline) {
+      if (!item.raw.run_id && !isSashStep(item) && item.kind !== 'motor') continue;
+      if (!sessionMatches(item, sessionId) || this.#traceIds.has(item.id)) continue;
+      this.#traceIds.add(item.id);
+      added.push(item);
+    }
+    if (!added.length) return false;
+    const previousEnd = this.#runTrace.at(-1)?.elapsed ?? 0;
+    this.#runTrace = [...this.#runTrace, ...added];
+    if (added[0]!.elapsed < previousEnd) this.#runTrace.sort((a, b) => a.elapsed - b.elapsed);
+    return true;
+  }
+
+  #updateState(next: StudioState): void {
+    const previous = this.#state;
+    const sessionId = next.session_id;
+    const sameSession = previous.session_id === sessionId;
+    this.#state = next;
+    if (!sameSession) {
+      this.#runTrace = [];
+      this.#traceIds.clear();
+    }
+    if (!sessionId || previous.timeline === next.timeline) return;
+    this.#mergeRunTrace(next.timeline, sessionId);
+    // Control publishes a rolling window. Recover archived rows when opening a full window or reconnecting across a gap.
+    const previousEnd = sameSession ? previous.timeline.at(-1)?.elapsed : undefined;
+    if (next.timeline.length >= 256 && (previousEnd === undefined || next.timeline[0]!.elapsed > previousEnd)) {
+      void this.rpc('session_replay', { session_id: sessionId }, { silent: true }).then((raw) => {
+        if (this.#disposed || this.#state.session_id !== sessionId) return;
+        const replay = normalizeReplay(raw);
+        if (this.#mergeRunTrace(normalizeTimeline([...replay.events, ...replay.decisions]), sessionId)) this.#emit();
+      }).catch(() => { /* The latest Control window remains available if the archive cannot be read. */ });
+    }
+  }
+
   setState(raw: unknown): void {
-    this.#state = coerceState(raw, this.#state);
+    this.#updateState(coerceState(raw, this.#state));
     this.#emit();
   }
 
@@ -166,7 +209,7 @@ export class ControlClient {
       this.#emit();
       try {
         const state = await this.rpc<unknown>('state', {}, { timeoutMs: 6000, silent: true });
-        this.#state = coerceState(state, this.#state);
+        this.#updateState(coerceState(state, this.#state));
       } catch (error) {
         this.#error = error instanceof Error ? error.message : String(error);
       }
@@ -250,12 +293,12 @@ export class ControlClient {
   #onEvent(event: AguiEvent): void {
     const type = event.type;
     if (type === 'STATE_SNAPSHOT') {
-      this.#state = coerceState(event.snapshot ?? event.state ?? event, this.#state);
+      this.#updateState(coerceState(event.snapshot ?? event.state ?? event, this.#state));
       this.#emit();
       return;
     }
     if (type === 'STATE_DELTA') {
-      this.#state = applyStateDelta(this.#state, event.delta ?? event.patch);
+      this.#updateState(applyStateDelta(this.#state, event.delta ?? event.patch));
       this.#emit();
       return;
     }
@@ -265,7 +308,7 @@ export class ControlClient {
       // The AG-UI adapter consumes snapshots on its own event stream; the studio
       // state is authoritative elsewhere.
     } else if (isRecordValue(event.state) && (type === 'state' || type === 'SNAPSHOT')) {
-      this.#state = coerceState(event.state, this.#state);
+      this.#updateState(coerceState(event.state, this.#state));
       this.#emit();
     }
     const runId = readRunId(event);

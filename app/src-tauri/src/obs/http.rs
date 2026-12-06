@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{update, Frame, Shared};
+use serde::Serialize;
+
+use super::{pipeline, update, FrameMetadata, Shared};
 
 const MAX_CLIENTS: usize = 16;
 const MAX_STREAMS: usize = 8;
@@ -14,7 +16,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const SNAPSHOT_WAIT: Duration = Duration::from_millis(150);
 const BOUNDARY: &str = "lumine-frame";
 
-pub(super) fn serve(listener: TcpListener, port: u16, token: &[u8], state: &Shared) {
+pub(super) fn serve(listener: TcpListener, port: u16, token: &[u8], state: &Shared, bounds: (u32, u32)) {
     let clients = Arc::new(AtomicUsize::new(0));
     let streams = Arc::new(AtomicUsize::new(0));
     let token: Arc<[u8]> = Arc::from(token);
@@ -34,7 +36,7 @@ pub(super) fn serve(listener: TcpListener, port: u16, token: &[u8], state: &Shar
                 let streams = Arc::clone(&streams);
                 let _ = thread::Builder::new().name("obs-http-client".into()).spawn(move || {
                     let _slot = slot;
-                    let _ = handle(socket, &host, &token, &state, &streams);
+                    let _ = handle(socket, &host, &token, &state, &streams, bounds);
                 });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
@@ -68,7 +70,14 @@ impl Drop for Slot {
     }
 }
 
-fn handle(mut socket: TcpStream, host: &str, token: &[u8], state: &Shared, streams: &Arc<AtomicUsize>) -> io::Result<()> {
+fn handle(
+    mut socket: TcpStream,
+    host: &str,
+    token: &[u8],
+    state: &Shared,
+    streams: &Arc<AtomicUsize>,
+    bounds: (u32, u32),
+) -> io::Result<()> {
     socket.set_nonblocking(false)?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     socket.set_nodelay(true)?;
@@ -94,6 +103,7 @@ fn handle(mut socket: TcpStream, host: &str, token: &[u8], state: &Shared, strea
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut evidence = false;
+    let mut cursor = false;
     let mut authorized = None;
     for param in query.split('&') {
         match param.split_once('=') {
@@ -102,6 +112,7 @@ fn handle(mut socket: TcpStream, host: &str, token: &[u8], state: &Shared, strea
             }
             Some(("token", _)) => authorized = Some(false),
             Some(("evidence", "1")) => evidence = true,
+            Some(("cursor", "1")) => cursor = true,
             _ => {}
         }
     }
@@ -133,13 +144,23 @@ fn handle(mut socket: TcpStream, host: &str, token: &[u8], state: &Shared, strea
                     guard.live().cloned()
                 }
             };
-            match frame {
-                Some(frame) => {
-                    let header = frame_header(&frame)?;
-                    reply(&mut socket, "200 OK", "image/jpeg", &frame.jpeg, Some(&header))
+            let Some(frame) = frame else { return frame_unavailable(&mut socket) };
+            if cursor {
+                match pipeline::cursor_snapshot(&frame, bounds) {
+                    Ok(Some((jpeg, cursor_frame))) => {
+                        if !state.0.lock().unwrap().frame_is_live(&frame) {
+                            return frame_unavailable(&mut socket);
+                        }
+                        let meta = FrameMetadata { bytes: jpeg.len(), ..frame.meta.clone() };
+                        let header = frame_header(&CursorMetadata { meta, cursor_frame })?;
+                        return reply(&mut socket, "200 OK", "image/jpeg", &jpeg, Some(&header));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return reply(&mut socket, "503 Service Unavailable", "text/plain", error.as_bytes(), None),
                 }
-                None => reply(&mut socket, "503 Service Unavailable", "text/plain", b"Waiting for an OBS frame", None),
             }
+            let header = frame_header(&frame.meta)?;
+            reply(&mut socket, "200 OK", "image/jpeg", &frame.jpeg, Some(&header))
         }
         "/stream" => {
             let Some(_slot) = Slot::take(streams, MAX_STREAMS) else {
@@ -198,9 +219,20 @@ fn matches_token(provided: &[u8], secret: &[u8]) -> bool {
         && provided.iter().zip(secret).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
 }
 
-fn frame_header(frame: &Frame) -> io::Result<String> {
-    let metadata = serde_json::to_string(&frame.meta).map_err(io::Error::other)?;
+#[derive(Serialize)]
+struct CursorMetadata {
+    #[serde(flatten)]
+    meta: FrameMetadata,
+    cursor_frame: [u32; 2],
+}
+
+fn frame_header(frame: &impl Serialize) -> io::Result<String> {
+    let metadata = serde_json::to_string(frame).map_err(io::Error::other)?;
     Ok(format!("X-Lumine-Frame: {metadata}\r\n"))
+}
+
+fn frame_unavailable(socket: &mut TcpStream) -> io::Result<()> {
+    reply(socket, "503 Service Unavailable", "text/plain", b"Waiting for an OBS frame", None)
 }
 
 fn response_headers(socket: &mut TcpStream, status: &str, content_type: &str) -> io::Result<()> {
@@ -230,7 +262,7 @@ fn stream(socket: &mut TcpStream, state: &Shared) -> io::Result<()> {
         };
         if let Some(frame) = frame {
             frame_id = frame.meta.frame_id;
-            let header = frame_header(&frame)?;
+            let header = frame_header(&frame.meta)?;
             write!(socket, "--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n{header}\r\n", frame.jpeg.len())?;
             socket.write_all(&frame.jpeg)?;
             socket.write_all(b"\r\n")?;

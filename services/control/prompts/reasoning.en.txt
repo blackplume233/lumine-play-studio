@@ -1,0 +1,9 @@
+**Operating mode**
+Adaptive Thinking
+
+**Overall objective**
+<instruction>
+
+**Reasoning history**
+Up to <history_rounds> previous reasoning rounds follow in chronological order, from oldest to newest. Each round contains the images, actions, and reasoning from that time. Intermediate frames with actions only and no reasoning are omitted, so these rounds may be separated by multiple frames and do not form a continuous history. Their information may be outdated; use it only as a reference.
+The latest reasoning round supplies the current plan. Execution frames follow at roughly 200 ms intervals. Continue the plan while it applies and work remains. If the plan is complete or the latest image invalidates it, reassess the current objective. Output empty actions once the objective is satisfied.

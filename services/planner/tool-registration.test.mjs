@@ -195,12 +195,21 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
       return;
     }
     const tactical = payload.model === 'fast-vision';
-    const delta = tactical ? { tool_calls: [{ index: 0, id: 'call_continue', type: 'function',
-      function: { name: 'continue_motor', arguments: '{}' } }] } : { content: 'Strategic reply' };
-    const chunk = { id: 'fixture', object: 'chat.completion.chunk', created: 0, model: payload.model,
-      choices: [{ index: 0, delta, finish_reason: tactical ? 'tool_calls' : 'stop' }] };
+    const stopping = !tactical && !payload.messages.some(({ role }) => role === 'tool');
+    const call = tactical ? { id: 'call_continue', name: 'continue_motor' } : { id: 'call_stop', name: 'stop_execution' };
+    const toolDelta = { tool_calls: [{ index: 0, id: call.id, type: 'function',
+      function: { name: call.name, arguments: '{}' } }] };
+    const events = tactical ? [[toolDelta, 'tool_calls']]
+      : stopping ? [[{ reasoning_content: 'I should release movement.' }, null],
+        [{ content: 'Pausing movement.' }, null], [toolDelta, 'tool_calls']]
+        : [[{ reasoning_content: 'I can continue after release.' }, null], [{ content: 'Strategic reply' }, 'stop']];
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+    for (const [delta, finish_reason] of events) {
+      const chunk = { id: 'fixture', object: 'chat.completion.chunk', created: 0, model: payload.model,
+        choices: [{ index: 0, delta, finish_reason }] };
+      response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    }
+    response.end('data: [DONE]\n\n');
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -226,10 +235,16 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
     await rm(directory, { recursive: true, force: true });
   });
   const replies = new Map();
+  const emitted = [];
   const lines = createInterface({ input: child.stdout });
   lines.on('line', (line) => {
     const reply = JSON.parse(line);
     if (reply.type === 'result') replies.get(reply.id)?.(reply);
+    else emitted.push(reply);
+    if (reply.type === 'tool') {
+      child.stdin.write(`${JSON.stringify({ op: 'tool_response', tool_id: reply.id,
+        result: { released: true, granted: true, input_sent: false } })}\n`);
+    }
   });
   const send = (op, args = {}) => {
     const id = `${op}-${replies.size}`;
@@ -250,18 +265,33 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   assert.match((await send('open', { ...config, fast: { provider, model: 'text-only' } })).error, /快脑模型必须支持/);
   assert.equal(requests.length, 0);
 
-  assert.equal((await send('prompt', { text: 'Open settings', context })).result?.text, 'Strategic reply');
+  const run_id = 'strategic-run';
+  assert.equal((await send('prompt', { text: 'Open settings', context, run_id })).result?.text, 'Strategic reply');
+  assert.deepEqual(emitted.map(({ type }) => type),
+    ['thinking_delta', 'delta', 'assistant_turn', 'tool', 'thinking_delta', 'delta', 'assistant_turn']);
+  assert.ok(emitted.every((event) => event.run_id === run_id));
+  assert.deepEqual(emitted.filter(({ type }) => type === 'thinking_delta').map(({ text }) => text),
+    ['I should release movement.', 'I can continue after release.']);
+  assert.deepEqual(emitted.filter(({ type }) => type === 'assistant_turn').map(({ status, text, thinking }) => [status, text, thinking]),
+    [['toolUse', 'Pausing movement.', 'I should release movement.'], ['stop', 'Strategic reply', 'I can continue after release.']]);
+  const stop = emitted.find(({ type }) => type === 'tool');
+  assert.deepEqual([stop.name, stop.op, stop.call_id, stop.session_id], ['stop_execution', 'stop', 'call_stop', session]);
   const [slow] = requests;
   assert.equal(slow.model, 'slow-vision');
   assert.equal(slow.reasoning_effort, 'high');
   const slowPrompt = slow.messages.find(({ role }) => role === 'system' || role === 'developer').content;
   assert.match(slowPrompt, /profile guidance\nslow-only guidance(?:\n|$)/);
+  assert.match(slowPrompt, /全局计划留在 goal_checkpoint/);
+  assert.match(slowPrompt, /祈使句指定一个动作和对象，并给出可见的停止标志/);
+  assert.match(slowPrompt, /start_motor.*watch_game/);
+  assert.match(slowPrompt, /有界的菜单、NPC 交互或制作阶段，用 execute_subgoal/);
   const tools = new Map(slow.tools.map(({ function: tool }) => [tool.name, tool.parameters]));
   assert.ok(tools.has('set_timer') && tools.has('watch_game'));
   assert.equal(tools.get('wait_and_observe').properties.stop_on_epoch_change.type, 'boolean');
   assert.equal(tools.get('wait_and_observe').properties.stop_on_state_change.type, 'boolean');
-  assert.equal((await send('tactical', { ...config, ...tacticalFrame })).result?.operation, 'continue_motor');
-  const [, quick] = requests;
+  assert.deepEqual((await send('tactical', { ...config, ...tacticalFrame })).result,
+    { operation: 'continue_motor', args: {}, tool_call_id: 'call_continue' });
+  const [, , quick] = requests;
   assert.equal(quick.model, 'fast-vision');
   assert.equal(quick.reasoning_effort, 'low');
   assert.deepEqual(quick.messages.filter(({ role }) => role === 'user').map(({ content }) => content.map(({ type }) => type)),
@@ -275,7 +305,7 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   await send('close_binding', { session_id: session });
 
   assert.equal((await send('prepare_tactical', config)).result?.ready, true);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
   await rm(models);
   assert.equal((await send('tactical', { ...config, ...tacticalFrame })).result?.operation, 'continue_motor');
   const inFlight = send('tactical', { ...config, ...tacticalFrame, event: { kind: 'pending-tactical-frame' } });
@@ -286,6 +316,6 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   assert.equal((await inFlight).result?.operation, 'request_handoff');
   assert.equal((await queued).result?.operation, 'request_handoff');
   await pending.closed;
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 5);
   assert.match((await send('prepare_tactical', config)).error, /provider 或模型不存在/);
 });

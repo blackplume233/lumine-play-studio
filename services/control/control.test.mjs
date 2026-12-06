@@ -84,7 +84,7 @@ async function fakeSession(t, { data, service }) {
         update(fixture.focused ? 'active' : 'pending');
         return { grant_id: grant.id };
       case 'status':
-        fixture.onStatus?.();
+        await fixture.onStatus?.();
         return {
           session_id: sessionId, focused: fixture.focused, grant,
           granted: grant?.state === 'active', grant_pending: grant?.state === 'pending',
@@ -95,6 +95,15 @@ async function fakeSession(t, { data, service }) {
         await fixture.focus();
         return { focused: fixture.focused };
       case 'stop':
+        if (args.preserve_delegate) {
+          assert.equal(args.session_id, sessionId);
+          assert.equal(args.grant_id, grant?.id);
+          assert.equal(grant?.mode, 'delegate');
+          if (motor) session.emit('record', { type: 'motor', session_id: sessionId, motor_id: motor, state: 'stopped' });
+          motor = undefined;
+          await fixture.scopedStop?.();
+          return { released: true, granted: grant.state === 'active', input_sent: false };
+        }
         motor = undefined;
         update('revoked', args.reason);
         return { released: true };
@@ -141,7 +150,9 @@ async function fakeSession(t, { data, service }) {
         assert.equal(fixture.focused, true);
         assert.equal(grant?.state, 'active');
         assert.equal(args.grant_id, grant.id);
-        const evidence = { request_id: 'decision-1', submission_session_id: sessionId, instruction: args.instruction,
+        if (fixture.execute) return fixture.execute(args);
+        const { run_id, tool_call_id, goal_id, request_id } = args;
+        const evidence = { request_id, run_id, tool_call_id, goal_id, submission_session_id: sessionId, instruction: args.instruction,
           frame: firstFrame, frame_id: 1, elapsed: 0, input_sent: true, duration: 0.5, thoughts: ['Go forward'] };
         session.emit('record', { type: 'decision', session_id: sessionId, ...evidence, step: 1 });
         const result = { ...evidence, steps_executed: 2, stop_reason: 'max_steps', slices: [{ sent: true }],
@@ -167,12 +178,16 @@ function fakePlanner(t, service) {
     return {};
   });
   t.mock.method(planner, 'notify', (op, response) => planner.emit(op, response));
-  return { prompted, planner, finish, fixture, async tool(name, args = {}) {
-    const response = once(planner, 'tool_response');
-    planner.emit('record', { type: 'tool', session_id: sessionId, id: name, call_id: `call-${name}`, name, args });
-    const [reply] = await response;
-    assert.equal(reply.tool_id, name);
-    return reply;
+  return { prompted, planner, finish, fixture, tool(name, args = {}, callId = `call-${name}`) {
+    const { promise, resolve } = Promise.withResolvers();
+    const onResponse = (reply) => {
+      if (reply.tool_id !== callId) return;
+      planner.off('tool_response', onResponse);
+      resolve(reply);
+    };
+    planner.on('tool_response', onResponse);
+    planner.emit('record', { type: 'tool', session_id: sessionId, id: callId, call_id: callId, name, args });
+    return promise;
   } };
 }
 
@@ -747,7 +762,11 @@ test('an external Pi goal receives multi-step evidence and produces a monotonic 
   await call('set_autonomy', { mode: 'delegate' }, ui);
   session.loseFocus();
   assertDenied(await call('delegate_goal', { text: 'Browser bypass' }, { origin: 'http://localhost:1420' }));
-  assert.equal((await call('delegate_goal', { text: 'Reach the next room' }, { caller: 'mcp' })).status, 200);
+  const live = [];
+  service.kernel.on('event', (event) => live.push(event));
+  const delegated = await call('delegate_goal', { text: 'Reach the next room' }, { caller: 'mcp' });
+  assert.equal(delegated.status, 200);
+  const { run_id, goal_id } = delegated.body.result;
   await pi.prompted;
   const context = (await pi.tool('get_studio_context')).result;
   assert.deepEqual(context.preset, { label: 'Test game', controls: 'W', scenario: 'Hall' });
@@ -756,6 +775,10 @@ test('an external Pi goal receives multi-step evidence and produces a monotonic 
   const observation = (await pi.tool('wait_and_observe', { seconds: 0.5 })).result;
   assert.equal(observation.image, afterImage);
   assert.equal((await pi.tool('focus_game')).result.focused, true);
+  pi.planner.emit('record', { type: 'thinking_delta', run_id, text: 'Find the doorway.' });
+  pi.planner.emit('record', { type: 'delta', run_id, text: 'I will go through the doorway.' });
+  pi.planner.emit('record', { type: 'assistant_turn', run_id, text: 'I will go through the doorway.',
+    thinking: 'Find the doorway.', status: 'toolUse' });
   const execute = await pi.tool('execute_subgoal', { instruction: `Go forward (${apiToken})`, max_steps: 2, max_seconds: 2, reset: true });
   assert.equal(execute.error, undefined);
   assert.deepEqual(execute.result.thoughts, ['Go forward']);
@@ -767,7 +790,7 @@ test('an external Pi goal receives multi-step evidence and produces a monotonic 
   assert.equal(session.requests.find((item) => item.op === 'execute').reset, true);
   const recent = (await pi.tool('inspect_recent_decisions', { limit: 1 })).result.decisions;
   assert.equal(recent[0].steps_executed, 2);
-  pi.planner.emit('record', { type: 'assistant_turn', text: 'Reached the room.', thinking: `Use the doorway. api_token=${apiToken}` });
+  pi.planner.emit('record', { type: 'assistant_turn', run_id, text: 'Reached the room.', thinking: `Use the doorway. api_token=${apiToken}` });
   const finished = new Promise((resolve) => {
     const listener = (event) => {
       if (event.type === EventType.RUN_FINISHED) { service.kernel.off('event', listener); resolve(); }
@@ -789,8 +812,29 @@ test('an external Pi goal receives multi-step evidence and produces a monotonic 
   const result = timeline.find((item) => item.type === 'tool_result' && item.name === 'execute_subgoal');
   assert.deepEqual([result.tool_call_id, result.frame, result.frame_id, result.frame_url, result.input_sent],
     ['call-execute_subgoal', afterFrame, 3, `/media/${sessionId}/${afterFrame}`, true]);
-  assert.ok(timeline.some((item) => item.phase === 'response' && item.steps_executed === 2 && item.frame_elapsed === 0));
-  assert.match(timeline.find((item) => item.type === 'assistant_turn').thinking_summary, /Use the doorway/);
+  assert.equal(result.status, 'ok');
+  assert.ok(Number.isFinite(result.duration_ms));
+  assert.deepEqual([result.before_frame, result.before_frame_id, result.before_frame_url], [firstFrame, 1, `/media/${sessionId}/${firstFrame}`]);
+  assert.deepEqual([result.after_frame, result.after_frame_id, result.after_frame_url], [afterFrame, 3, `/media/${sessionId}/${afterFrame}`]);
+  const dispatch = timeline.find((item) => item.type === 'tool' && item.name === 'execute_subgoal');
+  const step = timeline.find((item) => item.type === 'decision' && item.phase === 'step');
+  const response = timeline.find((item) => item.type === 'decision' && item.phase === 'response');
+  const request_id = execute.result.request_id;
+  for (const item of [dispatch, step, response, result]) {
+    assert.deepEqual([item.run_id, item.goal_id, item.tool_call_id, item.request_id],
+      [run_id, goal_id, 'call-execute_subgoal', request_id]);
+  }
+  assert.deepEqual([response.steps_executed, response.frame_elapsed], [2, 0]);
+  const turns = timeline.filter((item) => item.type === 'assistant_turn');
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns.map(({ run_id, goal_id, text }) => [run_id, goal_id, text]),
+    [[run_id, goal_id, 'I will go through the doorway.'], [run_id, goal_id, 'Reached the room.']]);
+  assert.ok(timeline.indexOf(turns[0]) < timeline.indexOf(dispatch) && timeline.indexOf(result) < timeline.indexOf(turns[1]));
+  assert.match(turns[1].thinking_summary, /Use the doorway/);
+  assert.deepEqual(live.filter(({ type }) => type === EventType.TEXT_MESSAGE_CONTENT).map(({ delta }) => delta),
+    ['I will go through the doorway.', 'Reached the room.']);
+  assert.deepEqual(live.filter(({ type }) => type === EventType.REASONING_MESSAGE_CONTENT).map(({ delta }) => delta),
+    ['Find the doorway.', 'Use the doorway. api_token=[已脱敏]']);
   assert.ok(!trace.includes(apiToken) && !trace.includes(afterImage));
 });
 
@@ -1092,6 +1136,74 @@ test('an unchanged click or tap and repeated delegate selection preserve the run
   pi.finish({ text: 'Continuing with the next daily option.' });
 });
 
+test('Pi stops the current motor, sequence and bounded execution while keeping its delegate grant', async (t) => {
+  const studio = await setup(t);
+  const { call, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate', allow_external: true });
+  const goal = (await call('delegate_goal', { text: 'Cross the hall and inspect the next room' })).body.result;
+  await pi.prompted;
+  const grant = session.requests.find(({ op }) => op === 'grant');
+  const started = (await pi.tool('start_motor', { instruction: 'Walk to the doorway', expected_epoch: 7 })).result;
+  assert.equal(started.motor_id, started.request_id);
+
+  const sequenceEntered = Promise.withResolvers();
+  const sequenceReceipt = Promise.withResolvers();
+  session.sequence = () => { sequenceEntered.resolve(); return sequenceReceipt.promise; };
+  const sequence = (await pi.tool('ui_sequence', { expected_epoch: 7, background: true,
+    steps: [{ type: 'tap', key: 'enter' }, { type: 'wait', duration_ms: 1000 }] })).result;
+  await sequenceEntered.promise;
+  session.scopedStop = () => sequenceReceipt.resolve({ input_sent: true, released: true, steps_executed: 1,
+    code: 'cancelled', error: 'Cancelled by stop', stop_reason: 'cancelled' });
+
+  const staleStatus = Promise.withResolvers();
+  const statusEntered = Promise.withResolvers();
+  session.onStatus = () => {
+    session.onStatus = undefined;
+    statusEntered.resolve();
+    return staleStatus.promise;
+  };
+  const staleClick = pi.tool('ui_click', { target: { x: 0.4, y: 0.5 }, expected_epoch: 7 });
+  await statusEntered.promise;
+  const stopped = (await pi.tool('stop_execution')).result;
+  staleStatus.resolve();
+  assert.equal((await staleClick).code, 'input_not_authorized');
+  assert.ok(!session.requests.some(({ op }) => op === 'ui_click'));
+  assert.deepEqual(stopped, { released: true, granted: true, input_sent: false, motor_id: started.motor_id });
+  const task = (await call('task_status', { task_id: sequence.task_id })).body.result;
+  assert.deepEqual([task.status, task.result.steps_executed, task.result.input_sent, task.result.released], ['cancelled', 1, true, true]);
+  assert.equal((await call('task_status', { task_id: started.motor_id })).body.result.status, 'cancelled');
+
+  const executeEntered = Promise.withResolvers();
+  const executeReceipt = Promise.withResolvers();
+  session.execute = (args) => { executeEntered.resolve(args); return executeReceipt.promise; };
+  const pending = pi.tool('execute_subgoal', { instruction: 'Open the menu in front of you' });
+  const execution = await executeEntered.promise;
+  session.scopedStop = () => executeReceipt.resolve({ request_id: execution.request_id, released: true,
+    input_sent: false, steps_executed: 0, stop_reason: 'cancelled', error: 'Cancelled by stop' });
+  assert.equal((await pi.tool('stop_execution', {}, 'stop-bounded')).result.request_id, execution.request_id);
+  assert.deepEqual([(await pending).result.input_sent, execution.grant_id], [false, grant.grant_id]);
+  session.execute = undefined;
+  assert.equal((await pi.tool('ui_tap_key', { key: 'enter', expected_epoch: 7 })).result.input_sent, true);
+  assert.equal((await pi.tool('execute_subgoal', { instruction: 'Read the next menu' }, 'execute-after-stop')).result.input_sent, true);
+  assert.ok(session.requests.filter(({ op }) => ['stop', 'execute', 'ui_tap_key'].includes(op)).slice(1)
+    .every((item) => item.grant_id === grant.grant_id));
+  assert.equal(session.requests.filter(({ op }) => op === 'grant').length, 1);
+  const { owner, agent, timeline } = (await call('state')).body.result;
+  assert.deepEqual([owner, agent.status, agent.goal_id], ['agent', 'running', goal.goal_id]);
+  for (const item of timeline.filter(({ type, name }) => type === 'tool_result' && name === 'stop_execution')) {
+    assert.deepEqual([item.run_id, item.goal_id, item.status, item.released], [goal.run_id, goal.goal_id, 'ok', true]);
+  }
+  const failed = timeline.find(({ type, tool_call_id }) => type === 'tool_result' && tool_call_id === 'call-ui_click');
+  assert.deepEqual([failed.status, failed.code, failed.input_sent], ['error', 'input_not_authorized', false]);
+  assert.equal((await pi.tool('request_handoff', { reason: 'Player takes over' })).result.released, true);
+  assert.equal((await call('state')).body.result.owner, 'player');
+  assertDenied(await call('ui_tap_key', { key: 'enter', expected_epoch: 7 }));
+  pi.finish({});
+});
+
 test('inspect_recent_decisions exposes a live motor slice step before any aggregate response', async (t) => {
   const studio = await setup(t);
   const { call, secret, service } = studio;
@@ -1246,7 +1358,7 @@ test('tactical continuation resumes the same paused motor without semantic write
     proposals.push(payload);
     if (proposals.length === 1) { first.resolve(); return releaseFirst.promise; }
     second.resolve();
-    return { operation: 'continue_motor', args: {} };
+    return { operation: 'continue_motor', args: {}, tool_call_id: 'tactical-latest' };
   };
   await attach(call);
   await call('set_autonomy', { mode: 'delegate' }, ui);
@@ -1257,7 +1369,7 @@ test('tactical continuation resumes the same paused motor without semantic write
   await first.promise;
   // A newer local event supersedes the continuation proposal that is still in flight.
   session.event('cursor_visibility_changed', { reason: 'newer tactical event' });
-  releaseFirst.resolve({ operation: 'continue_motor', args: {} });
+  releaseFirst.resolve({ operation: 'continue_motor', args: {}, tool_call_id: 'tactical-stale' });
   await second.promise;
   assert.equal(proposals[1].event.reason, 'newer tactical event');
   await new Promise((resolve) => setImmediate(resolve));
@@ -1275,8 +1387,9 @@ test('tactical continuation resumes the same paused motor without semantic write
   const events = (await readFile(join(data, 'sessions', sessionId, 'control-events.jsonl'), 'utf8'))
     .trim().split('\n').map(JSON.parse);
   assert.deepEqual(events.filter(({ name }) => name === 'continue_motor')
-    .map(({ type, source, world_epoch, input_sent }) => [type, source, world_epoch, input_sent]),
-    [['tool_result', 'tactical_ui', 7, false]]);
+    .map(({ type, source, world_epoch, input_sent, motor_id, tool_call_id }) => [type, source, world_epoch, input_sent, motor_id, tool_call_id]),
+    [['tool', 'tactical_ui', 7, undefined, motorId, 'tactical-latest'],
+      ['tool_result', 'tactical_ui', 7, false, motorId, 'tactical-latest']]);
 });
 
 test('caller abort sends a scoped stop even before a motor start response arrives', async (t) => {
@@ -1314,10 +1427,15 @@ test('replay retains individual continuous decisions and the existing bounded ev
   const base = { frame: firstFrame, frame_id: 1, elapsed: 1.25, input_sent: true };
   const motor = { ...base, request_id: 'motor-id:3', motor_id: 'motor-id', step: 3, phase: 'step',
     source: 'motor_slice', world_epoch: 7, goal_epoch: 2, actions, slices: receipts, diagnostic: false,
-    raw: '<|action_start|>1 0 0<|action_sep|>w<|action_end|>', image: afterImage, after_image: afterImage };
-  const legacy = { ...base, request_id: 'bounded', phase: 'response' };
-  session.replay = { events: [], decisions: [{ ...legacy, phase: 'step' }, legacy, motor] };
+    duration: 0.4, request_ms: 200, thought: 'Walk forward', cursor_frame: [5, 7], instruction: 'Walk through the doorway',
+    raw: `Bearer fixture-hidden ${'<|action_start|>1 0 0<|action_sep|>w<|action_end|>'.repeat(20)}`,
+    image: afterImage, after_image: afterImage };
+  const legacy = { ...base, request_id: 'bounded', phase: 'response', prompt: 'Configured Runner prompt' };
+  const bounded = [1, 2].map((step) => ({ ...base, request_id: legacy.request_id, phase: 'step', step,
+    raw: `bounded step ${step}`, actions, slices: receipts, thought: 'Walk forward', cursor_frame: [4, 6], request_ms: 190 }));
+  session.replay = { events: [], decisions: [...bounded, legacy, motor] };
   service.kernel.session.emit('record', { ...motor, type: 'decision', session_id: sessionId });
+  for (const step of bounded) service.kernel.session.emit('record', { ...step, type: 'decision', session_id: sessionId });
   const diagnostic = { ...base, request_id: 'diagnostic-step', step: 1, phase: 'step',
     actions, slices: [], diagnostic: true, input_sent: false };
   service.kernel.session.emit('record', { ...diagnostic, type: 'decision', session_id: sessionId });
@@ -1335,7 +1453,12 @@ test('replay retains individual continuous decisions and the existing bounded ev
   assert.deepEqual(stepEvent.slices, receipts);
   assert.equal(stepEvent.diagnostic, false);
   assert.deepEqual([stepEvent.frame, stepEvent.frame_id, stepEvent.frame_elapsed], [firstFrame, 1, 1.25]);
-  assert.equal('raw' in stepEvent, false);
+  assert.equal(stepEvent.raw.length, 800);
+  assert.ok(stepEvent.raw.startsWith('[已脱敏] '));
+  assert.deepEqual([stepEvent.thought, stepEvent.cursor_frame, stepEvent.instruction, stepEvent.duration, stepEvent.request_ms],
+    ['Walk forward', [5, 7], 'Walk through the doorway', 0.4, 200]);
+  const liveStep = (await call('state')).body.result.timeline.find(({ id }) => id === stepEvent.id);
+  assert.deepEqual(liveStep, stepEvent);
   assert.equal('image' in stepEvent, false);
   assert.equal('after_image' in stepEvent, false);
   const diagnosticEvent = events.find(({ request_id }) => request_id === 'diagnostic-step');
@@ -1354,6 +1477,14 @@ test('replay retains individual continuous decisions and the existing bounded ev
   assert.equal(body.result.events.find(({ request_id }) => request_id === motor.request_id).world_epoch, 7);
   const evidence = await call('get_decision_evidence', { session_id: sessionId, request_id: motor.request_id });
   assert.deepEqual(evidence.body.result.slices, motor.slices);
+  const boundedEvents = events.filter(({ request_id, phase }) => request_id === legacy.request_id && phase === 'step');
+  assert.deepEqual(boundedEvents.map(({ step, raw, cursor_frame }) => [step, raw, cursor_frame]),
+    [[1, 'bounded step 1', [4, 6]], [2, 'bounded step 2', [4, 6]]]);
+  const first = await call('get_decision_evidence', { session_id: sessionId, request_id: legacy.request_id, step: 1 });
+  assert.deepEqual([first.body.result.raw, first.body.result.prompt, first.body.result.slices],
+    ['bounded step 1', legacy.prompt, receipts]);
+  const missing = await call('get_decision_evidence', { session_id: sessionId, request_id: legacy.request_id, step: 3 });
+  assert.equal(missing.status, 404);
   assert.ok((await readFile(join(data, 'sessions', sessionId, 'control-events.jsonl'), 'utf8')).includes('motor_slice'));
 });
 

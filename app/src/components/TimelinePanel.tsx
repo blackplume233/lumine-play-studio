@@ -1,7 +1,8 @@
 import { useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
 import type { Lane, Owner, TimelineItem } from '../lib/types';
-import { actionSummaryOf, callerLabel, formatTime } from '../lib/normalize';
+import { actionSummaryOf, actionsOf, callerLabel, formatTime } from '../lib/normalize';
+import { brainThinkingOf, durationMsOf, isSashStep, modelThoughtsOf, sentReceiptCount } from '../lib/trace';
 import { Icon } from '../lib/icons';
 
 interface TimelinePanelProps {
@@ -26,6 +27,9 @@ interface TimelinePanelProps {
 }
 
 type Filter = 'all' | Lane;
+type TimelineView = 'trace' | 'lanes';
+
+const LANES = { plan: '规划', model: '模型', control: '控制权' };
 
 interface Band {
   owner: Owner;
@@ -65,8 +69,7 @@ function sendLabel(item: TimelineItem): string {
   if (typeof raw.send_status === 'string' && raw.send_status) return raw.send_status;
   const slices = Array.isArray(raw.slices) ? raw.slices : [];
   if (slices.length) {
-    const sent = slices.reduce((count, slice) => count + (slice && typeof slice === 'object' && 'input_sent' in slice && (slice as { input_sent?: boolean }).input_sent ? 1 : 0), 0);
-    return `SendInput ${sent}/${slices.length}`;
+    return `SendInput ${sentReceiptCount(slices)}/${slices.length}`;
   }
   if (typeof raw.input_sent === 'boolean') return raw.input_sent ? 'SendInput 已发送' : '零键鼠';
   if (typeof raw.error === 'string' && raw.error) return '执行失败';
@@ -75,9 +78,8 @@ function sendLabel(item: TimelineItem): string {
 
 function latencyLabel(item: TimelineItem): string | null {
   if (item.latency_ms !== null && item.latency_ms !== undefined) return `${Math.round(item.latency_ms)} ms`;
-  const duration = Number(item.raw.duration);
-  if (Number.isFinite(duration) && duration > 0) return `${Math.round(duration * 1000)} ms`;
-  return null;
+  const duration = durationMsOf(item.raw);
+  return duration === undefined ? null : `${Math.round(duration)} ms`;
 }
 
 function evidenceId(item: TimelineItem): string {
@@ -86,16 +88,71 @@ function evidenceId(item: TimelineItem): string {
   return value.length > 14 ? value.slice(0, 14) : value;
 }
 
+function traceCategory(item: TimelineItem, thinking: string): string {
+  if (thinking || item.kind === 'thinking' || item.kind === 'thinking_delta') return '大脑思考';
+  if (item.kind === 'tool') return '工具调用';
+  if (item.kind === 'tool_result') return '工具结果';
+  if (isSashStep(item)) return '小脑步骤';
+  return LANES[item.lane];
+}
+
+function TraceRows({ items, selected, onSelect, onOpen }: {
+  items: readonly TimelineItem[];
+  selected: TimelineItem | null;
+  onSelect: (item: TimelineItem) => void;
+  onOpen: (item: TimelineItem) => void;
+}) {
+  if (!items.length) return <p className="trace-empty muted">暂无事件</p>;
+  return (
+    <ol className="trace-rows" aria-label="按时间排序的事件" data-testid="timeline-trace">
+      {items.map((item) => {
+        const source = callerLabel(item.caller);
+        const step = isSashStep(item);
+        const thinking = brainThinkingOf(item);
+        const thought = step ? modelThoughtsOf(item.raw).join(' ') : thinking;
+        const actions = step ? actionsOf(item.raw) : [];
+        const receipts = Array.isArray(item.raw.slices) ? item.raw.slices : [];
+        const result = step && Array.isArray(item.raw.slices)
+          ? `回执 ${receipts.length} · 已发 ${sentReceiptCount(receipts)}`
+          : actionSummaryOf(item.raw)?.label || sendLabel(item);
+        const detail = thought || item.summary;
+        return (
+          <li key={item.id} className={selected?.id === item.id ? 'selected' : ''}>
+            <button className="trace-row" type="button" aria-pressed={selected?.id === item.id} onClick={() => onSelect(item)}>
+              <time className="mono muted">{formatTime(item.elapsed)}</time>
+              <span className={`ev-id ${item.lane}`}>{traceCategory(item, thinking)}</span>
+              <span className="trace-row-copy">
+                <strong>{item.title}</strong>
+                {detail && detail !== item.title ? <span className="muted">{detail}</span> : null}
+              </span>
+              {source || result ? <span className="trace-row-status muted">{[source, result].filter(Boolean).join(' · ')}</span> : null}
+              <span className="mono muted">{latencyLabel(item)}</span>
+              {actions.length ? <span className="trace-row-actions mono" aria-label="提议动作">
+                {actions.map((action) => (
+                  <span key={action.index} title={action.label}>{action.mouse}{action.keys !== '—' ? ` · ${action.keys}` : ''}</span>
+                ))}
+              </span> : null}
+            </button>
+            <button type="button" className="btn-xs trace-row-evidence" aria-label={`查看取证 · ${item.title}`} onClick={() => onOpen(item)}>↗</button>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 export function TimelinePanel(props: TimelinePanelProps) {
   const { items, total, currentTime, selected, owner, replayMode, playing, folded, canPlay, canReturnLive, onSeek, onSeekCommit } = props;
   const [filter, setFilter] = useState<Filter>('all');
+  const [view, setView] = useState<TimelineView>('lanes');
   const [dragSpan, setDragSpan] = useState<number | null>(null);
   const ruler = useRef<HTMLDivElement>(null);
   const handle = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: number; span: number; seconds: number } | null>(null);
   const span = dragSpan ?? Math.max(1, total);
-  const bands = useMemo(() => bandsOf(items, span, owner), [items, span, owner]);
-  const { lanes, ends } = useMemo(() => placeItems(items, span), [items, span]);
+  const bands = useMemo(() => view === 'lanes' ? bandsOf(items, span, owner) : [], [items, span, owner, view]);
+  const placement = useMemo(() => view === 'lanes' ? placeItems(items, span) : null, [items, span, view]);
+  const visibleRows = useMemo(() => filter === 'all' ? items : items.filter((item) => item.lane === filter), [items, filter]);
   const ticks = useMemo(() => Array.from({ length: 7 }, (_, index) => (span * index) / 6), [span]);
   const time = Math.min(span, Math.max(0, currentTime));
   const playhead = (time / span) * 100;
@@ -157,18 +214,21 @@ export function TimelinePanel(props: TimelinePanelProps) {
     <article className={`panel-card timeline-card ${folded ? 'folded' : ''}`} id="timeline-panel" aria-labelledby="tl-title" data-testid="timeline-panel">
       <header className="tl-head">
         <h2 id="tl-title">时间轴</h2>
-        <div className="segmented" role="group" aria-label="轨道筛选">
-          {(['all', 'plan', 'model', 'control'] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={filter === value}
-              onClick={() => setFilter(value)}
-            >
-              {value === 'all' ? '全部' : value === 'plan' ? '规划' : value === 'model' ? '模型' : '控制'}
-            </button>
-          ))}
-        </div>
+        {!folded ? (
+          <>
+            <div className="segmented" role="group" aria-label="时间轴视图">
+              <button type="button" aria-pressed={view === 'trace'} onClick={() => setView('trace')}>追踪明细</button>
+              <button type="button" aria-pressed={view === 'lanes'} onClick={() => setView('lanes')}>泳道</button>
+            </div>
+            <div className="segmented" role="group" aria-label="轨道筛选">
+              {(['all', 'plan', 'model', 'control'] as const).map((value) => (
+                <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>
+                  {value === 'all' ? '全部' : value === 'control' ? '控制' : LANES[value]}
+                </button>
+              ))}
+            </div>
+          </>
+        ) : null}
         <div className="tl-right">
           <button
             disabled={!canPlay}
@@ -195,7 +255,7 @@ export function TimelinePanel(props: TimelinePanelProps) {
       </header>
       {folded ? null : (
         <div className="tl-body">
-          <div className="tracks-viewport">
+          <div className={`tracks-viewport ${view === 'trace' ? 'trace-view' : ''}`}>
           <div
             className="tracks"
             onPointerDown={startScrub}
@@ -220,13 +280,13 @@ export function TimelinePanel(props: TimelinePanelProps) {
               </div>
             </div>
 
-            {(['plan', 'model', 'control'] as const).map((lane) => {
-              const minHeight = 31 + Math.max(0, ends[lane].length - 1) * 26;
+            {placement && (['plan', 'model', 'control'] as const).map((lane) => {
+              const minHeight = 31 + Math.max(0, placement.ends[lane].length - 1) * 26;
               return (
               <div className="track-row" key={lane} style={{ minHeight, borderBottom: lane === 'control' ? 0 : undefined }}>
                 <span className="track-label">
                   <span className="dot" style={{ color: lane === 'plan' ? 'var(--blue)' : lane === 'model' ? 'var(--cyan)' : 'var(--amber)' }} />
-                  {lane === 'plan' ? '规划' : lane === 'model' ? '模型' : '控制权'}
+                  {LANES[lane]}
                 </span>
                 <div className="lane" id={`lane-${lane}`} style={{ minHeight: lane === 'control' ? minHeight : minHeight - 1 }}>
                   {lane === 'control'
@@ -241,7 +301,7 @@ export function TimelinePanel(props: TimelinePanelProps) {
                         />
                       ))
                     : null}
-                  {lanes[lane].map(({ item, left, width, row }) => {
+                  {placement.lanes[lane].map(({ item, left, width, row }) => {
                     const boss = item.owner === 'boss' || (item.kind === 'handoff' && /boss|首领|血条|警戒/i.test(item.summary));
                     const source = callerLabel(item.caller);
                     return (
@@ -263,7 +323,7 @@ export function TimelinePanel(props: TimelinePanelProps) {
               );
             })}
 
-            {!items.length ? <div className="tl-empty">暂无事件</div> : null}
+            {view === 'lanes' && !items.length ? <div className="tl-empty">暂无事件</div> : null}
             <div className="cursor-layer">
               <span className="playhead" style={{ left: `${playhead}%` }} aria-hidden="true" />
               <div
@@ -282,6 +342,7 @@ export function TimelinePanel(props: TimelinePanelProps) {
               />
             </div>
           </div>
+          {view === 'trace' ? <TraceRows items={visibleRows} selected={selected} onSelect={props.onSelect} onOpen={props.onOpenInspector} /> : null}
           </div>
 
           <div className="evidence-strip">

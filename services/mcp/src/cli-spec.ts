@@ -1265,10 +1265,11 @@ export const COMMANDS: CommandSpec[] = [
     key: "evidence inspect",
     tokens: ["evidence", "inspect"],
     summary: "读取一次决策的完整证据",
-    usage: "lumine-cli evidence inspect <会话标识> <请求标识>",
+    usage: "lumine-cli evidence inspect <会话标识> <请求标识> [--step <步号>]",
     options: [
       SESSION_OPTION,
       { name: "request-id", placeholder: "<id>", description: "决策请求标识" },
+      { name: "step", placeholder: "<步号>", description: "读取有界或连续执行的指定步骤，从 1 开始" },
     ],
     positionals: [
       { name: "session-id", description: "会话标识", required: true },
@@ -1281,9 +1282,13 @@ export const COMMANDS: CommandSpec[] = [
       if (!sessionId) throw new UsageError("evidence inspect 需要会话标识");
       if (!requestId) throw new UsageError("evidence inspect 需要请求标识");
       if (!SESSION_ID.test(sessionId)) throw new UsageError("会话标识必须是 32 位十六进制");
+      const step = parseIntOpt(ctx.options.step, "step");
+      if (step !== undefined && (!Number.isSafeInteger(step) || step < 1)) {
+        throw new UsageError("--step 必须是正整数");
+      }
       return {
         operation: "get_decision_evidence",
-        args: { session_id: sessionId, request_id: requestId },
+        args: { session_id: sessionId, request_id: requestId, ...(step !== undefined && { step }) },
       };
     },
     format: formatJson,

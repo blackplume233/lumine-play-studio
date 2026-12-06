@@ -109,7 +109,7 @@ function normalizeOwner(value: unknown): Owner {
 
 function normalizeLane(value: unknown, kind: string): Lane {
   if (value === 'plan' || value === 'model' || value === 'control') return value;
-  if (['goal', 'tool', 'tool_result', 'requires-action', 'assistant_turn'].includes(kind)) return 'plan';
+  if (['goal', 'tool', 'tool_result', 'requires-action', 'assistant_turn', 'thinking', 'thinking_delta'].includes(kind)) return 'plan';
   if (/owner|handoff|stop|attached|approval|focus|pause|resume|autonomy|external|grant|^call$/.test(kind)) return 'control';
   if (/plan|thought/.test(kind)) return 'plan';
   return 'model';
@@ -119,6 +119,7 @@ const TOOL_LABELS: Record<string, string> = {
   observe_game: '观察画面',
   wait_and_observe: '等待后观察',
   execute_subgoal: '执行子目标',
+  start_motor: '启动连续执行',
   stop_execution: '停止执行',
   request_handoff: '请求接管',
   focus_game: '聚焦游戏',
@@ -140,7 +141,9 @@ function titleFor(kind: string, raw: Record<string, unknown>): string {
       return kind === 'tool' ? tool : `${tool} · 结果`;
     }
     case 'requires-action': return '请求审批';
-    case 'assistant_turn': return 'Pi 回复';
+    case 'thinking':
+    case 'thinking_delta': return '大脑思考';
+    case 'assistant_turn': return ['toolUse', 'tool_use', 'tool_calls', 'intermediate'].includes(String(raw.status)) || raw.intermediate === true ? 'Pi 阶段回复' : 'Pi 回复';
     case 'decision': return raw.phase === 'step' && finite(raw.step) !== undefined ? `模型决策 · 第 ${raw.step} 步` : '模型决策';
     case 'stop': return '停止执行';
     case 'handoff': return raw.granted === true ? '助手获得控制权' : raw.granted === false ? '玩家接管' : '控制权交接';
@@ -164,7 +167,7 @@ function summaryFor(kind: string, raw: Record<string, unknown>): string {
   if (kind === 'autonomy' && (raw.mode === 'advise' || raw.mode === 'approve' || raw.mode === 'delegate')) return autonomyLabel(raw.mode);
   if (kind === 'external_op' || kind === 'call') return string(raw.error) ?? string(raw.message) ?? string(raw.status) ?? '';
   return string(raw.text) ?? string(raw.instruction) ?? string(args.instruction) ?? string(raw.reason)
-    ?? string(raw.error) ?? string(raw.message) ?? string(raw.thinking_summary) ?? string(raw.stop_reason)
+    ?? string(raw.error) ?? string(raw.message) ?? string(raw.thinking_summary) ?? string(raw.thought) ?? string(raw.stop_reason)
     ?? string(raw.state) ?? string(raw.status) ?? '';
 }
 
@@ -176,36 +179,48 @@ function eventOwner(kind: string, raw: Record<string, unknown>): Owner | undefin
   return undefined;
 }
 
+function decisionTraceKey(raw: Record<string, unknown>): string | undefined {
+  const request = string(raw.request_id);
+  if (!request) return undefined;
+  const kind = raw.kind ?? raw.type;
+  const phase = raw.phase ?? (!kind && (raw.submission_session_id || raw.raw || raw.slices) ? 'response' : null);
+  if ((kind && kind !== 'decision') || (phase !== 'step' && phase !== 'response')) return undefined;
+  const session = string(raw.session_id) ?? string(raw.submission_session_id) ?? '';
+  return JSON.stringify([session, request, phase, phase === 'step' ? raw.step : null]);
+}
+
 export function normalizeTimeline(value: unknown): TimelineItem[] {
   const rows = asArray(value).filter(isRecord);
-  // Stored responses supplement the control trace, whose elapsed time is the completion time.
-  const responses = new Map<string, Record<string, unknown>>();
+  // Archived model records supplement Control's completion time and run correlation.
+  const evidence = new Map<string, Record<string, unknown>>();
   const traced = new Set<string>();
   for (const raw of rows) {
-    const request = string(raw.request_id);
-    if (!request) continue;
-    if (!raw.type && !raw.kind && (raw.phase === 'response' || (!raw.phase && (raw.submission_session_id || raw.raw || raw.slices)))) responses.set(request, raw);
-    if ((raw.kind ?? raw.type) === 'decision' && raw.phase === 'response') traced.add(request);
+    const key = decisionTraceKey(raw);
+    if (!key) continue;
+    if (raw.type || raw.kind) traced.add(key);
+    else evidence.set(key, raw);
   }
   const used = new Set<string>();
   const items = rows.flatMap((row, index) => {
     const request = string(row.request_id);
-    const response = request ? responses.get(request) : undefined;
-    if (request && row === response && traced.has(request)) return [];
-    const raw = (row.kind ?? row.type) === 'decision' && row.phase === 'response' && response
-      ? { ...response, ...row }
-      : row;
+    const key = decisionTraceKey(row);
+    const archived = key ? evidence.get(key) : undefined;
+    if (key && !row.kind && !row.type && (row !== archived || traced.has(key))) return [];
+    const raw = archived && row !== archived ? { ...archived, ...row } : row;
     const kind = string(raw.kind) ?? string(raw.type)
       ?? (request && (raw.phase || raw.frame_id !== undefined || raw.submission_session_id) ? 'decision' : string(raw.name) ?? 'event');
     const lane = normalizeLane(raw.lane, kind);
     const elapsedRaw = finite(raw.elapsed) ?? finite(raw.at) ?? finite(raw.time) ?? 0;
     const elapsed = Math.max(0, elapsedRaw > 1e9 ? elapsedRaw / 1000 : elapsedRaw);
     const span = Math.max(0.4, finite(raw.span) ?? finite(raw.duration) ?? 0.4);
-    const explicitId = string(raw.id) ?? string(raw.event_id) ?? string(raw.request_id) ?? string(raw.tool_call_id) ?? string(raw.run_id);
+    const explicitId = string(raw.id) ?? string(raw.event_id)
+      ?? (raw.phase === 'step' && request && finite(raw.step) !== undefined ? `${request}:step:${raw.step}` : request)
+      ?? string(raw.tool_call_id) ?? string(raw.run_id);
     let id = explicitId ?? `${lane}-${kind}-${index}-${Math.round(elapsed * 10)}`;
     while (used.has(id)) id = `${id}-${index}`;
     used.add(id);
-    const latency = finite(raw.latency_ms) ?? finite(raw.latencyMs) ?? finite(raw.latency);
+    const latency = finite(raw.request_ms) ?? finite(raw.latency_ms) ?? finite(raw.latencyMs) ?? finite(raw.latency)
+      ?? (kind === 'decision' && finite(raw.duration) !== undefined ? Number(raw.duration) * 1000 : undefined);
     return [{
       id,
       lane,
@@ -224,7 +239,7 @@ export function normalizeTimeline(value: unknown): TimelineItem[] {
       input_sent: bool(raw.input_sent),
       latency_ms: latency ?? null,
       owner: eventOwner(kind, raw),
-      caller: string(raw.caller) ?? (['tool', 'tool_result', 'requires-action', 'assistant_turn'].includes(kind) ? 'pi' : undefined),
+      caller: string(raw.caller) ?? (['tool', 'tool_result', 'requires-action', 'assistant_turn', 'thinking', 'thinking_delta'].includes(kind) ? 'pi' : undefined),
       from: finite(raw.from),
       to: finite(raw.to),
     } satisfies TimelineItem];
@@ -601,7 +616,7 @@ export function applyStateDelta(state: StudioState, patch: unknown): StudioState
   }
   if (timelinePatched) next.timeline = normalizeTimeline(next.timeline);
   if (touched.has('telemetry')) next.telemetry = normalizeTelemetry(next.telemetry);
-  if (touched.has('agent')) next.agent = normalizeAgent(next.agent);
+  next.agent = touched.has('agent') ? normalizeAgent(next.agent) : state.agent;
   if (touched.has('preview')) next.preview = normalizePreview(next.preview);
   if (touched.has('obs')) next.obs = normalizeObs(next.obs);
   if (touched.has('approval')) next.approval = normalizeApproval(next.approval);
@@ -748,7 +763,7 @@ export function actionsOf(record: Record<string, unknown>): ActionRow[] {
     const mouse = Array.isArray(tuple[0]) ? tuple[0] : [];
     return {
       index: index + 1,
-      label: `T+${index * 33}ms`,
+      label: `T+${Math.round(index * (finite(record.action_slice_ms) ?? 33))}ms`,
       mouse: mouseLabel(finite(mouse[0]) ?? 0, finite(mouse[1]) ?? 0, finite(mouse[2]) ?? 0),
       keys: keysLabel(tuple[1]),
     };
@@ -782,7 +797,7 @@ export function slicesOf(record: Record<string, unknown>): SliceRow[] {
       : string(row.status) ?? '';
     return {
       index: index + 1,
-      label: string(row.label) ?? string(row.t) ?? `T+${index * 33}ms`,
+      label: string(row.label) ?? string(row.t) ?? `T+${Math.round(index * (finite(record.action_slice_ms) ?? 33))}ms`,
       mouse: mouseLabel(dx, dy, wheel),
       keys: keysLabel(row.keys),
       status,
@@ -792,7 +807,7 @@ export function slicesOf(record: Record<string, unknown>): SliceRow[] {
 
 /** Short result indicator for a model step that proposed actions. */
 export function actionSummaryOf(record: Record<string, unknown>): ActionSummary | null {
-  const proposed = actionsOf(record).length;
+  const proposed = Array.isArray(record.actions) ? record.actions.length : 0;
   if (!proposed) return null;
   const raw = Array.isArray(record.slices) ? record.slices : [];
   const diagnostic = bool(record.diagnostic) === true || string(record.stop_reason) === 'diagnostic';

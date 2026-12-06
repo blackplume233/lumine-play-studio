@@ -927,8 +927,9 @@ class Studio:
             if not base.is_file():
                 base = CLIENT.parent / "server" / "sash" / "assets" / "default_prompt.txt"
             # SASH resets upstream history whenever the system prefix changes.
-            prompt = base.read_text(encoding="utf-8").replace("<thinking_mode>", "Instant" if diagnostic else "Adaptive Thinking")
-            prompt = prompt.replace("<instruction>", profile["lumine_prompt"] + "\nFollow the current subgoal in the latest user turn.")
+            mode = "Instant" if thinking == "instant" else "Adaptive Thinking"
+            prompt = (f"{base.read_text(encoding='utf-8').rstrip()}\n\n**运行模式**\n{mode}\n\n**当前目标**\n"
+                      f"{profile['lumine_prompt']}\nFollow the current subgoal in the latest user turn.")
             action_only = thinking == "instant"
             for number in count(1) if continuous else range(1, max_steps + 1):
                 if continuous:

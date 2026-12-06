@@ -125,7 +125,7 @@ export function MissionPanel({ layout, draft, onDraft, onEvidence }: MissionPane
         </div>
       ) : null}
       {streamPreference ? <LiveStream onEvidence={onEvidence} /> : null}
-      <AgentThread approval={approval} />
+      <AgentThread approval={approval} onEvidence={onEvidence} />
       <Composer
         draft={draft}
         onDraft={onDraft}

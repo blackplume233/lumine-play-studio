@@ -563,8 +563,8 @@ fn sequence_after_frame(shared: &Shared, guard: &SemGuard, after_id: u64, after_
     None
 }
 
-pub(super) fn run_sequence(shared: &Shared, record: &Value, started: Instant, budget: u64) -> Result<Value> {
-    let context = shared.lock().semantic_context(record)?;
+pub(super) fn run_sequence(shared: &Shared, record: &Value, generation: u64, started: Instant, budget: u64) -> Result<Value> {
+    let context = shared.lock().semantic_context(record, generation)?;
     let steps = prepare_sequence(record, &context, budget)?;
     if context.mode == Mode::Unknown { return Err(Fault::new("unknown_interaction_mode", "当前游戏交互模式无法确认")); }
     let geometry = context.geometry.ok_or_else(no_geometry)?;
@@ -611,9 +611,9 @@ pub(super) fn run_sequence(shared: &Shared, record: &Value, started: Instant, bu
     Ok(result)
 }
 
-fn run_hold(shared: &Shared, record: &Value) -> Result<Value> {
+fn run_hold(shared: &Shared, record: &Value, generation: u64) -> Result<Value> {
     let (keys, duration) = hold_parameters(record)?;
-    let context = shared.lock().semantic_context(record)?;
+    let context = shared.lock().semantic_context(record, generation)?;
     checked_intent(record, &context.policy)?;
     if context.mode == Mode::Unknown { return Err(Fault::new("unknown_interaction_mode", "当前游戏交互模式无法确认")); }
     let geometry = context.geometry.ok_or_else(no_geometry)?;
@@ -665,9 +665,9 @@ fn run_hold(shared: &Shared, record: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-pub(super) fn run(shared: &Shared, operation: &str, record: &Value) -> Result<Value> {
-    if operation == "ui_hold_keys" { return run_hold(shared, record); }
-    let context = shared.lock().semantic_context(record)?;
+pub(super) fn run(shared: &Shared, operation: &str, record: &Value, generation: u64) -> Result<Value> {
+    if operation == "ui_hold_keys" { return run_hold(shared, record, generation); }
+    let context = shared.lock().semantic_context(record, generation)?;
     let prepared = (|| {
         let intent = checked_intent(record, &context.policy)?;
         let mut steps = prepare(operation, record, &context, &intent)?;

@@ -56,7 +56,7 @@ class Native extends EventEmitter {
         this.stopped = false;
         this.bridged = false;
         this.bridgeDeadline = null;
-        return { ...checkpoint, state: 'running', request_id: fields.motor_id };
+        return { ...checkpoint, state: 'running', request_id: fields.motor_id, goal_register: { goal_epoch: this.goalEpoch } };
       case 'update_goal':
         this.instruction = fields.instruction;
         this.release();
@@ -136,7 +136,7 @@ class Native extends EventEmitter {
   }
 }
 
-async function fixture(t, reply, { protocol = 'lumine_sash', observe } = {}) {
+async function fixture(t, reply, { protocol = 'lumine_sash', observe, serializeReset = false } = {}) {
   const native = new Native();
   const requests = [];
   const decisions = [];
@@ -164,6 +164,9 @@ async function fixture(t, reply, { protocol = 'lumine_sash', observe } = {}) {
         }
       } else if (request.url.endsWith('/models')) {
         response.end(JSON.stringify({ data: [{ id: 'vision' }] }));
+      } else if (serializeReset && request.url === '/reset' && state.active) {
+        response.writeHead(409).end(JSON.stringify({ detail: 'Model inference slot is busy' }));
+        native.emit('reset-busy');
       } else {
         response.end(JSON.stringify({ episode_turns: 1 }));
       }
@@ -176,10 +179,11 @@ async function fixture(t, reply, { protocol = 'lumine_sash', observe } = {}) {
   let frame = 0;
   const observations = [];
   const runner = new SashRunner(undefined, { native,
-    observe: observe ?? (async () => {
+    observe: observe ?? (async (_id, _signal, options) => {
       const frame_id = ++frame;
       const observation = { session_id: SESSION, frame_id, elapsed: native.elapsed(),
         file: `frames/${frame_id}.jpg`, image: 'anBlZw==', width: 40, height: 30 };
+      if (options?.cursor) observation.cursor_frame = [20, 15];
       observations.push(observation);
       return observation;
     }),
@@ -200,7 +204,7 @@ async function fixture(t, reply, { protocol = 'lumine_sash', observe } = {}) {
     endpoint: `http://127.0.0.1:${server.address().port}${protocol === 'openai_compat' ? '/v1' : ''}`,
     protocol, api_token: TEST_BEARER,
   });
-  runner.bind(SESSION, 'Use the game bindings.');
+  runner.bind(SESSION, { profile: { label: 'Fixture game', lumine_prompt: 'Use the game bindings.' } });
   const execute = (fields) => runner.request('execute', { session_id: SESSION, grant_id: GRANT, instruction: 'Move', ...fields });
   return { native, runner, execute, requests, chats, state, decisions, records, observations, motorDone: motorDone.promise };
 }
@@ -232,9 +236,9 @@ test('action protocol distributes movement and wheel, pads short blocks, and rej
   assert.throws(() => parseActionOutput(EMPTY.replace('0 0 0', '0 0 121')), /Mouse wheel/);
 });
 
-test('SASH keeps its prefix, releases every six slices, and retains durable evidence', { timeout: 7000 }, async (t) => {
-  const replies = [MOVE, MOVE, EMPTY, EMPTY];
-  const { execute, native, requests, decisions, records } = await fixture(t, () => replies.shift());
+test('SASH holds the same objective prefix, refreshes it for a new objective, and records slices', { timeout: 7000 }, async (t) => {
+  const replies = [MOVE, MOVE];
+  const { execute, native, requests, decisions, records, observations } = await fixture(t, () => replies.shift() ?? EMPTY);
   const denied = await execute({ grant_id: 'wrong' });
   assert.equal(denied.code, 'input_not_authorized');
   assert.equal(requests.length, 0);
@@ -250,18 +254,26 @@ test('SASH keeps its prefix, releases every six slices, and retains durable evid
   native.worldEpoch++;
   const second = await execute({ instruction: 'Stay here' });
   assert.equal(second.stop_reason, 'no_input');
-  assert.equal(second.steps_executed, 2);
+  assert.equal(second.steps_executed, 10);
   assert.equal(second.input_sent, false);
   assert.equal(requests.filter(({ path }) => path === '/reset').length, 1);
   const turns = requests.filter(({ path }) => path.endsWith('/chat/completions'));
-  assert.deepEqual(turns[0].body.messages[0], turns.at(-1).body.messages[0]);
-  assert.equal(turns[0].body.messages[1].content[0].image_url.url, 'data:image/jpeg;base64,anBlZw==');
-  assert.match(turns.at(-1).body.messages[1].content[1].text, /^Stay here\nAction 时间窗口 200ms/);
+  assert.deepEqual(turns[0].body.messages[0], turns[1].body.messages[0]);
+  assert.match(turns[0].body.messages[0].content, /\*\*总体目标\*\*\nMove\n\n\*\*历史思考\*\*.*最多 15 轮/s);
+  assert.match(turns.at(-1).body.messages[0].content, /\*\*总体目标\*\*\nStay here\n/);
+  for (const { body } of turns) {
+    assert.deepEqual(body.messages[1], { role: 'user', content: [{ type: 'image_url',
+      image_url: { url: 'data:image/jpeg;base64,anBlZw==' } }] });
+    assert.equal(body.include_reasoning_context, true);
+    assert.equal('action_only' in body, false);
+  }
+  assert.deepEqual(observations[0].cursor_frame, [20, 15]);
+  assert.equal(observations.at(-1).cursor_frame, undefined, 'the after frame is clean');
   assert.equal(turns.at(-1).auth, `Bearer ${TEST_BEARER}`);
-  assert.deepEqual(decisions.map(({ phase }) => phase), ['step', 'step', 'response', 'step', 'step', 'response']);
-  assert.equal(records.filter(({ type, state }) => type === 'telemetry' && state === 'slice').length, 24);
+  assert.equal(decisions.filter(({ phase }) => phase === 'response').length, 2);
+  assert.equal(records.filter(({ type, state }) => type === 'telemetry' && state === 'slice').length, 72);
   const stepEvents = records.filter(({ type }) => type === 'decision');
-  assert.equal(stepEvents.length, 4);
+  assert.equal(stepEvents.length, 12);
   assert.equal(stepEvents[0].request_id, first.request_id);
   assert.deepEqual(stepEvents[0].actions, parseActionOutput(MOVE).actions);
   assert.equal(stepEvents[0].slices.length, 6);
@@ -270,12 +282,72 @@ test('SASH keeps its prefix, releases every six slices, and retains durable evid
   assert.ok(stepEvents[0].slices.every(({ accepted }) => accepted));
   assert.equal(stepEvents[0].input_sent, true);
   assert.equal('diagnostic' in stepEvents[0], false);
-  assert.equal('raw' in stepEvents[0], false);
+  assert.equal(stepEvents[0].raw, MOVE);
+  assert.equal(stepEvents[0].phase, 'step');
+  assert.equal(stepEvents[0].thought, 'Keep moving');
+  assert.equal(stepEvents[0].instruction, 'Move');
+  assert.deepEqual(stepEvents[0].cursor_frame, [20, 15]);
   assert.equal('image' in stepEvents[0], false);
   assert.equal(stepEvents[2].request_id, second.request_id);
   assert.equal(stepEvents[2].input_sent, false);
   assert.equal(stepEvents[2].slices.length, 6);
   assert.ok(stepEvents[2].slices.every(({ sent, input_sent }) => !sent && !input_sent));
+});
+
+test('cold SASH tolerates nine empty frames and treats a thought without input as activity', { timeout: 9000 }, async (t) => {
+  const thought = 'Look at the current menu. '.repeat(40).trim();
+  const raw = `<|thought_start|>${thought}<|thought_end|>${EMPTY}`;
+  const replies = [...Array(9).fill(EMPTY), raw, ...Array(3).fill(EMPTY), MOVE, ...Array(4).fill(EMPTY)];
+  const { execute, decisions, records } = await fixture(t, () => replies.shift());
+  const result = await execute({ max_steps: 20, max_seconds: 8, run_id: 'run', tool_call_id: 'tool' });
+  assert.equal(result.stop_reason, 'no_input');
+  assert.equal(result.steps_executed, 18);
+  assert.equal(result.input_sent, true);
+  assert.deepEqual(result.thoughts, [thought, 'Keep moving']);
+  const thinking = records.find(({ type, step }) => type === 'decision' && step === 10);
+  assert.equal(thinking.thought, thought);
+  assert.equal(thinking.raw, raw.slice(0, 800));
+  assert.equal(thinking.input_sent, false);
+  assert.equal(thinking.run_id, 'run');
+  assert.equal(thinking.tool_call_id, 'tool');
+  assert.equal(decisions[9].raw, raw);
+});
+
+test('switching into SASH Instant discards adaptive history and sends the action-only request', { timeout: 5000 }, async (t) => {
+  const { execute, requests, chats } = await fixture(t, (entry) => entry.body.action_only ? EMPTY : MOVE);
+  await execute({ max_steps: 1 });
+  await execute({ instruction: 'Close the current menu', thinking_mode: 'instant', max_steps: 1 });
+  await execute({ instruction: 'Close the current menu', thinking_mode: 'instant', max_steps: 1 });
+  assert.equal(requests.filter(({ path }) => path === '/reset').length, 2);
+  const firstInstant = chats[1].body;
+  assert.equal(firstInstant.action_only, true);
+  assert.equal(firstInstant.include_reasoning_context, false);
+  assert.equal(firstInstant.messages[1].content.length, 1);
+  assert.match(firstInstant.messages[0].content, /\*\*运行模式\*\*\nInstant\n\n\*\*当前目标\*\*\nClose the current menu$/);
+  assert.deepEqual(chats[2].body.messages[0], firstInstant.messages[0]);
+});
+
+test('scoped cancellation settles an in-flight model request before readmitting bounded work', { timeout: 5000 }, async (t) => {
+  const arrived = Promise.withResolvers();
+  const respond = Promise.withResolvers();
+  let count = 0;
+  const { runner, execute, native } = await fixture(t, () => {
+    if (++count > 1) return MOVE;
+    arrived.resolve();
+    return respond.promise;
+  }, { serializeReset: true });
+  t.after(() => respond.resolve(EMPTY));
+  const previous = execute();
+  await arrived.promise;
+  await runner.cancel('revoked', { abortRequest: true });
+  const stopped = await previous;
+  assert.equal(stopped.stop_reason, 'revoked');
+  assert.equal(stopped.input_sent, false);
+  const blocked = once(native, 'reset-busy');
+  const next = execute({ max_steps: 1 });
+  await blocked;
+  respond.resolve(EMPTY);
+  assert.equal((await next).input_sent, true);
 });
 
 test('OpenAI-compatible diagnostics discover the model and send zero input', { timeout: 5000 }, async (t) => {
@@ -301,7 +373,8 @@ test('OpenAI-compatible diagnostics discover the model and send zero input', { t
   assert.equal(diagnostic.diagnostic, true);
   assert.equal(diagnostic.request_id, result.request_id);
   assert.ok(Number.isSafeInteger(diagnostic.frame_id));
-  assert.equal('raw' in diagnostic, false);
+  assert.equal(diagnostic.raw, MOVE);
+  assert.equal(diagnostic.cursor_frame, undefined);
   assert.equal('image' in diagnostic, false);
 });
 
@@ -328,10 +401,10 @@ test('focus revocation keeps the late model decision and prevents physical input
   assert.equal(proposal.input_sent, false);
   assert.equal(proposal.error, '游戏窗口失去前台焦点');
   assert.equal('diagnostic' in proposal, false);
-  assert.equal('raw' in proposal, false);
+  assert.equal(proposal.raw, MOVE);
 });
 
-test('continuous motor drops an obsolete goal batch and reuses the model prefix', { timeout: 7000 }, async (t) => {
+test('continuous motor drops an obsolete goal batch and sends a new objective prefix', { timeout: 7000 }, async (t) => {
   const arrived = Promise.withResolvers();
   const respond = Promise.withResolvers();
   let first = true;
@@ -342,9 +415,9 @@ test('continuous motor drops an obsolete goal batch and reuses the model prefix'
     return respond.promise;
   });
   const address = { session_id: SESSION, grant_id: GRANT, motor_id: 'motor-id' };
-  assert.equal((await runner.request('start_motor', { ...address, instruction: 'North' })).state, 'running');
+  assert.equal((await runner.request('start_motor', { ...address, instruction: 'North', run_id: 'run', tool_call_id: 'start' })).state, 'running');
   await arrived.promise;
-  await runner.request('update_goal', { ...address, instruction: 'West', expected_epoch: 1 });
+  await runner.request('update_goal', { ...address, instruction: 'West', expected_epoch: 1, run_id: 'run', tool_call_id: 'update' });
   const sent = once(native, 'writing');
   respond.resolve(MOVE);
   await sent;
@@ -355,8 +428,10 @@ test('continuous motor drops an obsolete goal batch and reuses the model prefix'
   assert.equal(decisions[0].input_sent, false);
   assert.notEqual(decisions[0].request_id, decisions[1].request_id);
   const turns = requests.filter(({ path }) => path.endsWith('/chat/completions'));
-  assert.deepEqual(turns[0].body.messages[0], turns[1].body.messages[0]);
-  assert.deepEqual(turns.map(({ body }) => body.messages[1].content[1].text.split('\n')[0]), ['North', 'West']);
+  assert.match(turns[0].body.messages[0].content, /\*\*总体目标\*\*\nNorth\n/);
+  assert.match(turns[1].body.messages[0].content, /\*\*总体目标\*\*\nWest\n/);
+  assert.equal(decisions[0].tool_call_id, 'start');
+  assert.equal(decisions[1].tool_call_id, 'update');
   assert.equal(requests.filter(({ path }) => path === '/reset').length, 1);
 });
 
@@ -457,7 +532,7 @@ test('continuous prefetch overlaps slices, keeps one SASH turn, and bridges held
   assert.ok(decisions.some(({ phase, movement_bridged: bridged }) => phase === 'step' && bridged === true));
 });
 
-test('slow Runner feedback sets the requested Action cadence and preserves continuous movement', { timeout: 7000 }, async (t) => {
+test('slow Runner caps action cadence while retaining actual slice timing', { timeout: 7000 }, async (t) => {
   let frame = 0;
   const { native, runner, chats, motorDone } = await fixture(t, async () => {
     await delay(340);
@@ -474,15 +549,13 @@ test('slow Runner feedback sets the requested Action cadence and preserves conti
   await runner.request('stop_motor', address);
   await motorDone;
   for (const [index, step] of steps.entries()) {
-    assert.ok(step.action_window_ms > 430 && step.action_window_ms < 750);
-    assert.match(chats[index].body.messages[1].content[1].text, new RegExp(`Action 时间窗口 ${step.action_window_ms}ms`));
+    assert.equal(step.action_window_ms, 360);
+    assert.deepEqual(chats[index].body.messages[1].content.map(({ type }) => type), ['image_url']);
     const first = step.slices[0].elapsed;
     const last = step.slices.at(-1).elapsed;
     assert.ok(Math.abs((last - first) * 1000 - 5 * step.action_slice_ms) < 50);
   }
   assert.deepEqual(chats[0].body.messages[0], chats[1].body.messages[0]);
-  assert.ok(steps[0].movement_bridged && steps[1].movement_bridged);
-  assert.deepEqual(native.keyChanges, [['w', true], ['w', false]]);
 });
 
 test('a goal update discards a stale prefetched turn without replaying input', { timeout: 8000 }, async (t) => {
@@ -516,13 +589,13 @@ test('a goal update discards a stale prefetched turn without replaying input', {
   const stepsPromise = collectSteps(native, 2);
   assert.equal((await runner.request('start_motor', { ...address, instruction: 'North' })).state, 'running');
   const stale = await staleArrived.promise;
-  assert.equal(stale.body.messages[1].content[1].text.split('\n')[0], 'North');
+  assert.match(stale.body.messages[0].content, /\*\*总体目标\*\*\nNorth\n/);
   assert.equal(native.held.includes('w'), true);
   await runner.request('update_goal', { ...address, instruction: 'East', expected_epoch: 1 });
   staleReply.resolve(MOVE);
   gate.resolve();
   const fresh = await freshArrived.promise;
-  assert.equal(fresh.body.messages[1].content[1].text.split('\n')[0], 'East');
+  assert.match(fresh.body.messages[0].content, /\*\*总体目标\*\*\nEast\n/);
   assert.ok(fresh.at > stale.doneAt, 'the stale turn settled before the fresh turn started');
   await aWritten;
   assert.equal((await runner.request('stop_motor', address)).state, 'stopped');
@@ -531,7 +604,8 @@ test('a goal update discards a stale prefetched turn without replaying input', {
 
   assert.equal(state.maxActive, 1);
   assert.ok(chats.length >= 3 && chats.length <= 4, 'one normal turn, one discarded prefetch, one fresh turn');
-  assert.deepEqual(chats.slice(0, 3).map(({ body }) => body.messages[1].content[1].text.split('\n')[0]), ['North', 'North', 'East']);
+  assert.deepEqual(chats.slice(0, 3).map(({ body }) => body.messages[0].content.match(/\*\*总体目标\*\*\n([^\n]+)/)[1]),
+    ['North', 'North', 'East']);
   assert.equal(steps[0].stop_reason, 'step_superseded');
   assert.equal(steps[0].input_sent, true);
   assert.deepEqual(steps[0].slices.map(({ keys }) => keys), [['w']]);

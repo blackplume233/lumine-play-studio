@@ -178,11 +178,16 @@ test("MCP advertises and forwards the shared game tool contract", async () => {
     await client.callTool({ name: "ui_sequence", arguments: {
       expected_epoch: 7, steps: [{ type: "wait", duration_ms: 150 }],
     } });
+    const session = "0".repeat(32);
+    await client.callTool({ name: "get_decision_evidence", arguments: { session_id: session, request_id: "request-1", step: 2 } });
+    await client.callTool({ name: "stop_execution", arguments: { session_id: session, reason: "用户停止", preserve_delegate: true } });
     assert.deepEqual(calls, [
       { operation: "ui_click", args: { target: { x: 0, y: 1 }, intent: "advance_dialogue", expected_epoch: 7 } },
       { operation: "pause_motor", args: { paused: true } },
       { operation: "ui_sequence", args: { expected_epoch: 7, steps: [{ type: "wait", duration_ms: 150 }],
         stop_on_epoch_change: true, max_duration_ms: 8000, background: false } },
+      { operation: "get_decision_evidence", args: { session_id: session, request_id: "request-1", step: 2 } },
+      { operation: "stop_execution", args: { session_id: session, reason: "用户停止" } },
     ]);
   } finally {
     await client.close();
@@ -296,6 +301,18 @@ test("external CLI and MCP expose bounded execution and API profiles", () => {
   const configSchema = TOOL_DEFINITIONS.find(({ name }) => name === "model_config").schema;
   assert.equal(configSchema.api_profiles.safeParse([{ id: "vision", protocol: "openai_compat" }]).success, true);
   assert.equal(configSchema.inference_api.safeParse({ protocol: "unsupported" }).success, false);
+});
+
+test("CLI can read one decision step and keeps stop scoped to the public arguments", () => {
+  const session = "0".repeat(32);
+  assert.deepEqual(invokeCli("evidence", "inspect", session, "request-1"),
+    { operation: "get_decision_evidence", args: { session_id: session, request_id: "request-1" } });
+  assert.deepEqual(invokeCli("evidence", "inspect", session, "request-1", "--step", "4"),
+    { operation: "get_decision_evidence", args: { session_id: session, request_id: "request-1", step: 4 } });
+  assert.throws(() => invokeCli("evidence", "inspect", session, "request-1", "--step", "0"), UsageError);
+  assert.deepEqual(invokeCli("stop", "--session-id", session, "--reason", "用户停止"),
+    { operation: "stop_execution", args: { session_id: session, reason: "用户停止" } });
+  assert.throws(() => invokeCli("stop", "--preserve-delegate", "true"), UsageError);
 });
 
 test("agent config reads and applies partial planner patches", () => {

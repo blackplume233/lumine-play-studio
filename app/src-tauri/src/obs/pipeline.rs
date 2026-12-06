@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 
 use lumine_play_studio_lib::native::obs_capture::{CaptureManager, CaptureSample, CaptureTarget, JpegEncoder};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-use super::{record_sample, update, Frame, FrameMetadata, RawFrame, SessionClock, Shared, ARCHIVE_INTERVAL};
+use super::{cursor, record_sample, update, Frame, FrameMetadata, RawFrame, SessionClock, Shared, ARCHIVE_INTERVAL};
 
 const READBACK_RETRY: Duration = Duration::from_millis(1);
 const TARGET_STATUS_INTERVAL: Duration = Duration::from_millis(250);
@@ -181,9 +182,18 @@ fn signature(bgra: &[u8], width: u32, height: u32) -> u64 {
     hash.finish()
 }
 
-struct Encoded {
-    raw: Arc<RawFrame>,
-    frame: Arc<Frame>,
+pub(super) fn cursor_snapshot(frame: &Frame, bounds: (u32, u32)) -> Result<Option<(Vec<u8>, [u32; 2])>, String> {
+    let mut point = POINT::default();
+    // OBS opts into per-monitor DPI awareness before starting its HTTP threads.
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return Ok(None);
+    }
+    let Some((image, cursor_frame)) = cursor::render(frame, [point.x, point.y]) else {
+        return Ok(None);
+    };
+    let _apartment = Apartment::open()?;
+    let (_, _, jpeg) = JpegEncoder::new()?.encode(&image, bounds.0, bounds.1)?;
+    Ok(Some((jpeg, cursor_frame)))
 }
 
 pub(super) fn encode(
@@ -195,7 +205,7 @@ pub(super) fn encode(
 ) -> Result<(), String> {
     let _apartment = Apartment::open()?;
     let encoder = JpegEncoder::new()?;
-    let mut cached: Option<Encoded> = None;
+    let mut cached: Option<Arc<Frame>> = None;
     let mut cadence = Cadence::new(ARCHIVE_INTERVAL);
     let mut last_archived = frame_id;
     let mut connected = true;
@@ -222,11 +232,11 @@ pub(super) fn encode(
         };
 
         let same = cached.as_ref().filter(|previous| Arc::ptr_eq(&previous.raw, &raw));
-        let frame = if let Some(previous) = same.filter(|previous| !archive_due || previous.frame.meta.frame_id > last_archived) {
-            Arc::clone(&previous.frame)
+        let frame = if let Some(previous) = same.filter(|previous| !archive_due || previous.meta.frame_id > last_archived) {
+            Arc::clone(previous)
         } else {
             let (width, height, jpeg, observed) = if let Some(previous) = same {
-                (previous.frame.meta.width, previous.frame.meta.height, Arc::clone(&previous.frame.jpeg), verified)
+                (previous.meta.width, previous.meta.height, Arc::clone(&previous.jpeg), verified)
             } else {
                 match encoder.encode(&raw.image, bounds.0, bounds.1) {
                     Ok((width, height, jpeg)) => (width, height, Arc::new(jpeg), raw.captured),
@@ -252,14 +262,14 @@ pub(super) fn encode(
                     frame_id, elapsed, width, height, client_bbox: raw.client_bbox,
                     captured_at, bytes: jpeg.len(), file: None,
                 },
-                jpeg, epoch: raw.epoch, observed,
+                jpeg, raw, observed,
             })
         };
-        cached = Some(Encoded { raw, frame: Arc::clone(&frame) });
+        cached = Some(Arc::clone(&frame));
         let valid = {
             let mut state = shared.0.lock().unwrap();
             let now = Instant::now();
-            if state.live_raw(now).map_or(true, |raw| raw.epoch != frame.epoch) {
+            if state.live_raw(now).map_or(true, |raw| raw.epoch != frame.raw.epoch) {
                 false
             } else {
                 state.snapshot_requested = false;

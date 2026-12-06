@@ -170,6 +170,7 @@ fn dispatch(shared: Arc<Shared>, operation: &str, record: Value) {
                 }
             }
         } else { None };
+        let generation = shared.lock().input_generation();
         let operation = operation.to_owned();
         let worker = shared.clone();
         let id = request.clone();
@@ -178,11 +179,11 @@ fn dispatch(shared: Arc<Shared>, operation: &str, record: Value) {
         if let Err(error) = thread::Builder::new().name("semantic-ui".into()).spawn(move || {
             window::use_physical_coordinates();
             let result = if let Some(budget) = budget {
-                let result = semantic::run_sequence(&worker, &record, started, budget)
+                let result = semantic::run_sequence(&worker, &record, generation, started, budget)
                     .unwrap_or_else(|error| semantic::sequence_failure(&record, started, error));
                 worker.lock().forget_sequence();
                 Ok(result)
-            } else { semantic::run(&worker, &operation, &record) };
+            } else { semantic::run(&worker, &operation, &record, generation) };
             worker.semantic_running.store(false, Ordering::Release);
             worker.reply(&asynchronous_id, result);
         }) {

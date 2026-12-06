@@ -79,3 +79,36 @@ test('reports invalid manifest names, non-integer schema tokens, and invalid key
   assert.match(report.errors[1].error, /按键不受支持/);
   assert.match(report.errors[2].error, /文件名与标识不匹配/);
 });
+
+test('loads optional Lumine profiles and rejects invalid prompt fields before replacing a preset', async (t) => {
+  const { root, bundled, library } = await setup(t);
+  const base = manifest();
+  await writeFile(join(bundled, 'constructor.json'), JSON.stringify(base));
+  assert.equal((await library.resolve(preset)).profile.lumine_profile, undefined);
+  const source = join(root, 'candidate.json');
+  base.version = '1.1.0';
+  const profile = { language: 'en', game_name: ' Track Day ',
+    control_groups: [{ label: ' Steering ', controls: [' Use arrows '] }],
+    gameplay_tips: [' Read signs '], safety_rules: [' Never reset '],
+  };
+  for (const [invalid, error] of [
+    [null, /lumine_profile 必须是对象/],
+    [{ ...profile, language: 'ja' }, /lumine_profile.language/],
+    [{ ...profile, extra: true }, /未知字段/],
+    [{ ...profile, control_groups: [{ label: 'Driving', controls: [] }] }, /control_groups.controls/],
+    [{ ...profile, gameplay_tips: ['   '] }, /gameplay_tips/],
+    [{ ...profile, safety_rules: 'Never reset' }, /safety_rules/],
+  ]) {
+    base.profiles[0].lumine_profile = invalid;
+    await writeFile(source, JSON.stringify(base));
+    await assert.rejects(library.importFile(source), error);
+    assert.equal((await library.resolve(preset)).extension.version, '1.0.0');
+  }
+  base.profiles[0].lumine_profile = profile;
+  await writeFile(source, JSON.stringify(base));
+  await library.importFile(source);
+  assert.deepEqual((await library.resolve(preset)).profile.lumine_profile, {
+    language: 'en', game_name: 'Track Day', control_groups: [{ label: 'Steering', controls: ['Use arrows'] }],
+    gameplay_tips: ['Read signs'], safety_rules: ['Never reset'],
+  });
+});
