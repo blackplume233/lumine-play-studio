@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
 import type { StudioState, ToastMessage } from './types';
 import { ControlClient, type ActivityEntry, type ControlSnapshot } from './control';
@@ -66,10 +66,16 @@ export function useActivity(): readonly ActivityEntry[] {
 
 export function useMediaUrl(): (raw: string | null | undefined, cacheKey?: number | string) => string {
   const client = useControlClient();
-  return (raw, cacheKey) => client.mediaUrl(raw, cacheKey);
+  return useCallback(
+    (raw: string | null | undefined, cacheKey?: number | string) => client.mediaUrl(raw, cacheKey),
+    [client],
+  );
 }
 
 export function useNotify(): (text: string, tone?: ToastMessage['tone']) => void {
   const client = useControlClient();
-  return (text, tone) => client.notify(text, tone);
+  return useCallback(
+    (text: string, tone: ToastMessage['tone'] = 'neutral') => client.notify(text, tone),
+    [client],
+  );
 }

@@ -417,6 +417,32 @@ test('delegate re-arms the same grant after focus loss and rejects hard takeover
   assert.deepEqual([state.autonomy, state.allow_external, state.owner], ['delegate', true, 'player']);
 });
 
+test('delegate denial names the real cause and only external callers are told about CLI/MCP', async (t) => {
+  const studio = await setup(t);
+  const { call, secret } = studio;
+  const session = await fakeSession(t, studio);
+  const ui = { token: secret };
+  await attach(call);
+
+  const approve = await call('start_motor', { instruction: 'Go' }, ui);
+  assert.equal(approve.body.error.code, 'input_not_authorized');
+  assert.match(approve.body.error.message, /委托托管/);
+  assert.doesNotMatch(approve.body.error.message, /CLI\/MCP/);
+
+  assert.equal((await call('set_autonomy', { mode: 'delegate' }, ui)).status, 200);
+  session.takeOver();
+  const lapsed = await call('start_motor', { instruction: 'Go' }, ui);
+  assert.equal(lapsed.body.error.code, 'input_not_authorized');
+  assert.match(lapsed.body.error.message, /委托授权/);
+  assert.match(lapsed.body.error.message, /玩家按 Ctrl\+F12 接管/);
+  assert.doesNotMatch(lapsed.body.error.message, /CLI\/MCP/);
+
+  assert.equal((await call('set_autonomy', { mode: 'delegate' }, ui)).status, 200);
+  const external = await call('start_motor', { instruction: 'Go' });
+  assert.equal(external.body.error.code, 'input_not_authorized');
+  assert.match(external.body.error.message, /CLI\/MCP/);
+});
+
 test('model_config migrates legacy fields, selects independent API profiles and adopts deployment endpoints', async (t) => {
   const data = await mkdtemp(join(tmpdir(), 'lumine-model-config-'));
   const legacyToken = 'fixture-legacy-private-bearer';

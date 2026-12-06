@@ -51,7 +51,9 @@
 | 条件 | 结果 |
 | --- | --- |
 | `advise` 挡位调用 `execute_subgoal` | HTTP 403，`code: "input_not_authorized"`，`input_sent: false` |
-| CLI/MCP 缺少 `allow_external` 或未授权 `delegate` | HTTP 403，`code: "input_not_authorized"`，`input_sent: false` |
+| UI/Pi 在 `approve` 挡位请求连续执行 | HTTP 403，`code: "input_not_authorized"`，提示切换到「委托托管」；不提示 CLI/MCP 权限 |
+| UI/Pi 在 `delegate` 挡位但当前会话授权缺失、失效或绑定到其他会话 | HTTP 403，`code: "input_not_authorized"`，提示重新授权或切回前台；不提示 CLI/MCP 权限 |
+| CLI/MCP 缺少 `allow_external` 或未授权 `delegate` | HTTP 403，`code: "input_not_authorized"`，`input_sent: false`，提示对应外部权限或委托授权要求 |
 | 非 `'ui'` 调用 `CONTROLLED` 操作（如 `set_autonomy`） | HTTP 403，`code: "input_not_authorized"`，`input_sent: false` |
 | 执行过程中失焦、按 `Ctrl+F12` 或端点切换 | 中止循环、清空 `self.held`，返回 `stop_reason: "focus_lost" \| "revoked"`，`input_sent` 如实反映中断前已发片段 |
 | 模型响应无法解析动作块 | 抛 `parse_error`，零动作发送 |

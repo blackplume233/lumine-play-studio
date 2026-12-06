@@ -63,7 +63,12 @@ export function LogsPane({ onClose }: { onClose: () => void }) {
       const response = await client.rpc<StudioLogsResponse>('get_logs', args, { timeoutMs: 10_000 });
       setLogPath(response?.path ?? '');
       setTotal(typeof response?.total === 'number' ? response.total : 0);
-      setEntries(Array.isArray(response?.entries) ? response.entries : []);
+      const next = Array.isArray(response?.entries) ? response.entries : [];
+      setEntries((previous) => (
+        previous.length === next.length && previous.every((entry, index) => entry.id === next[index]?.id)
+          ? previous
+          : next
+      ));
     } catch (error) {
       if (!silent) notify(error instanceof Error ? error.message : '读取日志失败', 'error');
     } finally {

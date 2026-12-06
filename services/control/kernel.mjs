@@ -379,6 +379,7 @@ export class Kernel extends EventEmitter {
   #latestPending;
   #publishingLatest = false;
   #configuringApi = false;
+  #grantLoss = null;
 
   constructor(root, data) {
     super();
@@ -490,10 +491,12 @@ export class Kernel extends EventEmitter {
           ...(record.sash === undefined ? {} : { sash: record.sash }) });
       } else if (record.type === 'sash') this.#change({ sash: record.sash ?? null });
       else if (record.type === 'grant') {
+        if (['expired', 'revoked'].includes(record.state) && record.reason) this.#grantLoss = record.reason;
         const authority = this.#authority;
         if (authority?.grantId === record.grant_id) {
           if (record.state === 'active') {
             authority.armed = true;
+            this.#grantLoss = null;
             this.#change({ owner: 'agent' });
           } else if (record.state === 'suspended') {
             this.#clearMotor();
@@ -593,6 +596,7 @@ export class Kernel extends EventEmitter {
   }
 
   async stop(reason, { cancelRun = true, owner, keepApproval = false, caller = 'system' } = {}) {
+    if (this.#authority) this.#grantLoss = reason;
     this.#invalidate({ cancelRun, owner, keepApproval });
     let stopped;
     try {
@@ -691,6 +695,7 @@ export class Kernel extends EventEmitter {
       await this.session.request('grant', { session_id: id, grant_id: authority.grantId, mode: 'delegate', duration_ms: 30 * 60_000, caller });
       if (authority !== this.#authority) throw denied('授权请求已取消');
       authority.armed = true;
+      this.#grantLoss = null;
     } catch (error) {
       if (authority === this.#authority) await this.stop('授权失败', { caller, cancelRun: false });
       throw error;
@@ -717,9 +722,23 @@ export class Kernel extends EventEmitter {
     if (this.state.autonomy === 'advise') throw denied('仅建议挡位禁止发送键鼠');
     const authority = this.#authority;
     const trusted = caller === 'ui';
-    if (this.state.autonomy !== 'delegate' || !authority?.armed || authority.session !== this.state.session_id
-        || !(trusted || (EXTERNAL.has(caller) && this.settings.allow_external))) {
-      throw denied('请在可信工作台为当前会话授予委托权限，外部调用还需开启 CLI/MCP 执行权限');
+    const external = EXTERNAL.has(caller);
+    if (this.state.autonomy !== 'delegate') {
+      throw denied(trusted
+        ? '当前是「审批执行」挡位，连续或无人值守执行需要在工作台切换到「委托托管」'
+        : '外部调用需要先在工作台切换到「委托托管」，并开启 CLI/MCP 执行权限');
+    }
+    if (!authority) {
+      throw denied(`当前会话没有生效的委托授权${this.#grantLoss ? `（${this.#grantLoss}）` : ''}：请在工作台点击「委托托管」，并在 30 秒内把游戏切回前台`);
+    }
+    if (authority.session !== this.state.session_id) {
+      throw denied('委托授权属于上一个游戏会话，请为当前会话重新点击「委托托管」');
+    }
+    if (!authority.armed) {
+      throw denied('委托授权正在等待游戏回到前台（30 秒内有效），请把游戏窗口切回前台');
+    }
+    if (!(trusted || (external && this.settings.allow_external))) {
+      throw denied(external ? 'CLI/MCP 外部调用还需在工作台开启「外部执行」权限' : '当前调用方没有发送键鼠的权限');
     }
     return authority;
   }
