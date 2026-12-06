@@ -5,6 +5,16 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 
+export function nativeBinary(root, name, override) {
+  const executable = `${name}.exe`;
+  return process.env[override] || [
+    join(root, 'runtime', executable),
+    join(root, executable),
+    join(root, 'app', 'src-tauri', 'target', 'release', executable),
+    join(root, 'app', 'src-tauri', 'target', 'debug', executable),
+  ].find(existsSync) || executable;
+}
+
 export class Worker extends EventEmitter {
   #child;
   #pending = new Map();

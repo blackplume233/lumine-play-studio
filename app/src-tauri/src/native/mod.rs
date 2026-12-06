@@ -1,5 +1,7 @@
 pub mod capture;
 pub mod input;
+#[path = "capture/obs.rs"]
+pub mod obs_capture;
 
 #[cfg(windows)]
 pub fn enable_dpi_awareness() {

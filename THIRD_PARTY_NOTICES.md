@@ -28,6 +28,8 @@ The frontend layout, interaction primitives, and visual language in `preview/ind
 - **uiarc** — Mission Stepper, Thinking Disclosure, and Tool Call Trace UI patterns.
 - **apple-design-skill** ([https://github.com/dickwu/apple-design-skill](https://github.com/dickwu/apple-design-skill)) — Apple HIG × Liquid Glass token, geometry, and surface hierarchy conventions.
 
+- **OBS Studio** ([obsproject/obs-studio](https://github.com/obsproject/obs-studio), GPL-2.0-or-later). Architecture reference for the separation of Windows window/display capture, GPU processing and preview/recording. The capture path in this repository is independently implemented in Rust with Windows APIs and contains no OBS Studio source, assets, or linked binaries.
+
 ---
 
 ## 3. Core Runtime, Library & Packaging Dependencies
