@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import {
   useConnection,
@@ -11,7 +11,7 @@ import {
 import { useTheme, readNumber, storeNumber } from './lib/theme';
 import { normalizeReplay, normalizeTimeline } from './lib/normalize';
 import type { DockSide, LayoutMode, Replay, TimelineItem } from './lib/types';
-import { isTauri, overlayFocus, setWindowMode } from './lib/native';
+import { isTauri, listenOverlayFocus, overlayFocus, setWindowMode } from './lib/native';
 import { Icon } from './lib/icons';
 import { TopBar } from './components/TopBar';
 import { MissionPanel } from './components/MissionPanel';
@@ -56,7 +56,6 @@ export function App() {
   const { theme, toggle } = useTheme();
   const target = useStudioState((state) => state.target);
   const currentSession = useStudioState((state) => state.session_id);
-  const approval = useStudioState((state) => state.approval);
   const liveTimeline = useStudioState((state) => state.timeline);
   const preview = useStudioState((state) => state.preview);
 
@@ -77,9 +76,7 @@ export function App() {
   const [leftWidth, setLeftWidth] = useState(() => readNumber('lumine.leftWidth', 422));
   const shell = useRef<HTMLElement>(null);
   const leftDivider = useRef<HTMLDivElement>(null);
-  const focusTimer = useRef<number | null>(null);
-  const interactingRef = useRef(false);
-  const priorApproval = useRef(approval);
+  const focusPending = useRef(false);
 
   const replayTimeline = useMemo(
     () => (replay ? normalizeTimeline([...replay.events, ...replay.decisions]) : []),
@@ -99,10 +96,13 @@ export function App() {
     document.body.classList.toggle('tauri', isTauri());
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.body.dataset.layout = layout === 'studio' ? 'studio' : 'overlay';
     document.body.dataset.dock = side;
     document.body.dataset.pill = String(layout === 'pill');
+  }, [layout, side]);
+
+  useEffect(() => {
     try {
       localStorage.setItem('lumine.layout', layout);
       localStorage.setItem('lumine.dockSide', side);
@@ -111,72 +111,65 @@ export function App() {
     }
   }, [layout, side]);
 
+  const targetHwnd = target?.hwnd;
   useEffect(() => {
-    if (layout === 'studio') {
-      interactingRef.current = false;
-      setInteracting(false);
+    if (!isTauri()) return;
+    void setWindowMode(layout, side, targetHwnd).catch((error: unknown) => {
+      client.notify(error instanceof Error ? error.message : '切换原生窗口形态失败', 'error');
+    });
+  }, [client, layout, side, targetHwnd]);
+
+  useEffect(() => {
+    if (!isTauri()) {
+      const blur = () => setInteracting(false);
+      window.addEventListener('blur', blur);
+      return () => window.removeEventListener('blur', blur);
     }
-  }, [layout]);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listenOverlayFocus(setInteracting).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch((error: unknown) => {
+      if (!disposed) client.notify(error instanceof Error ? error.message : '无法监听浮窗焦点', 'error');
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [client]);
 
   const handleLayout = (next: LayoutMode) => {
     if (next === layout) return;
     setLayout(next);
+    if (next !== 'overlay') setInteracting(false);
     if (next !== 'studio') {
       setPane('chat');
       setLogsOpen(false);
     }
-    if (isTauri()) {
-      void setWindowMode(next, side, target?.hwnd).catch((error: unknown) => {
-        notify(error instanceof Error ? error.message : '切换原生窗口形态失败', 'error');
-      });
-    }
   };
 
-  const changeSide = () => {
-    const next: DockSide = side === 'left' ? 'right' : 'left';
-    setSide(next);
-    if (layout !== 'studio' && isTauri()) {
-      void setWindowMode(layout, next, target?.hwnd).catch((error: unknown) => {
-        notify(error instanceof Error ? error.message : '贴靠方向切换失败', 'error');
-      });
-    }
-  };
+  const changeSide = () => setSide((current) => current === 'left' ? 'right' : 'left');
 
-  const handlePanelFocus = (active: boolean) => {
-    if (layout === 'studio') return;
-    if (active) {
-      if (focusTimer.current !== null) {
-        window.clearTimeout(focusTimer.current);
-        focusTimer.current = null;
-      }
-      if (interactingRef.current) return;
-      interactingRef.current = true;
+  const engageOverlay = (element: EventTarget) => {
+    if (layout !== 'overlay' || interacting || focusPending.current || !(element instanceof Element)) return;
+    if (!element.closest('textarea:enabled, input:enabled, select:enabled, [contenteditable="true"], .approval-card button:enabled')) return;
+    if (!isTauri()) {
       setInteracting(true);
-      if (isTauri()) {
-        void overlayFocus(true).catch(() => undefined);
-        void client.rpc('focus_pause', {}, { timeoutMs: 10_000 }).catch(() => undefined);
-      }
       return;
     }
-    if (focusTimer.current !== null) window.clearTimeout(focusTimer.current);
-    focusTimer.current = window.setTimeout(() => {
-      focusTimer.current = null;
-      const panel = document.getElementById('left-panel');
-      if (panel?.contains(document.activeElement)) return;
-      interactingRef.current = false;
-      setInteracting(false);
-      if (isTauri()) void overlayFocus(false).catch(() => undefined);
-    }, 120);
+    focusPending.current = true;
+    void overlayFocus(true).catch((error: unknown) => {
+      notify(error instanceof Error ? error.message : '浮窗无法获取焦点', 'error');
+    }).finally(() => { focusPending.current = false; });
   };
 
-  useEffect(() => {
-    if (priorApproval.current && !approval && layout !== 'studio') {
-      interactingRef.current = false;
-      setInteracting(false);
-      if (isTauri()) void overlayFocus(false).catch(() => undefined);
-    }
-    priorApproval.current = approval;
-  }, [approval, layout]);
+  const releaseOverlay = () => {
+    if (!isTauri()) setInteracting(false);
+    else void overlayFocus(false).catch((error: unknown) => {
+      notify(error instanceof Error ? error.message : '无法交还游戏焦点', 'error');
+    });
+  };
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -281,7 +274,6 @@ export function App() {
         draft={draft}
         onDraft={setDraft}
         onEvidence={openLiveEvidence}
-        onFocusChange={handlePanelFocus}
       />
     ) : pane === 'library' ? (
       <LibraryPane onOpenChat={() => { goLive(); setPane('chat'); }} onReplay={openLibraryReplay} />
@@ -314,7 +306,6 @@ export function App() {
         logsOpen={logsOpen}
         onToggleLogs={() => setLogsOpen((open) => !open)}
       />
-      {layout !== 'studio' ? <div className="overlay-backdrop" aria-hidden="true" /> : null}
       {layout === 'pill' ? <EdgePill onExpand={() => handleLayout('overlay')} onStudio={() => handleLayout('studio')} /> : null}
 
       <main
@@ -355,8 +346,13 @@ export function App() {
           id="left-panel"
           role={layout === 'studio' ? 'tabpanel' : undefined}
           aria-labelledby={layout === 'studio' ? `tab-${pane}` : undefined}
-          onFocusCapture={() => handlePanelFocus(true)}
-          onBlurCapture={() => handlePanelFocus(false)}
+          onPointerDownCapture={(event) => { if (event.button === 0) engageOverlay(event.target); }}
+          onFocusCapture={(event) => engageOverlay(event.target)}
+          onKeyDown={(event) => {
+            if (layout !== 'overlay' || !interacting || event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            releaseOverlay();
+          }}
         >
           {layout !== 'studio' ? (
             <OverlayHeader
@@ -365,6 +361,7 @@ export function App() {
               onCollapse={() => handleLayout('pill')}
               onStudio={() => handleLayout('studio')}
               interacting={interacting}
+              onReturnFocus={releaseOverlay}
             />
           ) : null}
           {banner}
@@ -395,6 +392,7 @@ export function App() {
         />
 
         <Workspace
+          visible={layout === 'studio' && pane === 'chat'}
           onOpenLibrary={() => setPane('library')}
           onEvidence={openEvidence}
           selected={selected}

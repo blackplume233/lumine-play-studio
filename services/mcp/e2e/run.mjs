@@ -21,6 +21,8 @@ const EXPECTED_TOOLS = [
   "test_single_frame", "observe_game", "execute_subgoal", "stop_execution",
   "request_handoff", "delegate_goal", "get_goal_status", "abort_goal",
   "list_sessions", "get_decision_evidence", "session_replay", "get_logs",
+  "diag_snapshot", "get_game_context", "start_motor", "update_goal", "pause_motor", "stop_motor",
+  "ui_click", "ui_type_text", "ui_tap_key", "ui_scroll",
 ];
 
 const progress = [];
@@ -52,7 +54,7 @@ function rawPost(url, origin) {
 async function verifyTools(client, label) {
   const { tools } = await client.listTools();
   const names = tools.map((tool) => tool.name).sort();
-  assert.equal(names.length, 25, `${label} 工具数量`);
+  assert.equal(names.length, EXPECTED_TOOLS.length, `${label} 工具数量`);
   assert.deepEqual(names, [...EXPECTED_TOOLS].sort(), `${label} 工具清单`);
   pass(`${label} tools/list`, `${names.length} 个工具`);
 

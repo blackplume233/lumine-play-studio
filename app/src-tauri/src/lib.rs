@@ -9,6 +9,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{Manager, RunEvent, WindowEvent};
 
+async fn on_window_thread<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    action: impl FnOnce(tauri::AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let handle = app.clone();
+    let (reply, mut result) = tauri::async_runtime::channel(1);
+    app.run_on_main_thread(move || {
+        let _ = reply.try_send(action(handle));
+    }).map_err(|error| error.to_string())?;
+    result.recv().await.ok_or_else(|| "原生窗口未响应".to_string())?
+}
+
 /// Trusted bootstrap for the webview: returns the loopback URL and the external
 /// read token used for `/events` and `/media`. The private UI bearer never
 /// leaves Rust.
@@ -44,23 +56,39 @@ async fn set_window_mode(
     target_hwnd: Option<i64>,
 ) -> Result<overlay::WindowModeReply, String> {
     let parsed = overlay::WindowMode::parse(&mode)?;
-    if parsed == overlay::WindowMode::Studio && overlay::current_mode(&app) != parsed {
-        let control = app.state::<Arc<control::ControlState>>().inner().clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || control.focus_pause()).await;
+    let foreground = overlay::foreground_window();
+    let control = (parsed == overlay::WindowMode::Studio && overlay::current_mode(&app) != parsed)
+        .then(|| app.state::<Arc<control::ControlState>>().inner().clone());
+    if let Some(control) = &control {
+        let control = control.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || control.focus_transition(true)).await;
     }
-    overlay::set_mode(&app, parsed, side.as_deref(), target_hwnd)
+    let result = on_window_thread(&app, move |app| overlay::set_mode(&app, parsed, side.as_deref(), target_hwnd, foreground)).await;
+    if let Some(control) = control {
+        let _ = tauri::async_runtime::spawn_blocking(move || control.focus_transition(false)).await;
+    }
+    result
 }
 
-/// Interactive overlay focus is only granted after the executor pauses, then
-/// leaving it restores the bound game window when identity/bounds still match.
+/// Pause executor input before taking focus. Explicit release hands foreground
+/// back only while Studio owns it, so a later OS focus switch takes precedence.
 #[tauri::command]
 async fn overlay_focus(app: tauri::AppHandle, active: bool) -> Result<(), String> {
-    if active {
-        let control = app.state::<Arc<control::ControlState>>().inner().clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || control.focus_pause()).await;
-    }
-    overlay::set_interactive(&app, active)
+    if !active { return on_window_thread(&app, move |app| overlay::set_interactive(&app, None)).await; }
+    let Some(foreground) = overlay::focus_request(&app)? else { return Ok(()); };
+    let control = app.state::<Arc<control::ControlState>>().inner().clone();
+    let entering = control.clone();
+    let paused = tauri::async_runtime::spawn_blocking(move || entering.focus_transition(true)).await;
+    let result = match paused {
+        Ok(true) => on_window_thread(&app, move |app| overlay::set_interactive(&app, Some(foreground))).await,
+        Ok(false) => Err("无法暂停游戏键鼠，浮窗未获取焦点".into()),
+        Err(error) => Err(error.to_string()),
+    };
+    let _ = tauri::async_runtime::spawn_blocking(move || control.focus_transition(false)).await;
+    result
 }
+
+pub use control::run_headless;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -83,7 +111,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::Focused(false) = event {
+            if window.label() == "main" && matches!(event, WindowEvent::Focused(false)) {
                 overlay::on_blur(window);
             }
         })
@@ -99,7 +127,7 @@ pub fn run() {
             if let RunEvent::Exit = event {
                 overlay::restore_on_exit(app);
                 if let Some(control) = app.try_state::<Arc<control::ControlState>>() {
-                    control.inner().clone().shutdown(Duration::from_secs(8));
+                    control.inner().clone().shutdown(Duration::from_secs(32));
                 }
             }
         });

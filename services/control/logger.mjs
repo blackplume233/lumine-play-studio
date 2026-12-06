@@ -6,7 +6,7 @@ import { redact } from './ag-ui.mjs';
 const MAX_BYTES = 4 * 1024 * 1024;
 const RING_LIMIT = 500;
 const VALID_LEVELS = new Set(['info', 'warn', 'error']);
-const VALID_SOURCES = new Set(['control', 'model', 'tunnel', 'planner', 'session', 'rpc']);
+const VALID_SOURCES = new Set(['control', 'model', 'tunnel', 'planner', 'session', 'rpc', 'obs']);
 
 export class StudioLogger {
   #entries = [];

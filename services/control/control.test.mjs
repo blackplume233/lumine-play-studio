@@ -49,14 +49,23 @@ async function fakeSession(t, { data, service }) {
     worldEpoch: 7,
     inflight: false,
     semanticFailure: undefined,
+    semanticResult: undefined,
+    observeFailure: undefined,
+    observeResult: undefined,
     startBarrier: undefined,
     event(event, fields = {}) {
       session.emit('record', { type: 'game_event', session_id: sessionId, event,
         world_epoch: fixture.worldEpoch, interaction_mode: 'ui_cursor_free', ...fields });
     },
-    frame(file, frame_id) { session.emit('record', { type: 'frame', session_id: sessionId, file, frame_id }); },
-    async focus() { fixture.focused = true; },
-    loseFocus() { fixture.focused = false; update('suspended', '游戏窗口失去前台焦点'); },
+    frame(file, frame_id) { session.emit('obs', { session_id: sessionId, latest: { file, frame_id } }); },
+    async focus() {
+      fixture.focused = true;
+      if (grant?.state === 'pending' || grant?.state === 'suspended') update('active');
+    },
+    loseFocus() {
+      fixture.focused = false;
+      if (grant?.state === 'active') update('suspended', '游戏窗口失去前台焦点');
+    },
     takeOver() { update('revoked', '玩家按 Ctrl+F12 接管'); },
   };
   function update(state, reason) {
@@ -71,26 +80,28 @@ async function fakeSession(t, { data, service }) {
       case 'library': return { extensions: [{ extension_id: preset.extension_id, profiles: [{ ...preset, label: 'Test game', controls: 'W', scenario: 'Hall' }] }] };
       case 'attach': return { session_id: sessionId, target };
       case 'grant':
-        if (args.resume_grant_id) assert.deepEqual([grant.id, grant.state], [args.resume_grant_id, 'suspended']);
-        grant = { id: args.resume_grant_id ?? args.grant_id, mode: args.mode };
+        grant = { id: args.grant_id, mode: args.mode };
         update(fixture.focused ? 'active' : 'pending');
         return { grant_id: grant.id };
-      case 'status': return {
-        session_id: sessionId, focused: fixture.focused, grant,
-        granted: grant?.state === 'active', grant_pending: grant?.state === 'pending',
-        inflight: fixture.inflight,
-        suspended_grant_id: grant?.state === 'suspended' ? grant.id : null,
-      };
+      case 'status':
+        fixture.onStatus?.();
+        return {
+          session_id: sessionId, focused: fixture.focused, grant,
+          granted: grant?.state === 'active', grant_pending: grant?.state === 'pending',
+          inflight: fixture.inflight,
+          suspended_grant_id: grant?.state === 'suspended' ? grant.id : null,
+        };
       case 'focus':
         await fixture.focus();
-        if (fixture.focused && grant?.state === 'pending') update('active');
         return { focused: fixture.focused };
       case 'stop':
         motor = undefined;
         update('revoked', args.reason);
         return { released: true };
       case 'finish': return { finished: true };
-      case 'observe': return { file: afterFrame, frame_id: 3, image: afterImage };
+      case 'observe':
+        if (fixture.observeFailure) throw fixture.observeFailure;
+        return fixture.observeResult ?? { file: afterFrame, frame_id: 3, image: afterImage };
       case 'replay': return fixture.replay;
       case 'get_game_context': return { session_id: sessionId, static: {}, capabilities: {},
         runtime: { world_epoch: fixture.worldEpoch }, motor: motor ? { state: 'running', request_id: motor } : { state: 'stopped' } };
@@ -101,6 +112,8 @@ async function fakeSession(t, { data, service }) {
       case 'ui_click':
       case 'ui_type_text':
       case 'ui_tap_key':
+      case 'ui_hold_keys':
+      case 'ui_sequence':
       case 'ui_scroll': {
         assert.equal(args.session_id, sessionId);
         assert.equal(args.grant_id, grant?.id);
@@ -108,7 +121,8 @@ async function fakeSession(t, { data, service }) {
         if (args.expected_epoch !== undefined && args.expected_epoch !== fixture.worldEpoch) {
           return { code: 'stale_world_epoch', error: 'world changed', input_sent: false };
         }
-        if (op.startsWith('ui_')) return fixture.semanticFailure ?? { input_sent: true };
+        if (op === 'ui_sequence' && fixture.sequence) return fixture.sequence(args);
+        if (op.startsWith('ui_')) return fixture.semanticFailure ?? fixture.semanticResult ?? { input_sent: true };
         assert.equal(grant.mode, 'delegate');
         if (op === 'start_motor') {
           motor = args.motor_id;
@@ -119,6 +133,7 @@ async function fakeSession(t, { data, service }) {
         if (op === 'stop_motor') motor = undefined;
         return { input_sent: false };
       }
+      case 'cancel_ui_sequence': return fixture.cancelSequence?.(args) ?? { released: true };
       case 'set_endpoint': return { endpoint: args.endpoint };
       case 'tunnel_start': return { state: 'running', endpoint: 'http://127.0.0.1:8086' };
       case 'model_start': return { state: 'running', endpoint: 'http://127.0.0.1:8087' };
@@ -165,27 +180,109 @@ async function attach(call) {
   assert.equal((await call('attach_window', { ...preset, hwnd: target.hwnd })).status, 200);
 }
 
-test('external callers cannot forge a player grant, even using the UI source label', async (t) => {
+test('operator RPCs require a local token and a source label cannot impersonate desktop', async (t) => {
   const { data, secret, service, call } = await setup(t);
-  for (const [operation, args] of [
-    ['set_autonomy', { mode: 'delegate', allow_external: true }],
-    ['set_external_access', { allow_external: true }],
-    ['delegate_goal', { text: 'test' }],
-    ['resolve_approval', { id: 'forged', approved: true }],
-    ['execute_subgoal', { instruction: 'test', granted: true, caller: 'ui' }],
-  ]) {
-    const result = await call(operation, args, { caller: 'ui' });
-    assert.equal(result.status, 403);
-    assert.equal(result.body.error.code, 'input_not_authorized');
-    assert.equal(result.body.error.input_sent, false);
+  for (const operation of ['set_autonomy', 'set_external_access', 'resolve_approval', 'focus_pause', 'resume',
+    'planner_config', 'finish_session', 'clear_logs']) {
+    const { status, body } = await call(operation, {}, { token: 'invalid-local-token', caller: 'ui' });
+    assert.equal(status, 401);
+    assert.deepEqual([body.error.code, body.error.input_sent], ['unauthenticated', false]);
   }
   const locked = JSON.parse(await readFile(join(data, 'runtime.json')));
   assert.equal(locked.url, service.info.url);
   assert.notEqual(locked.token, secret);
   assert.equal((await call('state', {}, { token: secret, origin: 'http://127.0.0.1:1420' })).status, 401);
+  assert.equal((await call('set_autonomy', { mode: 'advise' }, { caller: 'ui' })).status, 200);
+  assertDenied(await call('execute_subgoal', { instruction: 'test', granted: true, caller: 'ui' }, { caller: 'ui' }));
   const audit = (await readFile(join(data, 'control-audit.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
-  assert.deepEqual(audit.map(({ caller, status }) => ({ caller, status })),
-    Array(5).fill({ caller: 'cli', status: 'input_not_authorized' }));
+  assert.deepEqual(audit.map(({ operation, caller, status }) => ({ operation, caller, status })), [
+    { operation: 'set_autonomy', caller: 'cli', status: 'ok' },
+    { operation: 'execute_subgoal', caller: 'cli', status: 'input_not_authorized' },
+  ]);
+});
+
+test('CLI and MCP configure, approve once, pause, re-grant and detach the same session', async (t) => {
+  const studio = await setup(t);
+  const { call, data, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const mcp = { caller: 'mcp' };
+  await attach(call);
+  const config = { slow: { provider: 'openai', model: 'reasoner', thinking_level: 'high' }, fast: { provider: 'openai', model: 'vision' } };
+  const saved = await call('planner_config', config, mcp);
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.body.result.slow, config.slow);
+  assert.equal((await call('planner_config')).body.result.fast.thinking_level, 'off');
+  assert.equal((await call('planner_config', { thinking_level: 'turbo' })).body.error.code, 'invalid_argument');
+  assert.equal((await call('set_external_access', { allow_external: true })).body.result.allow_external, true);
+  assert.equal((await call('set_autonomy', { mode: 'approve' }, mcp)).status, 200);
+  assert.equal((await call('delegate_goal', { text: 'Advance once' })).status, 200);
+  await pi.prompted;
+  const pending = pi.tool('ui_tap_key', { key: 'enter' });
+  const { approval } = (await call('state')).body.result;
+  assert.equal((await call('resolve_approval', { id: 'forged', approved: true })).body.error.code, 'stale_approval');
+  assert.equal((await call('resolve_approval', { id: approval.id, approved: true }, mcp)).body.result.approved, true);
+  assert.equal((await pending).result.input_sent, true);
+  assert.equal((await call('resolve_approval', { id: approval.id, approved: true })).body.error.code, 'stale_approval');
+  pi.finish({});
+  assert.equal((await call('focus_pause')).body.result.released, true);
+  assert.equal((await call('resume', {}, mcp)).body.result.autonomy, 'delegate');
+  assert.equal((await call('finish_session', { session_id: 'c'.repeat(32) })).body.error.code, 'stale_session');
+  assert.equal((await call('finish_session', { session_id: sessionId })).body.result.finished, true);
+  assert.equal((await call('state')).body.result.session_id, null);
+  assert.equal(session.requests.filter(({ op, mode }) => op === 'grant' && mode === 'once').length, 1);
+  const audit = (await readFile(join(data, 'control-audit.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  for (const [operation, caller] of [['planner_config', 'mcp'], ['set_external_access', 'cli'], ['set_autonomy', 'mcp'],
+    ['resolve_approval', 'mcp'], ['focus_pause', 'cli'], ['resume', 'mcp'], ['finish_session', 'cli']]) {
+    assert(audit.some((item) => item.operation === operation && item.caller === caller && item.status === 'ok'), operation);
+  }
+});
+
+test('registered sequences cancel only their native request and retain partial input receipts', async (t) => {
+  const studio = await setup(t);
+  const { call } = studio;
+  const session = await fakeSession(t, studio);
+  const { promise: receipt, resolve: finish } = Promise.withResolvers();
+  const { promise: admitted, resolve: start } = Promise.withResolvers();
+  session.sequence = (args) => { start(args); return receipt; };
+  session.cancelSequence = (args) => {
+    finish({ input_sent: true, released: true, code: 'cancelled', error: 'cancelled', steps_executed: 1, stop_reason: 'cancelled' });
+    return { released: true, sequence_id: args.sequence_id };
+  };
+  await attach(call);
+  const steps = [{ type: 'tap', key: 'enter' }, { type: 'wait', duration_ms: 1000 }];
+  assertDenied(await call('ui_sequence', { steps, expected_epoch: 7 }));
+  await call('set_autonomy', { mode: 'delegate', allow_external: true });
+  assert.equal((await call('ui_sequence', { steps, expected_epoch: 6 })).body.error.code, 'stale_world_epoch');
+  assert.equal((await call('ui_sequence', { steps, expected_epoch: 7, max_duration_ms: 200 })).body.error.code, 'invalid_argument');
+  const running = (await call('ui_sequence', { steps, expected_epoch: 7, background: true })).body.result;
+  const native = await admitted;
+  assert.deepEqual(native.steps, steps);
+  assert.equal(native.sequence_id, running.task_id);
+  assert.equal(running.input_sent, false);
+  const cancelled = (await call('cancel_task', { task_id: running.task_id })).body.result;
+  assert.deepEqual([cancelled.status, cancelled.result.input_sent, cancelled.result.released, cancelled.result.steps_executed],
+    ['cancelled', true, true, 1]);
+  const nativeCancel = session.requests.find(({ op }) => op === 'cancel_ui_sequence');
+  assert.equal(nativeCancel.sequence_id, running.task_id);
+});
+
+test('wait and observe returns on a world transition without waiting for the timer budget', { timeout: 2500 }, async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  await attach(call);
+  const { goal_id } = (await call('delegate_goal', { text: 'Wait for the door' }, { token: secret })).body.result;
+  await pi.prompted;
+  const pending = pi.tool('wait_and_observe', { seconds: 15, stop_on_state_change: false });
+  const watchers = await call('list_tasks', { goal_id, active: true });
+  assert.equal(watchers.body.result[0].type, 'watcher');
+  session.event('ui_mode_entered', { world_epoch: ++session.worldEpoch });
+  const { result } = await pending;
+  assert.equal(result.wakeup.trigger, 'world_epoch');
+  assert.equal(result.frame_id, 3);
+  pi.finish({});
 });
 
 test('runtime sends live AG-UI state and applies advise even to the trusted endpoint', async (t) => {
@@ -219,6 +316,83 @@ test('media ranges are authenticated and constrained to the resolved session dir
   assert.deepEqual(frame.body.result, { mimeType: 'image/jpeg', blob: 'anBlZw==', url: `/media/${sessionId}/frames/00000012.jpg` });
   const invalid = await call('session_frame', { session_id: sessionId, frame_id: '../../recording.mp4' });
   assert.equal(invalid.body.ok, false);
+});
+
+test('observe_game reports unavailable evidence as HTTP 503 and a successful frame age', async (t) => {
+  const studio = await setup(t);
+  const { call } = studio;
+  const session = await fakeSession(t, studio);
+  await attach(call);
+  session.observeFailure = Object.assign(
+    new Error('当前会话尚未产出可取证帧；采集错误：目标窗口失去可见性；请确认游戏窗口未最小化且仍在渲染'),
+    { code: 'observation_unavailable', status: 503 },
+  );
+  const failed = await call('observe_game', {});
+  assert.deepEqual([failed.status, failed.body.error.code, failed.body.error.input_sent],
+    [503, 'observation_unavailable', false]);
+  assert.match(failed.body.error.message, /未最小化/);
+  assert.match(failed.body.error.message, /失去可见性/);
+  assert.equal(session.requests.filter(({ op }) => /^(?:ui_|start_motor|update_goal|pause_motor|stop_motor|execute)$/.test(op)).length, 0);
+
+  session.observeFailure = undefined;
+  session.observeResult = { file: afterFrame, frame_id: 3, image: afterImage,
+    captured_at: Date.now() / 1000, frame_age_ms: 48, title: target.title };
+  const observed = await call('observe_game', {});
+  assert.equal(observed.status, 200);
+  assert.equal(observed.body.result.frame_id, 3);
+  assert.equal(observed.body.result.frame_age_ms, 48);
+  assert.equal(observed.body.result.url, `/media/${sessionId}/${afterFrame}`);
+  assert.equal(observed.body.result.title, target.title);
+  const preview = (await call('state')).body.result.preview;
+  assert.equal(preview.frame_id, 3);
+  assert.equal(preview.captured_at > 0, true);
+  assert.equal(Number.isFinite(preview.age_ms), true);
+});
+
+test('Pi latest state follows observation loss and recovery without publishing every frame', async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  await attach(call);
+  await call('delegate_goal', { text: 'Watch the room' }, { token: secret });
+  await pi.prompted;
+  const updates = [];
+  pi.planner.on('latest_state', ({ context }) => updates.push(context));
+  const emit = (fields) => service.kernel.session.emit('obs', {
+    session_id: sessionId, state: 'running', status_at: Date.now(), ...fields,
+  });
+  const next = () => once(pi.planner, 'latest_state');
+  const frame = (frame_id, file, offset) => ({
+    file, frame_id, elapsed: frame_id / 10, width: 40, height: 30, captured_at: Date.now() / 1000 + offset,
+  });
+
+  let waiting = next();
+  emit({ capture_backend: 'wgc', fps: 20, preview_fps: 20, frame_hash_changed: true,
+    latest: frame(10, firstFrame, 0) });
+  await waiting;
+  assert.equal(updates.at(-1).preview.frame_id, 10);
+  const settled = updates.length;
+  emit({ capture_backend: 'wgc', fps: 20, preview_fps: 20, frame_hash_changed: true,
+    latest: frame(11, afterFrame, 0.2) });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(updates.length, settled);
+
+  waiting = next();
+  emit({ capture_backend: 'wgc', fps: 0, preview_fps: 0, frame_age_ms: null, latest: null,
+    last_error: '目标窗口失去可见性' });
+  await waiting;
+  assert.equal(updates.at(-1).preview, null);
+  assert.match(updates.at(-1).capture.last_error, /失去可见性/);
+  assert.equal(updates.at(-1).capture.last_frame.frame_id, 11);
+
+  waiting = next();
+  emit({ capture_backend: 'wgc', fps: 20, preview_fps: 20,
+    latest: frame(12, afterFrame, 0.4) });
+  await waiting;
+  assert.equal(updates.at(-1).preview.frame_id, 12);
+  assert.equal(updates.length, 3);
+  pi.finish({});
 });
 
 test('AG-UI preserves reasoning, separate tool results and redaction in one run', () => {
@@ -316,8 +490,8 @@ test('remote GPU endpoints, SSH tunnel validation, SSRF guards, and private api_
   assert.equal(badSsh.status, 400);
 });
 
-test('dedicated studio.log persists redacted entries, supports filtering, and restricts clear_logs to UI', async (t) => {
-  const { call, data, secret } = await setup(t);
+test('dedicated studio.log persists redacted entries and an authenticated CLI clears it', async (t) => {
+  const { call, data } = await setup(t);
   await call('model_config', {
     backend: 'remote',
     endpoint: 'https://logs-test.example.com',
@@ -339,12 +513,9 @@ test('dedicated studio.log persists redacted entries, supports filtering, and re
   assert.ok(errorsOnly.body.result.entries.some((item) => item.message.includes('model_config 失败')));
 
   const cliClear = await call('clear_logs', {}, { caller: 'cli' });
-  assert.equal(cliClear.status, 403);
-  assert.equal(cliClear.body.error.code, 'input_not_authorized');
-
-  const uiClear = await call('clear_logs', {}, { token: secret, caller: 'ui' });
-  assert.equal(uiClear.status, 200);
-  assert.equal(uiClear.body.result.cleared, true);
+  assert.equal(cliClear.status, 200);
+  assert.equal(cliClear.body.result.cleared, true);
+  assert.match(await readFile(join(data, 'control-audit.jsonl'), 'utf8'), /"caller":"cli","operation":"clear_logs","status":"ok"/);
   const afterClear = await call('get_logs', { limit: 10 });
   assert.equal(afterClear.body.result.entries.length, 1);
   assert.match(afterClear.body.result.entries[0].message, /已清空工作台日志文件/);
@@ -357,7 +528,9 @@ test('external access and autonomy persist independently through pause, stop and
   assert.equal((await call('set_external_access', { allow_external: true }, ui)).body.result.allow_external, true);
   for (const mode of ['advise', 'approve']) {
     assert.equal((await call('set_autonomy', { mode }, ui)).body.result.allow_external, true);
-    assertDenied(await call('delegate_goal', { text: 'denied without delegate' }, { caller: 'mcp' }));
+    const goal = await call('delegate_goal', { text: 'No attached game' }, { caller: 'mcp' });
+    if (mode === 'advise') assertDenied(goal);
+    else assert.deepEqual([goal.status, goal.body.error.code], [409, 'no_session']);
     assertDenied(await call('execute_subgoal', { instruction: 'denied without delegate' }));
   }
   assert.equal((await call('focus_pause', {}, ui)).status, 200);
@@ -371,7 +544,7 @@ test('external access and autonomy persist independently through pause, stop and
   } finally { await restarted.close(); }
 });
 
-test('delegate re-arms the same grant after focus loss and rejects hard takeover, rebind and disabled access', async (t) => {
+test('delegate uses the same grant after focus loss and rejects hard takeover, rebind and disabled access', async (t) => {
   const studio = await setup(t);
   const { call, secret } = studio;
   const session = await fakeSession(t, studio);
@@ -388,7 +561,8 @@ test('delegate re-arms the same grant after focus loss and rejects hard takeover
   assert.deepEqual([(await call('state')).body.result.owner, (await call('state')).body.result.allow_external], ['player', true]);
   const executed = await execute();
   assert.equal(executed.body.result.after_frame_url, `/media/${sessionId}/${afterFrame}`);
-  assert.deepEqual(session.requests.filter((item) => item.op === 'grant').at(-1).resume_grant_id, original);
+  assert.deepEqual(session.requests.filter((item) => item.op === 'grant').map((item) => item.grant_id), [original]);
+  assert.equal(session.requests.find((item) => item.op === 'execute').grant_id, original);
   assert.deepEqual(session.requests.find((item) => item.op === 'execute').max_seconds, 1.5);
   assert.equal((await call('execute_subgoal', { instruction: 'Advance', max_steps: 41 })).status, 400);
 
@@ -415,6 +589,83 @@ test('delegate re-arms the same grant after focus loss and rejects hard takeover
   assertDenied(await execute());
   const state = (await call('state')).body.result;
   assert.deepEqual([state.autonomy, state.allow_external, state.owner], ['delegate', true, 'player']);
+});
+
+test('delegate survives an event subscription closing and a foreground request timing out', async (t) => {
+  const studio = await setup(t);
+  const { call, service } = studio;
+  const session = await fakeSession(t, studio);
+  await attach(call);
+  session.loseFocus();
+  const focus = session.focus;
+  session.focus = async () => {};
+  const delegate = () => call('set_autonomy', { mode: 'delegate', allow_external: true });
+  assert.equal((await delegate()).status, 200);
+  const original = session.requests.find((item) => item.op === 'grant');
+  assert.equal(original.duration_ms, undefined);
+  assert(session.requests.some(({ op }) => op === 'focus'));
+  assert.equal((await delegate()).status, 200);
+
+  const socket = new WebSocket(`${service.info.url.replace('http:', 'ws:')}/events?token=${service.info.token}`);
+  await once(socket, 'open');
+  const closed = once(socket, 'close');
+  socket.close();
+  await closed;
+
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  session.focus = async () => { now += 31_000; };
+  const execute = () => call('execute_subgoal', { instruction: 'Advance' });
+  const timeout = await execute();
+  assertDenied(timeout);
+  assert.match(timeout.body.error.message, /未能将已绑定游戏窗口切到前台/);
+  assert(!session.requests.some(({ op }) => op === 'execute'));
+
+  session.focus = focus;
+  assert.equal((await call('focus_game', { session_id: sessionId })).body.result.focused, true);
+  assert.equal((await execute()).status, 200);
+  assert.equal(session.requests.find(({ op }) => op === 'execute').grant_id, original.grant_id);
+  assert.equal(session.requests.filter(({ op }) => op === 'grant').length, 1);
+});
+
+test('auto focus setting broadcasts, survives restart, and controls focus attempts without changing the grant', async (t) => {
+  const studio = await setup(t);
+  const { call, data, service } = studio;
+  const session = await fakeSession(t, studio);
+  await attach(call);
+  assert.equal((await call('state')).body.result.auto_focus, true);
+  assert.equal((await call('set_auto_focus', { auto_focus: 'false' })).status, 400);
+  assert.deepEqual((await call('set_auto_focus', { auto_focus: false }, { caller: 'mcp' })).body.result, { auto_focus: false });
+  assert.equal((await call('state')).body.result.auto_focus, false);
+  assert.equal(JSON.parse(await readFile(join(data, 'control-settings.json'), 'utf8')).auto_focus, false);
+
+  session.loseFocus();
+  assert.equal((await call('set_autonomy', { mode: 'delegate', allow_external: true })).status, 200);
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  session.onStatus = () => { now += 31_000; };
+  const execute = () => call('execute_subgoal', { instruction: 'Advance' });
+  const timeout = await execute();
+  assertDenied(timeout);
+  assert.match(timeout.body.error.message, /已绑定的游戏窗口未在前台/);
+  assert(!session.requests.some(({ op }) => op === 'focus' || op === 'execute'));
+  assert.equal((await call('focus_game')).body.result.focused, true);
+
+  assert.deepEqual((await call('set_auto_focus', { auto_focus: true })).body.result, { auto_focus: true });
+  session.loseFocus();
+  session.onStatus = () => { now += 1100; };
+  const focus = session.focus;
+  let attempts = 0;
+  session.focus = async () => { if (++attempts === 2) await focus(); };
+  assert.equal((await execute()).status, 200);
+  assert.equal(attempts, 2);
+  assert.equal(session.requests.filter(({ op }) => op === 'grant').length, 1);
+
+  await call('set_auto_focus', { auto_focus: false });
+  await service.close();
+  const restarted = await startControl({ data });
+  try { assert.equal(restarted.kernel.snapshot().snapshot.auto_focus, false); }
+  finally { await restarted.close(); }
 });
 
 test('delegate denial names the real cause and only external callers are told about CLI/MCP', async (t) => {
@@ -590,6 +841,88 @@ test('aborting a Pi wait cancels observation and records the interrupted tool', 
   assert.ok(!requests.some(({ op }) => op === 'observe'));
 });
 
+test('Goal checkpoints survive Control restart and resume once with newly observed state', async (t) => {
+  const studio = await setup(t);
+  const { data, service, secret, call } = studio;
+  await fakeSession(t, studio);
+  const planner = fakePlanner(t, service);
+  await attach(call);
+  await mkdir(join(data, 'sessions', sessionId, 'frames'), { recursive: true });
+  await writeFile(join(data, 'sessions', sessionId, afterFrame), 'jpeg');
+  const goal = (await call('delegate_goal', { text: 'Open and verify the door' }, { token: secret })).body.result;
+  await planner.prompted;
+  const saved = await planner.tool('goal_checkpoint', {
+    summary: 'Door is open', frame_id: 3,
+    subgoals: [{ id: 'open', text: 'Open door', status: 'completed' }],
+  });
+  assert.equal(saved.result.checkpoint.frame_id, 3);
+  await service.close();
+
+  const restarted = await startControl({ data, uiToken: secret });
+  try {
+    const session = await fakeSession(t, { data, service: restarted });
+    const resumedPlanner = fakePlanner(t, restarted);
+    const rpc = (operation, args, caller = 'ui') => restarted.kernel.call(operation, args, caller);
+    const interrupted = await rpc('goal_status', { goal_id: goal.goal_id }, 'cli');
+    assert.equal(interrupted.status, 'interrupted');
+    assert.equal(interrupted.subgoals[0].status, 'completed');
+    assert.equal(interrupted.checkpoint.summary, 'Door is open');
+    await rpc('attach_window', { ...preset, hwnd: target.hwnd });
+    await assert.rejects(rpc('resume_goal', { goal_id: goal.goal_id }, 'cli'), { code: 'input_not_authorized' });
+    assert(!session.requests.some(({ op }) => op === 'observe'));
+    const attempts = await Promise.allSettled(Array.from({ length: 2 }, () => rpc('resume_goal', { goal_id: goal.goal_id })));
+    const resumed = attempts.find(({ status }) => status === 'fulfilled').value;
+    assert.equal(attempts.find(({ status }) => status === 'rejected').reason.code, 'busy');
+    assert.equal(resumed.goal_id, goal.goal_id);
+    assert.notEqual(resumed.run_id, goal.run_id);
+    assert.equal(session.requests.filter(({ op }) => op === 'observe').length, 1);
+    await resumedPlanner.prompted;
+    assert.equal((await rpc('pause_goal', { goal_id: resumed.goal_id }, 'cli')).status, 'paused');
+  } finally { await restarted.close(); }
+});
+
+test('a goal timer returns immediately, wakes a new Pi turn once, and is cleared on abort', async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  const session = await fakeSession(t, studio);
+  const planner = service.kernel.planner;
+  const requests = [];
+  const turns = [Promise.withResolvers(), Promise.withResolvers()];
+  t.mock.method(planner, 'request', async (operation, args) => {
+    if (operation === 'prompt') {
+      const turn = turns[requests.push(args) - 1];
+      planner.emit('prompt-started', args);
+      return turn.promise;
+    }
+    if (operation === 'cancel') for (const turn of turns) turn.resolve({});
+    return {};
+  });
+  t.mock.method(planner, 'notify', (operation, reply) => planner.emit(operation, reply));
+  const tool = async (name, args) => {
+    const response = once(planner, 'tool_response');
+    planner.emit('record', { type: 'tool', session_id: sessionId, id: name, name, args });
+    return (await response)[0].result;
+  };
+  await attach(call);
+  const first = once(planner, 'prompt-started');
+  const goal = (await call('delegate_goal', { text: 'Watch until the scene changes' }, { token: secret })).body.result;
+  await first;
+  const timer = await tool('set_timer', { seconds: 30, condition: 'world_epoch', prompt: 'Check the next scene' });
+  assert(timer.task_id);
+  const cancelled = await tool('set_timer', { seconds: 30 });
+  assert.equal((await tool('cancel_timer', { task_id: cancelled.task_id })).status, 'cancelled');
+  turns[0].resolve({});
+  const wake = once(planner, 'prompt-started');
+  session.event('ui_mode_entered', { world_epoch: ++session.worldEpoch });
+  const [next] = await wake;
+  assert.match(next.text, /Check the next scene/);
+  const pending = await tool('set_timer', { seconds: 30 });
+  const stopped = await call('cancel_goal', { goal_id: goal.goal_id });
+  assert.equal(stopped.body.result.status, 'aborted');
+  assert.equal((await call('task_status', { task_id: pending.task_id })).body.result.status, 'cancelled');
+  assert.equal(requests.length, 2);
+});
+
 test('new game input operations apply trusted grants and expose structured worker failures', async (t) => {
   const studio = await setup(t);
   const { call, secret, data } = studio;
@@ -604,6 +937,8 @@ test('new game input operations apply trusted grants and expose structured worke
   assertDenied(await call('ui_click', { target }));
   await call('set_external_access', { allow_external: true }, ui);
   assertDenied(await call('ui_click', { target }, { origin: 'http://localhost:1420' }));
+  const staleHold = await call('ui_hold_keys', { keys: ['w'], duration_ms: 1200, expected_epoch: 6 });
+  assert.deepEqual([staleHold.status, staleHold.body.error.code, staleHold.body.error.input_sent], [409, 'stale_world_epoch', false]);
 
   session.inflight = true;
   const sent = await call('ui_click', { target, grant_id: 'spoof', source: 'tactical_ui', expected_epoch: 7 });
@@ -624,6 +959,169 @@ test('new game input operations apply trusted grants and expose structured worke
   assert.ok(audit.some(({ operation, status, input_sent }) => operation === 'ui_click' && status === 'input_not_authorized' && input_sent === false));
   assert.equal((await call('set_external_access', { allow_external: false }, ui)).status, 200);
   assert.match(session.requests.filter(({ op }) => op === 'stop').at(-1).reason, /外部/);
+});
+
+test('Pi approves a timed chord once and preserves the receipt if focus is lost after key-down', async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  const ui = { token: secret };
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const args = { keys: ['shift', 'w'], duration_ms: 1200, expected_epoch: 7 };
+  await attach(call);
+  assertDenied(await call('ui_hold_keys', args));
+  await call('delegate_goal', { text: 'Jog on the clear path' }, ui);
+  await pi.prompted;
+
+  session.semanticResult = { code: 'focus_lost', error: 'Game lost focus', input_sent: true, released: true, duration_ms: 1200 };
+  const pending = pi.tool('ui_hold_keys', args);
+  const { approval } = (await call('state')).body.result;
+  assert.match(approval.instruction, /1200/);
+  assert.equal(session.requests.some(({ op }) => op === 'ui_hold_keys'), false);
+  assert.equal((await call('resolve_approval', { id: approval.id, approved: true }, ui)).status, 200);
+  const { result } = await pending;
+  assert.deepEqual([result.code, result.input_sent, result.released, result.duration_ms], ['focus_lost', true, true, 1200]);
+  const sent = session.requests.find(({ op }) => op === 'ui_hold_keys');
+  const grant = session.requests.find(({ op, mode }) => op === 'grant' && mode === 'once');
+  assert.deepEqual([sent.keys, sent.duration_ms, sent.expected_epoch, sent.grant_id], [args.keys, 1200, 7, grant.grant_id]);
+  const trace = (await call('state')).body.result.timeline.findLast(({ type, name }) => type === 'tool_result' && name === 'ui_hold_keys');
+  assert.deepEqual([trace.code, trace.input_sent, trace.released, trace.duration_ms], ['focus_lost', true, true, 1200]);
+  pi.finish({ text: 'Movement stopped.' });
+});
+
+test('Pi semantic evidence binds the exact archived post-action frame without substituting newer pixels', async (t) => {
+  const studio = await setup(t);
+  const { call, data, secret, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  const exactBytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.from('semantic-after-3378')]);
+  const exactImage = exactBytes.toString('base64');
+  await mkdir(join(data, 'sessions', sessionId, 'frames'), { recursive: true });
+  await writeFile(join(data, 'sessions', sessionId, 'frames', '00003378.jpg'), exactBytes);
+  await writeFile(join(data, 'sessions', sessionId, 'frames', '00003379.jpg'), Buffer.from('bGF0ZXI=', 'base64'));
+  session.semanticResult = { input_sent: true, after_frame_id: 3378,
+    verification: { changed: true, changed_fraction: 0.42, scope: 'frame', before_frame_id: 3376, after_frame_id: 3378 } };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  await call('delegate_goal', { text: 'Advance the dialogue' }, ui);
+  await pi.prompted;
+
+  const tapped = (await pi.tool('ui_tap_key', { key: 'enter' })).result;
+  assert.equal(tapped.input_sent, true);
+  assert.equal(tapped.after_frame_id, 3378);
+  assert.equal(tapped.after_frame, 'frames/00003378.jpg');
+  assert.equal(tapped.after_frame_url, `/media/${sessionId}/frames/00003378.jpg`);
+  assert.equal(tapped.after_image, exactImage);
+  assert.equal(tapped.after_frame_error, undefined);
+  assert.deepEqual(tapped.verification, session.semanticResult.verification);
+
+  const timeline = (await call('state')).body.result.timeline;
+  const receipt = timeline.find((item) => item.type === 'ui_tap_key');
+  assert.deepEqual([receipt.frame, receipt.frame_id, receipt.frame_url, receipt.input_sent],
+    ['frames/00003378.jpg', 3378, `/media/${sessionId}/frames/00003378.jpg`, true]);
+  assert.deepEqual(receipt.verification, session.semanticResult.verification);
+  const traced = timeline.findLast((item) => item.type === 'tool_result' && item.name === 'ui_tap_key');
+  assert.deepEqual([traced.frame, traced.frame_id, traced.frame_url, traced.input_sent],
+    ['frames/00003378.jpg', 3378, `/media/${sessionId}/frames/00003378.jpg`, true]);
+  assert.deepEqual(traced.verification, session.semanticResult.verification);
+  const persisted = (await readFile(join(data, 'sessions', sessionId, 'control-events.jsonl'), 'utf8'))
+    .trim().split('\n').map(JSON.parse).find((item) => item.type === 'ui_tap_key');
+  assert.deepEqual([persisted.frame, persisted.frame_id, persisted.frame_url],
+    ['frames/00003378.jpg', 3378, `/media/${sessionId}/frames/00003378.jpg`]);
+
+  session.frame(afterFrame, 3);
+  session.semanticResult = { input_sent: true, after_frame_id: 3380,
+    verification: { changed: true, changed_fraction: 0.3, scope: 'frame', before_frame_id: 3378, after_frame_id: 3380 } };
+  const missing = (await pi.tool('ui_tap_key', { key: 'enter' })).result;
+  assert.equal(missing.input_sent, true);
+  assert.equal(missing.after_frame_id, 3380);
+  assert.equal(missing.after_frame, null);
+  assert.equal(missing.after_frame_url, null);
+  assert.equal(missing.after_image, null);
+  assert.match(missing.after_frame_error, /未归档/);
+  const unavailable = (await call('state')).body.result.timeline
+    .findLast((item) => item.type === 'tool_result' && item.name === 'ui_tap_key');
+  assert.equal(unavailable.frame, undefined);
+  assert.equal(unavailable.frame_id, 3380);
+  assert.match(unavailable.after_frame_error, /未归档/);
+  pi.finish({});
+});
+
+test('an unchanged click or tap and repeated delegate selection preserve the running Goal and grant', async (t) => {
+  const studio = await setup(t);
+  const { call, data, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const frame = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.from('unchanged game frame')]);
+  const frames = join(data, 'sessions', sessionId, 'frames');
+  await mkdir(frames, { recursive: true });
+  await writeFile(join(frames, '00000003.jpg'), frame);
+  await attach(call);
+  const delegate = () => call('set_autonomy', { mode: 'delegate', allow_external: true });
+  assert.equal((await delegate()).status, 200);
+  const goal = (await call('delegate_goal', { text: 'Open the daily game menu' })).body.result;
+  await pi.prompted;
+  const grant = session.requests.find(({ op }) => op === 'grant');
+  const count = (operation) => session.requests.filter(({ op }) => op === operation).length;
+  const stops = count('stop');
+  const focuses = count('focus');
+  assert.equal((await delegate()).status, 200);
+  assert.equal(count('focus'), focuses);
+
+  session.semanticFailure = { code: 'action_unverified', error: '画面未变化', handoff: false, input_sent: true,
+    after_frame_id: 3, verification: { changed: false, after_frame_id: 3 } };
+  const click = { target: { x: 0.4, y: 0.5 }, expected_epoch: 7 };
+  for (const [name, args] of [['ui_click', click], ['ui_tap_key', { key: 'enter', expected_epoch: 7 }]]) {
+    const { result } = await pi.tool(name, args);
+    assert.deepEqual([result.code, result.handoff, result.input_sent, result.after_image],
+      ['action_unverified', false, true, frame.toString('base64')]);
+    const state = (await call('state')).body.result;
+    const trace = state.timeline.findLast((item) => item.type === 'tool_result' && item.name === name);
+    assert.deepEqual([state.agent.status, state.agent.goal_id, state.owner, trace.code, trace.input_sent],
+      ['running', goal.goal_id, 'agent', 'action_unverified', true]);
+    assert.equal(session.requests.find(({ op }) => op === name).grant_id, grant.grant_id);
+  }
+  const stale = await pi.tool('ui_click', { ...click, expected_epoch: 6 });
+  assert.deepEqual([stale.code, stale.input_sent], ['stale_world_epoch', false]);
+  session.semanticFailure = undefined;
+  assert.equal((await pi.tool('ui_click', click)).result.input_sent, true);
+  assert.equal(count('stop'), stops);
+  assert.equal(count('grant'), 1);
+  assert.equal((await call('goal_status', { goal_id: goal.goal_id })).body.result.status, 'active');
+  pi.finish({ text: 'Continuing with the next daily option.' });
+});
+
+test('inspect_recent_decisions exposes a live motor slice step before any aggregate response', async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  await call('delegate_goal', { text: 'Keep exploring' }, ui);
+  await pi.prompted;
+  const actions = [
+    [[1, 0, 0], ['w']], [[1, 0, 0], ['w']], [[0, 1, 0], []],
+    [[0, 1, 0], []], [[0, 0, -1], []], [[0, 0, 0], []],
+  ];
+  const slices = [{ slice: 0, keys: ['w'], held: ['w'], dx: 1, dy: 0, wheel: 0, accepted: true, sent: true, input_sent: true }];
+  service.kernel.session.emit('record', { type: 'decision', session_id: sessionId, submission_session_id: sessionId,
+    request_id: 'motor-id:3', instruction: 'Advance', step: 3, frame: firstFrame, frame_id: 1, elapsed: 1.25,
+    input_sent: true, slices, actions, thoughts: ['Move forward'], motor_id: 'motor-id', source: 'motor_slice',
+    world_epoch: 7, goal_epoch: 2, duration: 0.4 });
+
+  const state = (await call('state')).body.result;
+  assert.equal(state.timeline.filter((item) => item.type === 'decision' && item.phase === 'response').length, 0);
+  const decisions = (await pi.tool('inspect_recent_decisions', { limit: 4 })).result.decisions;
+  assert.equal(decisions.length, 1);
+  assert.deepEqual([decisions[0].request_id, decisions[0].phase, decisions[0].source, decisions[0].motor_id,
+    decisions[0].step, decisions[0].input_sent, decisions[0].frame, decisions[0].frame_id],
+  ['motor-id:3', 'step', 'motor_slice', 'motor-id', 3, true, firstFrame, 1]);
+  assert.deepEqual(decisions[0].actions, actions);
+  assert.deepEqual(decisions[0].slices, slices);
+  pi.finish({});
 });
 
 test('a Pi semantic approval is consumed once and cannot authorize continuous motor start', async (t) => {
@@ -735,6 +1233,52 @@ test('tactical semantic input uses the observed epoch and resumes only the pause
   ]);
 });
 
+test('tactical continuation resumes the same paused motor without semantic writes', async (t) => {
+  const { data, call, secret, service } = await setup(t);
+  const session = await fakeSession(t, { data, service });
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  const proposals = [];
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  pi.fixture.tactical = (payload) => {
+    proposals.push(payload);
+    if (proposals.length === 1) { first.resolve(); return releaseFirst.promise; }
+    second.resolve();
+    return { operation: 'continue_motor', args: {} };
+  };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  const { body } = await call('start_motor', { instruction: 'Go' }, ui);
+  const motorId = body.result.request_id;
+  const stoppedAt = session.requests.length;
+  session.event('ui_mode_entered');
+  await first.promise;
+  // A newer local event supersedes the continuation proposal that is still in flight.
+  session.event('cursor_visibility_changed', { reason: 'newer tactical event' });
+  releaseFirst.resolve({ operation: 'continue_motor', args: {} });
+  await second.promise;
+  assert.equal(proposals[1].event.reason, 'newer tactical event');
+  await new Promise((resolve) => setImmediate(resolve));
+  const commands = session.requests.slice(stoppedAt)
+    .filter(({ op }) => op === 'pause_motor' || op.startsWith('ui_'));
+  assert.deepEqual(commands.map(({ op, paused, tactical, motor_id }) => [op, paused, tactical, motor_id]), [
+    ['pause_motor', true, true, motorId],
+    ['pause_motor', false, true, motorId],
+  ]);
+  assert.equal(session.requests.filter(({ op }) => op.startsWith('ui_')).length, 0);
+  const audit = (await readFile(join(data, 'control-audit.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(audit.filter(({ operation }) => operation === 'continue_motor')
+    .map(({ caller, status, input_sent }) => [caller, status, input_sent]),
+    [['tactical_ui', 'ok', false]]);
+  const events = (await readFile(join(data, 'sessions', sessionId, 'control-events.jsonl'), 'utf8'))
+    .trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.filter(({ name }) => name === 'continue_motor')
+    .map(({ type, source, world_epoch, input_sent }) => [type, source, world_epoch, input_sent]),
+    [['tool_result', 'tactical_ui', 7, false]]);
+});
+
 test('caller abort sends a scoped stop even before a motor start response arrives', async (t) => {
   const studio = await setup(t);
   const { call, secret, service } = studio;
@@ -762,16 +1306,96 @@ test('replay retains individual continuous decisions and the existing bounded ev
   const { data, call, service } = studio;
   const session = await fakeSession(t, studio);
   await attach(call);
-  const base = { frame: firstFrame, frame_id: 1, input_sent: true };
+  const actions = [
+    [[1, 0, 0], ['w']], [[1, 0, 0], ['w']], [[0, 1, 0], []],
+    [[0, 1, 0], []], [[0, 0, -1], []], [[0, 0, 0], []],
+  ];
+  const receipts = [{ slice: 0, dx: 1, dy: 0, wheel: 0, keys: ['w'], input_sent: true }];
+  const base = { frame: firstFrame, frame_id: 1, elapsed: 1.25, input_sent: true };
   const motor = { ...base, request_id: 'motor-id:3', motor_id: 'motor-id', step: 3, phase: 'step',
-    source: 'motor_slice', world_epoch: 7, goal_epoch: 2, slices: [{ input_sent: true }] };
+    source: 'motor_slice', world_epoch: 7, goal_epoch: 2, actions, slices: receipts, diagnostic: false,
+    raw: '<|action_start|>1 0 0<|action_sep|>w<|action_end|>', image: afterImage, after_image: afterImage };
   const legacy = { ...base, request_id: 'bounded', phase: 'response' };
   session.replay = { events: [], decisions: [{ ...legacy, phase: 'step' }, legacy, motor] };
   service.kernel.session.emit('record', { ...motor, type: 'decision', session_id: sessionId });
+  const diagnostic = { ...base, request_id: 'diagnostic-step', step: 1, phase: 'step',
+    actions, slices: [], diagnostic: true, input_sent: false };
+  service.kernel.session.emit('record', { ...diagnostic, type: 'decision', session_id: sessionId });
+  const aggregate = { ...base, submission_session_id: sessionId, request_id: 'motor-id:3', phase: 'response',
+    steps_executed: 1, actions: [[[9, 9, 9], ['x']]], slices: [{ input_sent: false }], diagnostic: false,
+    raw: 'aggregate reply', image: afterImage };
+  service.kernel.session.emit('record', { type: 'result', result: aggregate });
+  service.kernel.session.emit('record', { type: 'result', result: { ...legacy, submission_session_id: sessionId } });
+
   const { body } = await call('session_replay', { session_id: sessionId });
   assert.deepEqual(body.result.decisions.map(({ request_id }) => request_id), ['bounded', 'motor-id:3']);
+  const events = body.result.events;
+  const stepEvent = events.find(({ type, phase, request_id }) => type === 'decision' && phase === 'step' && request_id === 'motor-id:3');
+  assert.deepEqual(stepEvent.actions, actions);
+  assert.deepEqual(stepEvent.slices, receipts);
+  assert.equal(stepEvent.diagnostic, false);
+  assert.deepEqual([stepEvent.frame, stepEvent.frame_id, stepEvent.frame_elapsed], [firstFrame, 1, 1.25]);
+  assert.equal('raw' in stepEvent, false);
+  assert.equal('image' in stepEvent, false);
+  assert.equal('after_image' in stepEvent, false);
+  const diagnosticEvent = events.find(({ request_id }) => request_id === 'diagnostic-step');
+  assert.deepEqual(diagnosticEvent.actions, actions);
+  assert.deepEqual(diagnosticEvent.slices, []);
+  assert.equal(diagnosticEvent.diagnostic, true);
+  const responseEvent = events.find(({ type, phase, request_id }) => type === 'decision' && phase === 'response' && request_id === 'motor-id:3');
+  assert.equal(responseEvent.actions, undefined);
+  assert.equal(responseEvent.slices, undefined);
+  assert.equal(responseEvent.steps_executed, 1);
+  assert.deepEqual([responseEvent.frame, responseEvent.frame_id, responseEvent.frame_elapsed], [firstFrame, 1, 1.25]);
+  const legacyEvent = events.find(({ type, phase, request_id }) => type === 'decision' && phase === 'response' && request_id === 'bounded');
+  assert.equal(legacyEvent.actions, undefined);
+  assert.equal(legacyEvent.slices, undefined);
+  assert.equal(legacyEvent.diagnostic, undefined);
   assert.equal(body.result.events.find(({ request_id }) => request_id === motor.request_id).world_epoch, 7);
   const evidence = await call('get_decision_evidence', { session_id: sessionId, request_id: motor.request_id });
   assert.deepEqual(evidence.body.result.slices, motor.slices);
   assert.ok((await readFile(join(data, 'sessions', sessionId, 'control-events.jsonl'), 'utf8')).includes('motor_slice'));
+});
+
+test('diagnostic snapshot includes the same redacted Pi error as AG-UI and the assistant turn', async (t) => {
+  const { secret, service, call } = await setup(t);
+  const ui = { token: secret, caller: 'ui' };
+  await fakeSession(t, { data: service.kernel.data, service });
+  await call('set_external_access', { allow_external: true }, ui);
+  await attach(call);
+  const planner = service.kernel.planner;
+  const technical = "400 ChatGPT: Invalid schema for function 'ui_type_text'. (HTTP 400, invalid_function_parameters)";
+  const failure = `${technical} Authorization: Bearer provider-test-credential`;
+  const expected = `${technical} Authorization: [已脱敏]`;
+  t.mock.method(planner, 'request', async (op) => {
+    if (op === 'prompt') {
+      planner.emit('record', { type: 'assistant_turn', status: 'error', error: failure });
+      throw new Error(failure);
+    }
+    return {};
+  });
+  service.kernel.session.emit('obs', { session_id: sessionId, capture_backend: 'dxgi', fps: 22,
+    unique_frames: 62, frame_hash_changed: true, target_integrity: 0x3000, self_integrity: 0x2000,
+    uipi_elevated: true, stream_url: 'http://127.0.0.1:3344/stream?token=read-only' });
+  const runError = new Promise((resolve) => service.kernel.on('event', (event) => {
+    if (event.type === EventType.RUN_ERROR) resolve(event.message);
+  }));
+  assert.equal((await call('delegate_goal', { text: 'Read current game state' }, ui)).status, 200);
+  assert.equal(await runError, expected);
+  const { body, status } = await call('diag_snapshot');
+  assert.equal(status, 200);
+  const { integrity, obs, planner: diagnostic, world_epoch, logs } = body.result;
+  assert.equal(integrity.target_integrity, 0x3000);
+  assert.equal(integrity.obs_integrity, 0x2000);
+  assert.equal(integrity.uipi_elevated, true);
+  assert.deepEqual([obs.fps, obs.capture_backend, obs.frame_changed], [22, 'dxgi', true]);
+  assert.equal(obs.stream_url, 'http://127.0.0.1:3344/stream?token=read-only');
+  assert.equal(world_epoch, 7);
+  assert.equal(diagnostic.error, expected);
+  assert.equal(diagnostic.last_error.message, expected);
+  assert.ok(logs.some((entry) => entry.source === 'planner' && entry.message === expected));
+  const state = (await call('state')).body.result;
+  assert.equal(state.timeline.filter((event) => event.type === 'assistant_turn').at(-1).error, expected);
+  assert.equal(state.agent.error, expected);
+  assert.ok(!JSON.stringify(body).includes('provider-test-credential'));
 });

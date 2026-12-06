@@ -86,6 +86,8 @@ function ObserveCard(props: AnyProps) {
   const dimensions = [result.width, result.height].every((value) => Number.isFinite(Number(value))) && result.width
     ? `${result.width}×${result.height}`
     : '';
+  const frameAge = Number(result.frame_age_ms);
+  const age = Number.isFinite(frameAge) && frameAge >= 0 ? `帧龄 ${Math.round(frameAge)} ms` : '';
   return (
     <ToolShell
       props={props}
@@ -102,7 +104,7 @@ function ObserveCard(props: AnyProps) {
       <div className={`tool-detail ${imageUrl ? '' : 'no-thumb'}`} style={imageUrl ? undefined : { gridColumn: '1 / -1' }}>
         <p>{textOf(result.title) || (error ? '未能获取游戏画面' : '正在观察游戏画面')}</p>
         <p className="mono sub">
-          {[frame ? `#F-${frame}` : '', dimensions, `键鼠 0`].filter(Boolean).join(' · ') || '等待执行端回报'}
+          {[frame ? `#F-${frame}` : '', dimensions, age, `键鼠 0`].filter(Boolean).join(' · ') || '等待执行端回报'}
         </p>
         {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
       </div>

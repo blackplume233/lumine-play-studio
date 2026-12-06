@@ -1,9 +1,8 @@
 //! Three-shape native window management: Studio, docked overlay and edge pill.
 //!
-//! The overlay uses Win32 `WS_EX_NOACTIVATE` + topmost positioning so clicking
-//! the game never steals focus until the player explicitly interacts with the
-//! panel. Entering Studio or interactive overlay focus first asks the control
-//! service to pause keyboard/mouse output.
+//! The docked window is topmost and uses `WS_EX_NOACTIVATE` until the player
+//! explicitly interacts with it. Entering Studio or interactive overlay focus
+//! first asks the control service to pause keyboard/mouse output.
 
 use serde::Serialize;
 use serde_json::json;
@@ -11,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tauri::{
-    AppHandle, Emitter, LogicalUnit, Manager, PhysicalPosition, PhysicalSize, PixelUnit,
-    WebviewWindow, Window, WindowSizeConstraints,
+    AppHandle, Emitter, LogicalUnit, Manager, PixelUnit, WebviewWindow, Window,
+    WindowSizeConstraints,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -20,13 +19,13 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE,
+    GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, GA_ROOTOWNER, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER,
 };
 
 const OVERLAY_WIDTH: f64 = 420.0;
-const PILL_WIDTH: f64 = 300.0;
+const PILL_WIDTH: f64 = 356.0;
 const PILL_HEIGHT: f64 = 64.0;
 const PILL_TOP_GAP: f64 = 12.0;
 
@@ -74,7 +73,7 @@ impl DockSide {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Bounds {
     x: i32,
     y: i32,
@@ -82,7 +81,7 @@ struct Bounds {
     height: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct TargetWindow {
     hwnd: isize,
     pid: u32,
@@ -150,19 +149,7 @@ pub fn current_mode(app: &AppHandle) -> WindowMode {
 }
 
 pub fn apply_initial(window: &WebviewWindow) -> Result<(), String> {
-    window
-        .set_size_constraints(studio_constraints())
-        .map_err(stringify)?;
-    let _ = window.set_decorations(false);
-    let _ = window.set_shadow(true);
-    window.set_focusable(true).map_err(stringify)?;
-    if let Ok(hwnd) = window.hwnd() {
-        unsafe {
-            set_noactivate(hwnd, false);
-            set_topmost(hwnd, false);
-        }
-    }
-    Ok(())
+    window.set_size_constraints(studio_constraints()).map_err(stringify)
 }
 
 pub fn set_mode(
@@ -170,6 +157,7 @@ pub fn set_mode(
     mode: WindowMode,
     side: Option<&str>,
     target_hwnd: Option<i64>,
+    expected_foreground: isize,
 ) -> Result<WindowModeReply, String> {
     let window = app
         .get_webview_window("main")
@@ -183,22 +171,17 @@ pub fn set_mode(
         Some(value) => DockSide::parse(value)?,
         None => previous.side,
     };
-    let target = match target_hwnd {
-        Some(raw) => Some(identify_target(raw).ok_or_else(|| "目标窗口句柄无效".to_string())?),
-        None => previous.target,
-    };
-    let studio_bounds = if previous.mode == WindowMode::Studio && mode != WindowMode::Studio {
-        window
-            .outer_position()
-            .ok()
-            .zip(window.outer_size().ok())
-            .map(|(position, size)| Bounds {
-                x: position.x,
-                y: position.y,
-                width: size.width,
-                height: size.height,
-            })
-            .or(previous.studio_bounds)
+    let target = target_hwnd.and_then(identify_target);
+    let was_studio = previous.mode == WindowMode::Studio;
+    let studio = mode == WindowMode::Studio;
+    let mode_changed = previous.mode != mode;
+    let dock_changed = mode_changed || previous.side != side || previous.target != target;
+    let interactive = mode == WindowMode::Overlay && previous.interactive;
+    let old_focusable = was_studio || previous.interactive;
+    let focusable = studio || interactive;
+    let hwnd = window.hwnd().map_err(stringify)?;
+    let studio_bounds = if was_studio && !studio {
+        window_bounds(hwnd).or(previous.studio_bounds)
     } else {
         previous.studio_bounds
     };
@@ -207,67 +190,48 @@ pub fn set_mode(
         inner.mode = mode;
         inner.side = side;
         inner.target = target;
-        inner.interactive = false;
+        inner.interactive = interactive;
         inner.studio_bounds = studio_bounds;
     }
-    match mode {
-        WindowMode::Studio => {
-            window
-                .set_size_constraints(studio_constraints())
-                .map_err(stringify)?;
-            window.set_resizable(true).map_err(stringify)?;
-            window.set_decorations(false).map_err(stringify)?;
-            let _ = window.set_shadow(true);
-            window.set_skip_taskbar(false).map_err(stringify)?;
-            window.set_always_on_top(false).map_err(stringify)?;
-            window.set_focusable(true).map_err(stringify)?;
-            if let Ok(hwnd) = window.hwnd() {
-                unsafe {
-                    set_noactivate(hwnd, false);
-                    set_topmost(hwnd, false);
-                }
-            }
-            let _ = window.unmaximize();
-            if let Some(bounds) = studio_bounds {
-                window
-                    .set_size(PhysicalSize::new(bounds.width, bounds.height))
-                    .map_err(stringify)?;
-                window
-                    .set_position(PhysicalPosition::new(bounds.x, bounds.y))
-                    .map_err(stringify)?;
-            }
-            window.show().map_err(stringify)?;
-            let _ = window.unminimize();
-            let _ = window.set_focus();
+    if old_focusable && !focusable {
+        restore_target(hwnd, target);
+    }
+    if mode_changed {
+        let constraints = if studio {
+            studio_constraints()
+        } else {
+            dock_constraints(mode)
+        };
+        window.set_size_constraints(constraints).map_err(stringify)?;
+    }
+    if was_studio != studio {
+        window.set_resizable(studio).map_err(stringify)?;
+        window.set_shadow(studio).map_err(stringify)?;
+        window.set_skip_taskbar(!studio).map_err(stringify)?;
+        window.set_always_on_top(!studio).map_err(stringify)?;
+        if window.is_maximized().unwrap_or(false) {
+            window.unmaximize().map_err(stringify)?;
         }
-        WindowMode::Overlay | WindowMode::Pill => {
-            window
-                .set_size_constraints(dock_constraints(mode))
-                .map_err(stringify)?;
-            window.set_resizable(false).map_err(stringify)?;
-            window.set_decorations(false).map_err(stringify)?;
-            let _ = window.set_shadow(false);
-            window.set_skip_taskbar(true).map_err(stringify)?;
-            window.set_always_on_top(true).map_err(stringify)?;
-            window.set_focusable(false).map_err(stringify)?;
-            if let Ok(hwnd) = window.hwnd() {
-                unsafe {
-                    set_noactivate(hwnd, true);
-                    set_topmost(hwnd, true);
-                }
-            }
-            let _ = window.unmaximize();
-            let scale = window.scale_factor().unwrap_or(1.0);
-            if let Some((x, y, width, height)) = placement(mode, side, target, &window, scale) {
-                window
-                    .set_size(PhysicalSize::new(width, height))
-                    .map_err(stringify)?;
-                window
-                    .set_position(PhysicalPosition::new(x, y))
-                    .map_err(stringify)?;
-            }
-            window.show().map_err(stringify)?;
+    }
+    if old_focusable != focusable {
+        window.set_focusable(focusable).map_err(stringify)?;
+    }
+    if studio && mode_changed {
+        if let Some(bounds) = studio_bounds {
+            set_bounds(hwnd, bounds)?;
         }
+        if expected_foreground != 0 && foreground_window() == expected_foreground && !owns_foreground(hwnd) {
+            unsafe { let _ = SetForegroundWindow(hwnd); }
+        }
+    } else if !studio && dock_changed {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let target_area = target.and_then(|target| target_rect(target).map(|area| (target, area)));
+        if let Some(bounds) = placement(mode, side, target_area, &window, scale) {
+            set_bounds(hwnd, bounds)?;
+        }
+    }
+    if previous.interactive && !interactive {
+        emit_focus(app, false);
     }
     let _ = app.emit(
         "lumine:window-mode",
@@ -284,100 +248,82 @@ pub fn set_mode(
     })
 }
 
-pub fn set_interactive(app: &AppHandle, active: bool) -> Result<(), String> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| "主窗口尚未创建".to_string())?;
-    let state = app
-        .state::<Arc<OverlayState>>()
-        .inner()
-        .clone();
-    let (mode, target) = {
-        let mut inner = state.inner.lock().map_err(|_| "窗口状态锁已损坏")?;
-        if inner.mode == WindowMode::Studio {
-            return Err("完整工作台模式不需要切换浮窗焦点".to_string());
-        }
-        inner.interactive = active;
-        (inner.mode, inner.target)
-    };
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+fn owns_foreground(hwnd: HWND) -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        foreground == hwnd || (!foreground.0.is_null() && GetAncestor(foreground, GA_ROOTOWNER) == hwnd)
+    }
+}
+
+fn emit_focus(app: &AppHandle, active: bool) {
+    let _ = app.emit("lumine:overlay-focus", json!({ "active": active }));
+}
+
+pub fn focus_request(app: &AppHandle) -> Result<Option<isize>, String> {
+    let state = app.state::<Arc<OverlayState>>();
+    let snapshot = state.snapshot().ok_or("窗口状态锁已损坏")?;
+    Ok((snapshot.mode == WindowMode::Overlay && !snapshot.interactive).then(foreground_window))
+}
+
+pub fn set_interactive(app: &AppHandle, expected_foreground: Option<isize>) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("主窗口尚未创建")?;
+    let state = app.state::<Arc<OverlayState>>();
+    let snapshot = state.snapshot().ok_or("窗口状态锁已损坏")?;
+    if snapshot.mode != WindowMode::Overlay || snapshot.interactive == expected_foreground.is_some() {
+        return Ok(());
+    }
     let hwnd = window.hwnd().map_err(stringify)?;
-    if active {
+    if let Some(expected) = expected_foreground {
+        if foreground_window() != expected {
+            return Ok(());
+        }
         window.set_focusable(true).map_err(stringify)?;
-        unsafe {
-            set_noactivate(hwnd, false);
-            set_topmost(hwnd, true);
+        if !owns_foreground(hwnd) && !unsafe { SetForegroundWindow(hwnd).as_bool() } {
+            window.set_focusable(false).map_err(stringify)?;
+            return Err("Windows 未将焦点交给浮窗".into());
         }
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        }
-        let _ = app.emit(
-            "lumine:overlay-focus",
-            json!({"active": true, "mode": mode.label()}),
-        );
+        state.inner.lock().map_err(|_| "窗口状态锁已损坏")?.interactive = true;
+        emit_focus(app, true);
     } else {
+        state.inner.lock().map_err(|_| "窗口状态锁已损坏")?.interactive = false;
+        restore_target(hwnd, snapshot.target);
         window.set_focusable(false).map_err(stringify)?;
-        unsafe {
-            set_noactivate(hwnd, true);
-            set_topmost(hwnd, true);
-        }
-        let restored = restore_target(target);
-        let _ = app.emit(
-            "lumine:overlay-focus",
-            json!({"active": false, "restored": restored, "mode": mode.label()}),
-        );
+        emit_focus(app, false);
     }
     Ok(())
 }
 
-/// Safety net for focus lost through Alt+Tab, a game click or window manager
-/// focus changes: reapply `WS_EX_NOACTIVATE` and hand foreground back to the
-/// bound game window when its identity and bounds still match.
 pub fn on_blur(window: &Window) {
     let app = window.app_handle();
-    let Some(state) = app.try_state::<Arc<OverlayState>>() else {
+    let Some(state) = app.try_state::<Arc<OverlayState>>() else { return };
+    let Ok(hwnd) = window.hwnd() else { return };
+    if owns_foreground(hwnd) {
         return;
-    };
-    let state = state.inner().clone();
-    let (target, active) = {
-        let Ok(mut inner) = state.inner.lock() else {
-            return;
-        };
-        if inner.mode == WindowMode::Studio || !inner.interactive {
+    }
+    {
+        let Ok(mut inner) = state.inner.lock() else { return };
+        if !inner.interactive {
             return;
         }
         inner.interactive = false;
-        (inner.target, true)
-    };
-    if !active {
-        return;
     }
-    if let Ok(hwnd) = window.hwnd() {
-        let _ = window.set_focusable(false);
-        unsafe {
-            set_noactivate(hwnd, true);
-            set_topmost(hwnd, true);
-        }
-    }
-    let restored = restore_target(target);
-    let _ = app.emit(
-        "lumine:overlay-focus",
-        json!({"active": false, "restored": restored, "reason": "blur"}),
-    );
+    // The OS has already moved foreground to the game or another application.
+    let _ = window.set_focusable(false);
+    emit_focus(app, false);
 }
 
 pub fn restore_on_exit(app: &AppHandle) {
-    let Some(state) = app.try_state::<Arc<OverlayState>>() else {
-        return;
-    };
-    let state = state.inner().clone();
-    let Some(snapshot) = state.snapshot() else {
-        return;
-    };
-    if snapshot.mode != WindowMode::Studio {
-        let _ = restore_target(snapshot.target);
+    let Some(state) = app.try_state::<Arc<OverlayState>>() else { return };
+    let Some(snapshot) = state.snapshot() else { return };
+    let Some(window) = app.get_webview_window("main") else { return };
+    if snapshot.interactive {
+        if let Ok(hwnd) = window.hwnd() {
+            restore_target(hwnd, snapshot.target);
+        }
     }
 }
 
@@ -386,44 +332,45 @@ pub fn restore_on_exit(app: &AppHandle) {
 /// installing a global WinEvent hook.
 pub fn start_monitor(app: AppHandle, window: WebviewWindow, state: Arc<OverlayState>) {
     thread::spawn(move || {
-        let mut lost = false;
+        let mut lost = None;
         loop {
             thread::sleep(Duration::from_millis(120));
             let Some(snapshot) = state.snapshot() else {
                 break;
             };
-            if snapshot.mode == WindowMode::Studio {
-                lost = false;
-                continue;
-            }
-            let Some(target) = snapshot.target else {
+            let Some(target) = snapshot.target.filter(|_| snapshot.mode != WindowMode::Studio) else {
+                lost = None;
                 continue;
             };
-            if target_rect(target).is_none() {
-                if !lost {
-                    lost = true;
+            let Some(area) = target_rect(target) else {
+                if lost != Some(target) {
+                    lost = Some(target);
                     let _ = app.emit(
                         "lumine:target-lost",
                         json!({"hwnd": target.hwnd, "pid": target.pid}),
                     );
                 }
                 continue;
-            }
-            lost = false;
+            };
+            lost = None;
             let scale = window.scale_factor().unwrap_or(1.0);
-            let Some((x, y, width, height)) =
-                placement(snapshot.mode, snapshot.side, Some(target), &window, scale)
-            else {
+            let Some(bounds) = placement(snapshot.mode, snapshot.side, Some((target, area)), &window, scale) else {
                 continue;
             };
-            let position = PhysicalPosition::new(x, y);
-            let size = PhysicalSize::new(width, height);
-            if window.outer_position().ok() != Some(position)
-                || window.outer_size().ok() != Some(size)
-            {
-                let _ = window.set_size(size);
-                let _ = window.set_position(position);
+            let Ok(hwnd) = window.hwnd() else { continue };
+            if window_bounds(hwnd) == Some(bounds) {
+                continue;
             }
+            let state = state.clone();
+            let window = window.clone();
+            let _ = app.run_on_main_thread(move || {
+                let Some(current) = state.snapshot() else { return };
+                if current.mode == snapshot.mode && current.side == snapshot.side && current.target == Some(target) {
+                    if let Ok(hwnd) = window.hwnd() {
+                        let _ = set_bounds(hwnd, bounds);
+                    }
+                }
+            });
         }
     });
 }
@@ -431,20 +378,17 @@ pub fn start_monitor(app: AppHandle, window: WebviewWindow, state: Arc<OverlaySt
 fn placement(
     mode: WindowMode,
     side: DockSide,
-    target: Option<TargetWindow>,
+    target: Option<(TargetWindow, Area)>,
     window: &WebviewWindow,
     scale: f64,
-) -> Option<(i32, i32, u32, u32)> {
+) -> Option<Bounds> {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
         1.0
     };
     let (reference, work) = match target {
-        Some(target) => match target_rect(target) {
-            Some(area) => (area, work_area(target.hwnd, area)),
-            None => monitor_area(window)?,
-        },
+        Some((target, area)) => (area, work_area(target.hwnd, area)),
         None => monitor_area(window)?,
     };
     let work_height = (work.bottom - work.top).max(1);
@@ -464,7 +408,12 @@ fn placement(
                 ),
                 DockSide::Right => clamp(reference.right, work.left, work.right - width),
             };
-            Some((x, y, width as u32, height as u32))
+            Some(Bounds {
+                x,
+                y,
+                width: width as u32,
+                height: height as u32,
+            })
         }
         WindowMode::Pill => {
             let width = (PILL_WIDTH * scale).round().max(1.0) as i32;
@@ -482,7 +431,12 @@ fn placement(
                 ),
                 DockSide::Right => clamp(reference.right, work.left, work.right - width),
             };
-            Some((x, y, width as u32, height as u32))
+            Some(Bounds {
+                x,
+                y,
+                width: width as u32,
+                height: height as u32,
+            })
         }
     }
 }
@@ -571,7 +525,7 @@ fn identify_target(raw: i64) -> Option<TargetWindow> {
 fn target_rect(target: TargetWindow) -> Option<Area> {
     unsafe {
         let hwnd = hwnd_of(target.hwnd);
-        if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return None;
         }
         let mut pid = 0u32;
@@ -601,33 +555,11 @@ fn target_rect(target: TargetWindow) -> Option<Area> {
     }
 }
 
-/// Foreground hand-back is guarded by handle identity, owning PID, visibility
-/// and a sane non-empty rectangle. Returns whether the game was refocused.
-fn restore_target(target: Option<TargetWindow>) -> bool {
-    let Some(target) = target else {
-        return false;
-    };
-    unsafe {
-        let hwnd = hwnd_of(target.hwnd);
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
-        if pid != target.pid {
-            return false;
-        }
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return false;
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err()
-            || rect.right <= rect.left
-            || rect.bottom <= rect.top
-        {
-            return false;
-        }
-        SetForegroundWindow(hwnd).as_bool()
+fn restore_target(owner: HWND, target: Option<TargetWindow>) {
+    let Some(target) = target else { return };
+    let hwnd = hwnd_of(target.hwnd);
+    if target_rect(target).is_some() && owns_foreground(owner) {
+        unsafe { let _ = SetForegroundWindow(hwnd); }
     }
 }
 
@@ -635,26 +567,27 @@ fn hwnd_of(raw: isize) -> HWND {
     HWND(raw as *mut core::ffi::c_void)
 }
 
-unsafe fn set_noactivate(hwnd: HWND, enabled: bool) {
-    let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    let flag = WS_EX_NOACTIVATE.0 as isize;
-    let wanted = if enabled { current | flag } else { current & !flag };
-    if wanted != current {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
-    }
+fn window_bounds(hwnd: HWND) -> Option<Bounds> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
+    Some(Bounds {
+        x: rect.left,
+        y: rect.top,
+        width: (rect.right - rect.left) as u32,
+        height: (rect.bottom - rect.top) as u32,
+    })
 }
 
-unsafe fn set_topmost(hwnd: HWND, topmost: bool) {
-    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-    let _ = SetWindowPos(
-        hwnd,
-        Some(insert_after),
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-    );
+fn set_bounds(hwnd: HWND, bounds: Bounds) -> Result<(), String> {
+    if window_bounds(hwnd) == Some(bounds) {
+        return Ok(());
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd, None, bounds.x, bounds.y, bounds.width as i32, bounds.height as i32,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+        ).map_err(stringify)
+    }
 }
 
 fn stringify(error: impl std::fmt::Display) -> String {

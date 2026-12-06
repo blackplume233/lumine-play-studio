@@ -22,7 +22,8 @@
         "visible": true,
         "decorations": false,
         "shadow": true,
-        "transparent": true
+        "transparent": false,
+        "backgroundColor": "#0b0c0e"
       }
     ],
     "security": {

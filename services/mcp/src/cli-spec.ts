@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import { UsageError, optionLine, type OptionSpec } from "./cli-args.js";
+import { validateGameTool } from "./game-tools.mjs";
 import { isRecord } from "./json.js";
 import { VERSION } from "./version.js";
 
@@ -41,6 +43,26 @@ const SESSION_OPTION: OptionSpec = {
   description: "会话标识（32 位十六进制）",
 };
 
+const EXPECTED_EPOCH_OPTION: OptionSpec = {
+  name: "expected-epoch", placeholder: "<n>", description: "观察时的 runtime.world_epoch",
+};
+const ALLOW_EXTERNAL_OPTION: OptionSpec = {
+  name: "allow-external", placeholder: "<true|false>", description: "允许外部执行",
+};
+const PLANNER_FIELDS = [
+  { name: "provider", field: "provider", limit: 120, placeholder: "<id>", description: "Pi 模型提供方" },
+  { name: "model", field: "model", limit: 220, placeholder: "<id>", description: "Pi 模型标识" },
+  { name: "thinking", field: "thinking_level", limit: 7, placeholder: "<off|minimal|low|medium|high|xhigh>", description: "Pi 思考档位" },
+  { name: "system-prompt", field: "system_prompt", limit: 8000, placeholder: "<text>", description: "Pi 系统提示" },
+] as const;
+const PLANNER_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"];
+
+// Keep the file input restricted to the fields accepted by Control's model_config.
+const MODEL_CONFIG_FIELDS: Record<string, true> = {
+  backend: true, active_model_dir: true, saved_models: true, saved_remotes: true, launch_options: true,
+  ssh_config: true, endpoint: true, api_token: true, inference_api: true, api_profiles: true, active_api_profile: true,
+};
+
 const LAUNCH_OPTIONS: OptionSpec[] = [
   { name: "mode", placeholder: "<reasoning|instant>", description: "启动模式（reasoning / instant）" },
   { name: "port", placeholder: "<端口>", description: "服务端口（1024-65535）" },
@@ -72,6 +94,93 @@ function parseFloatOpt(value: string | undefined, name: string): number | undefi
 function parseThinkingMode(value: string): "adaptive" | "instant" {
   if (value === "adaptive" || value === "instant") return value;
   throw new UsageError("--thinking-mode 只能是 adaptive 或 instant");
+}
+
+function parseBoolean(value: string | undefined, name: string): boolean {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  throw new UsageError(`${name} 只能是 true 或 false`);
+}
+
+function readJsonOption(path: string | undefined, name: string): unknown {
+  if (!path) throw new UsageError(`需要 --${name} <json>`);
+  try {
+    return JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    throw new UsageError(`无法读取或解析 --${name} 指定的 JSON 文件`);
+  }
+}
+
+function plannerPatch(options: BuildInput["options"], prefix: string): Record<string, string> {
+  const patch: Record<string, string> = {};
+  for (const { name, field, limit } of PLANNER_FIELDS) {
+    const raw = options[`${prefix}${name}`];
+    const value = field === "system_prompt" ? raw : raw?.trim();
+    if (value === undefined) continue;
+    if (field === "thinking_level" && !PLANNER_THINKING_LEVELS.includes(value)) {
+      throw new UsageError(`--${prefix}${name} 只能是 off、minimal、low、medium、high 或 xhigh`);
+    }
+    if ((field === "provider" || field === "model") && !value.trim()) {
+      throw new UsageError(`--${prefix}${name} 不能为空`);
+    }
+    if (value.length > limit) throw new UsageError(`--${prefix}${name} 最多 ${limit} 个字符`);
+    patch[field] = value;
+  }
+  return patch;
+}
+
+function gameInvocation(operation: string, args: Record<string, unknown>): Invocation {
+  try {
+    return { operation, args: validateGameTool(operation, args) };
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    throw new UsageError(error.message);
+  }
+}
+
+function externalArgs(ctx: BuildInput): Record<string, boolean> {
+  const value = ctx.options["allow-external"];
+  return value === undefined ? {} : { allow_external: parseBoolean(value, "--allow-external") };
+}
+
+function motorGoalCommand(command: "start" | "update", operation: "start_motor" | "update_goal", summary: string): CommandSpec {
+  const key = `motor ${command}`;
+  const start = command === "start";
+  return {
+    key, tokens: ["motor", command], summary,
+    usage: start
+      ? "lumine-cli motor start <指令> [--expected-epoch <n>] [--thinking-mode adaptive|instant] [--session-id <id>]"
+      : "lumine-cli motor update <指令> --expected-epoch <n> [--session-id <id>]",
+    options: start
+      ? [SESSION_OPTION, EXPECTED_EPOCH_OPTION, { name: "thinking-mode", placeholder: "<adaptive|instant>", description: "执行模型思考模式" }]
+      : [SESSION_OPTION, EXPECTED_EPOCH_OPTION],
+    positionals: [{ name: "instruction", description: "可通过画面验证的指令", required: true }],
+    build(ctx) {
+      const args: Record<string, unknown> = {
+        ...sessionArgs(ctx),
+        instruction: ctx.positionals.join(" "),
+        expected_epoch: parseIntOpt(ctx.options["expected-epoch"], "expected-epoch"),
+      };
+      const mode = ctx.options["thinking-mode"];
+      if (mode !== undefined) args.thinking_mode = parseThinkingMode(mode);
+      return gameInvocation(operation, args);
+    },
+    format: formatJson,
+  };
+}
+
+function motorPauseCommand(command: "pause" | "resume", summary: string): CommandSpec {
+  const key = `motor ${command}`;
+  return {
+    key, tokens: ["motor", command], summary,
+    usage: `lumine-cli ${key} [--session-id <id>]`,
+    options: [SESSION_OPTION], positionals: [],
+    build(ctx) {
+      noArguments(ctx, key);
+      return gameInvocation("pause_motor", { ...sessionArgs(ctx), paused: command === "pause" });
+    },
+    format: formatJson,
+  };
 }
 
 const SSH_OPTIONS: OptionSpec[] = [
@@ -132,6 +241,27 @@ function parseLaunchOptions(ctx: BuildInput): Record<string, unknown> | undefine
 }
 
 const SESSION_ID = /^[a-f0-9]{32}$/i;
+const TASK_ID = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
+
+function lifecycleCommand(group: 'goal' | 'task', command: string, operation: string, summary: string): CommandSpec {
+  const key = `${group} ${command}`;
+  const idName = `${group}-id`;
+  const needsSession = operation === 'resume_goal';
+  return {
+    key, tokens: [group, command], summary,
+    usage: `lumine-cli ${key} <${idName}>${needsSession ? ' [--session-id <id>]' : ''}`,
+    options: needsSession ? [SESSION_OPTION] : [],
+    positionals: [{ name: idName, description: group === 'goal' ? '持久目标标识' : '后台任务标识', required: true }],
+    build(ctx) {
+      const [id] = ctx.positionals;
+      if (ctx.positionals.length !== 1 || !(group === 'goal' ? SESSION_ID : TASK_ID).test(id)) {
+        throw new UsageError(`${key} 需要一个有效的 ${idName}`);
+      }
+      return { operation, args: { [`${group}_id`]: id, ...(needsSession ? sessionArgs(ctx) : {}) } };
+    },
+    format: formatJson,
+  };
+}
 
 function noArguments(ctx: BuildInput, key: string): void {
   if (ctx.positionals.length) throw new UsageError(`${key} 不接受位置参数`);
@@ -304,6 +434,19 @@ function formatShards(result: unknown): string {
 
 export const COMMANDS: CommandSpec[] = [
   {
+    key: "diag",
+    tokens: ["diag"],
+    summary: "读取工作台诊断快照",
+    usage: "lumine-cli diag [--json]",
+    options: [],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "diag");
+      return { operation: "diag_snapshot", args: {} };
+    },
+    format: formatJson,
+  },
+  {
     key: "window list",
     tokens: ["window", "list"],
     summary: "列出匹配的游戏窗口",
@@ -339,6 +482,19 @@ export const COMMANDS: CommandSpec[] = [
       : formatJson(result),
   },
   {
+    key: "window focus",
+    tokens: ["window", "focus"],
+    summary: "请求将当前绑定的游戏窗口切到前台",
+    usage: "lumine-cli window focus [--session-id <id>]",
+    options: [SESSION_OPTION],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "window focus");
+      return { operation: "focus_game", args: sessionArgs(ctx) };
+    },
+    format: formatJson,
+  },
+  {
     key: "game launch",
     tokens: ["game", "launch"],
     summary: "按预设启动游戏",
@@ -354,6 +510,49 @@ export const COMMANDS: CommandSpec[] = [
       return { operation: "launch_game", args };
     },
     format: (result) => isRecord(result) && result.launched === true ? "游戏启动请求已提交" : formatJson(result),
+  },
+  {
+    key: "game context",
+    tokens: ["game", "context"],
+    summary: "读取游戏操作契约、世界版本与连续执行状态",
+    usage: "lumine-cli game context [--session-id <id>]",
+    options: [SESSION_OPTION],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "game context");
+      return gameInvocation("get_game_context", sessionArgs(ctx));
+    },
+    format: formatJson,
+  },
+  {
+    key: "game sequence",
+    tokens: ["game", "sequence"],
+    summary: "按当前世界版本执行有界游戏动作序列",
+    usage: "lumine-cli game sequence --expected-epoch <n> --steps-file <json> [--background true|false] [--max-duration-ms <n>] [--stop-on-epoch-change true|false] [--session-id <id>]",
+    options: [
+      SESSION_OPTION, EXPECTED_EPOCH_OPTION,
+      { name: "steps-file", placeholder: "<json>", description: "包含动作数组的本地 JSON 文件" },
+      { name: "background", placeholder: "<true|false>", description: "作为后台任务运行" },
+      { name: "max-duration-ms", placeholder: "<n>", description: "序列最长运行时间（毫秒）" },
+      { name: "stop-on-epoch-change", placeholder: "<true|false>", description: "世界版本变化时停止序列" },
+    ],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "game sequence");
+      const { options } = ctx;
+      const args: Record<string, unknown> = {
+        ...sessionArgs(ctx),
+        expected_epoch: parseIntOpt(options["expected-epoch"], "expected-epoch"),
+        steps: readJsonOption(options["steps-file"], "steps-file"),
+        max_duration_ms: parseIntOpt(options["max-duration-ms"], "max-duration-ms"),
+      };
+      if (options.background !== undefined) args.background = parseBoolean(options.background, "--background");
+      if (options["stop-on-epoch-change"] !== undefined) {
+        args.stop_on_epoch_change = parseBoolean(options["stop-on-epoch-change"], "--stop-on-epoch-change");
+      }
+      return gameInvocation("ui_sequence", args);
+    },
+    format: formatJson,
   },
   {
     key: "preset list",
@@ -472,6 +671,20 @@ export const COMMANDS: CommandSpec[] = [
     format: formatShards,
   },
   {
+    key: "model install",
+    tokens: ["model", "install"],
+    summary: "安装工作台托管的 Lumine 2 服务环境",
+    usage: "lumine-cli model install [--model-dir <目录>]",
+    options: [{ name: "model-dir", placeholder: "<目录>", description: "模型目录，省略时使用已保存目录" }],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "model install");
+      const modelDir = ctx.options["model-dir"];
+      return { operation: "model_job", args: { action: "install", ...(modelDir && { model_dir: modelDir }) } };
+    },
+    format: formatJson,
+  },
+  {
     key: "model start",
     tokens: ["model", "start"],
     summary: "启动本产品托管的 Lumine 2 服务",
@@ -535,8 +748,9 @@ export const COMMANDS: CommandSpec[] = [
     key: "model config",
     tokens: ["model", "config"],
     summary: "读取或保存推理 API 档案和部署参数",
-    usage: "lumine-cli model config [--api-profile <id>] [--endpoint <url>] [--protocol lumine_sash|openai_compat] [--thinking-mode adaptive|instant]",
+    usage: "lumine-cli model config [--patch-file <json> | --api-profile <id> --endpoint <url> …]",
     options: [
+      { name: "patch-file", placeholder: "<json>", description: "仅包含 model_config 字段的 JSON 对象，与其他配置选项互斥" },
       { name: "backend", placeholder: "<local|remote>", description: "运行模式（local / remote）" },
       { name: "model-dir", placeholder: "<目录>", description: "设为默认本地模型目录" },
       { name: "endpoint", placeholder: "<url>", description: "本机或远端 HTTP(S) 端点" },
@@ -552,6 +766,14 @@ export const COMMANDS: CommandSpec[] = [
     positionals: [],
     build(ctx) {
       noArguments(ctx, "model config");
+      if (ctx.options["patch-file"] !== undefined) {
+        if (Object.keys(ctx.options).length > 1) throw new UsageError("--patch-file 不能与其他模型配置选项同时使用");
+        const patch = readJsonOption(ctx.options["patch-file"], "patch-file");
+        if (!isRecord(patch) || Object.keys(patch).some((field) => !Object.hasOwn(MODEL_CONFIG_FIELDS, field))) {
+          throw new UsageError("--patch-file 必须是仅包含 model_config 字段的 JSON 对象");
+        }
+        return { operation: "model_config", args: patch };
+      }
       const args: Record<string, unknown> = {};
       if (ctx.options.backend) args.backend = ctx.options.backend;
       if (ctx.options["model-dir"]) args.active_model_dir = ctx.options["model-dir"];
@@ -727,10 +949,113 @@ export const COMMANDS: CommandSpec[] = [
     },
     format: formatJson,
   },
+  motorGoalCommand("start", "start_motor", "启动连续执行"),
+  motorGoalCommand("update", "update_goal", "更新连续执行目标"),
+  motorPauseCommand("pause", "暂停连续执行"),
+  motorPauseCommand("resume", "恢复连续执行"),
+  {
+    key: "motor stop",
+    tokens: ["motor", "stop"],
+    summary: "停止连续执行并释放其输入",
+    usage: "lumine-cli motor stop [--reason <原因>] [--session-id <id>]",
+    options: [SESSION_OPTION, { name: "reason", placeholder: "<原因>", description: "停止原因" }],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "motor stop");
+      return gameInvocation("stop_motor", { ...sessionArgs(ctx), reason: ctx.options.reason });
+    },
+    format: formatJson,
+  },
+  {
+    key: "access mode",
+    tokens: ["access", "mode"],
+    summary: "设置自主权限挡位",
+    usage: "lumine-cli access mode <advise|approve|delegate> [--allow-external true|false]",
+    options: [ALLOW_EXTERNAL_OPTION],
+    positionals: [{ name: "mode", description: "自主挡位", required: true }],
+    build(ctx) {
+      const [mode] = ctx.positionals;
+      if (ctx.positionals.length !== 1 || !["advise", "approve", "delegate"].includes(mode)) {
+        throw new UsageError("access mode 需要一个挡位：advise、approve 或 delegate");
+      }
+      return { operation: "set_autonomy", args: { mode, ...externalArgs(ctx) } };
+    },
+    format: formatJson,
+  },
+  {
+    key: "access external",
+    tokens: ["access", "external"],
+    summary: "设置外部执行开关",
+    usage: "lumine-cli access external <true|false>",
+    options: [],
+    positionals: [{ name: "allow-external", description: "允许外部执行", required: true }],
+    build(ctx) {
+      if (ctx.positionals.length !== 1) throw new UsageError("access external 需要一个布尔值");
+      const allow_external = parseBoolean(ctx.positionals[0], "allow-external");
+      return { operation: "set_external_access", args: { allow_external } };
+    },
+    format: formatJson,
+  },
+  {
+    key: "access auto-focus",
+    tokens: ["access", "auto-focus"],
+    summary: "设置委托托管时自动聚焦游戏窗口",
+    usage: "lumine-cli access auto-focus <true|false>",
+    options: [],
+    positionals: [{ name: "auto-focus", description: "自动聚焦游戏窗口", required: true }],
+    build(ctx) {
+      if (ctx.positionals.length !== 1) throw new UsageError("access auto-focus 需要一个布尔值");
+      return { operation: "set_auto_focus", args: { auto_focus: parseBoolean(ctx.positionals[0], "auto-focus") } };
+    },
+    format: formatJson,
+  },
+  {
+    key: "access pause",
+    tokens: ["access", "pause"],
+    summary: "暂停当前输入并释放键鼠",
+    usage: "lumine-cli access pause",
+    options: [], positionals: [],
+    build(ctx) {
+      noArguments(ctx, "access pause");
+      return { operation: "focus_pause", args: {} };
+    },
+    format: formatJson,
+  },
+  {
+    key: "access resume",
+    tokens: ["access", "resume"],
+    summary: "为当前会话请求委托托管",
+    usage: "lumine-cli access resume [--allow-external true|false]",
+    options: [ALLOW_EXTERNAL_OPTION], positionals: [],
+    build(ctx) {
+      noArguments(ctx, "access resume");
+      return { operation: "resume", args: externalArgs(ctx) };
+    },
+    format: formatJson,
+  },
+  {
+    key: "approval resolve",
+    tokens: ["approval", "resolve"],
+    summary: "批准或拒绝当前会话的指定审批",
+    usage: "lumine-cli approval resolve <id> <true|false>",
+    options: [],
+    positionals: [
+      { name: "id", description: "审批标识", required: true },
+      { name: "approved", description: "审批结论", required: true },
+    ],
+    build(ctx) {
+      const id = ctx.positionals[0]?.trim();
+      if (ctx.positionals.length !== 2 || !id || id.length > 200) {
+        throw new UsageError("approval resolve 需要有效的审批标识和审批结论");
+      }
+      return { operation: "resolve_approval", args: { id, approved: parseBoolean(ctx.positionals[1], "approved") } };
+    },
+    format: formatJson,
+  },
   {
     key: "agent prompt",
     tokens: ["agent", "prompt"],
-    summary: "在可信工作台的委托和外部授权下把长时目标交给 Pi",
+    summary: "把长时目标交给当前游戏会话的内置 Pi",
     usage: "lumine-cli agent prompt <目标> [--session-id <id>] [--run-id <id>] [--thread-id <id>]",
     options: [
       { name: "text", placeholder: "<目标>", description: "委托目标" },
@@ -798,6 +1123,62 @@ export const COMMANDS: CommandSpec[] = [
     format: formatJson,
   },
   {
+    key: "agent config",
+    tokens: ["agent", "config"],
+    summary: "读取或更新 Pi 规划模型、思考档和系统提示",
+    usage: "lumine-cli agent config [--provider <id>] [--model <id>] [--thinking <level>] [--system-prompt <text>] [--fast-provider <id>] [--fast-model <id>] [--fast-thinking <level>] [--fast-system-prompt <text> | --clear-fast true]",
+    options: [
+      ...PLANNER_FIELDS,
+      ...PLANNER_FIELDS.map((field) => ({ ...field, name: `fast-${field.name}`, description: `快脑 · ${field.description}` })),
+      { name: "clear-fast", placeholder: "<true>", description: "清除快脑配置" },
+    ],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "agent config");
+      const args: Record<string, unknown> = plannerPatch(ctx.options, "");
+      const fast = plannerPatch(ctx.options, "fast-");
+      if (ctx.options["clear-fast"] !== undefined) {
+        if (ctx.options["clear-fast"] !== "true") throw new UsageError("--clear-fast 只接受 true");
+        if (Object.keys(fast).length) throw new UsageError("--clear-fast 不能与 --fast-* 同时使用");
+        args.fast = null;
+      } else if (Object.keys(fast).length) args.fast = fast;
+      return { operation: "planner_config", args };
+    },
+    format: formatJson,
+  },
+  {
+    key: "goal list", tokens: ["goal", "list"], summary: "列出持久目标及其检查点",
+    usage: "lumine-cli goal list", options: [], positionals: [],
+    build(ctx) {
+      noArguments(ctx, "goal list");
+      return { operation: "list_goals", args: {} };
+    },
+    format: formatJson,
+  },
+  lifecycleCommand("goal", "status", "goal_status", "查询持久目标状态与验证进度"),
+  lifecycleCommand("goal", "resume", "resume_goal", "重新观察当前游戏并恢复原目标"),
+  lifecycleCommand("goal", "pause", "pause_goal", "暂停目标并释放当前输入"),
+  lifecycleCommand("goal", "abort", "cancel_goal", "取消目标并清理其后台任务"),
+  {
+    key: "task list", tokens: ["task", "list"], summary: "按目标、会话及运行状态查询后台任务",
+    usage: "lumine-cli task list [--goal-id <id>] [--session-id <id>] [--active true|false]",
+    options: [SESSION_OPTION, { name: "goal-id", placeholder: "<id>", description: "持久目标标识" },
+      { name: "active", placeholder: "<true|false>", description: "只列出运行中或已结束的任务" }],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "task list");
+      const goalId = ctx.options["goal-id"];
+      const active = ctx.options.active;
+      if (goalId !== undefined && !SESSION_ID.test(goalId)) throw new UsageError("目标标识必须是 32 位十六进制");
+      if (active !== undefined && !["true", "false"].includes(active)) throw new UsageError("--active 只能是 true 或 false");
+      return { operation: "list_tasks", args: { ...sessionArgs(ctx), ...(goalId && { goal_id: goalId }),
+        ...(active !== undefined && { active: active === "true" }) } };
+    },
+    format: formatJson,
+  },
+  lifecycleCommand("task", "status", "task_status", "查询后台任务状态与回执"),
+  lifecycleCommand("task", "cancel", "cancel_task", "取消后台任务并释放该任务的输入"),
+  {
     key: "session list",
     tokens: ["session", "list"],
     summary: "列出本地会话与回放清单",
@@ -845,6 +1226,38 @@ export const COMMANDS: CommandSpec[] = [
       if (!sessionId) throw new UsageError("session replay 需要会话标识");
       if (!SESSION_ID.test(sessionId)) throw new UsageError("会话标识必须是 32 位十六进制");
       return { operation: "session_replay", args: { session_id: sessionId } };
+    },
+    format: formatJson,
+  },
+  {
+    key: "session finish",
+    tokens: ["session", "finish"],
+    summary: "结束当前会话、释放输入并收尾录像",
+    usage: "lumine-cli session finish [--session-id <id>]",
+    options: [SESSION_OPTION],
+    positionals: [],
+    build(ctx) {
+      noArguments(ctx, "session finish");
+      return { operation: "finish_session", args: sessionArgs(ctx) };
+    },
+    format: formatJson,
+  },
+  {
+    key: "session frame",
+    tokens: ["session", "frame"],
+    summary: "读取归档帧的 JPEG 数据",
+    usage: "lumine-cli session frame <session_id> <frame_id>",
+    options: [],
+    positionals: [
+      { name: "session_id", description: "会话标识", required: true },
+      { name: "frame_id", description: "帧编号或 frames/00000000.jpg", required: true },
+    ],
+    build(ctx) {
+      const [sessionId, frameId] = ctx.positionals;
+      if (ctx.positionals.length !== 2) throw new UsageError("session frame 需要会话与帧标识");
+      if (!SESSION_ID.test(sessionId)) throw new UsageError("会话标识必须是 32 位十六进制");
+      if (!/^(?:\d{1,8}|frames\/\d{8}\.jpg)$/.test(frameId)) throw new UsageError("帧标识无效");
+      return { operation: "session_frame", args: { session_id: sessionId, frame_id: frameId } };
     },
     format: formatJson,
   },
@@ -913,6 +1326,18 @@ export const COMMANDS: CommandSpec[] = [
       return { operation: "get_logs", args };
     },
     format: formatLogs,
+  },
+  {
+    key: "logs clear",
+    tokens: ["logs", "clear"],
+    summary: "清空工作台持久化运行日志",
+    usage: "lumine-cli logs clear",
+    options: [], positionals: [],
+    build(ctx) {
+      noArguments(ctx, "logs clear");
+      return { operation: "clear_logs", args: {} };
+    },
+    format: formatJson,
   },
 ];
 

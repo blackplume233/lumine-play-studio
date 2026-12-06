@@ -7,23 +7,35 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AgentRun, EventType, redact } from './ag-ui.mjs';
 import { StudioLogger } from './logger.mjs';
 import { localMedia, SESSION_ID, sessionFile, sessionFrame } from './media.mjs';
+import { frameAgeMs } from './obs-bridge.mjs';
+import { SessionRuntime } from './session.mjs';
 import { Worker } from './worker.mjs';
 import { GAME_TOOL_NAMES, SEMANTIC_TOOLS, validateGameTool } from './game-tools.mjs';
+import { GoalStore } from './goal-store.mjs';
+import { BackgroundTasks } from './background-tasks.mjs';
 
 const ZERO = { keys: [], dx: 0, dy: 0, wheel: 0, accepted: false };
 const TOOLS = new Set(['observe_game', 'execute_subgoal', 'stop_execution', 'request_handoff',
   'wait_and_observe', 'focus_game', 'get_studio_context', 'inspect_recent_decisions', ...GAME_TOOL_NAMES]);
-const CONTROLLED = new Set(['set_autonomy', 'set_external_access', 'resolve_approval', 'focus_pause', 'resume', 'planner_config', 'finish_session', 'clear_logs']);
-const QUIET_OPS = new Set(['state', 'get_logs', 'get_goal_status']);
+const GOAL_TOOLS = new Set(['goal_checkpoint', 'set_timer', 'cancel_timer', 'watch_game', 'list_tasks', 'task_status', 'cancel_task']);
+const WAKE_CONDITIONS = new Set(['task', 'any_task', 'world_epoch', 'state']);
+const QUIET_OPS = new Set(['state', 'get_logs', 'get_goal_status', 'diag_snapshot', 'list_goals', 'goal_status', 'list_tasks', 'task_status']);
 const EXTERNAL = new Set(['cli', 'mcp']);
 const AUTONOMY = new Set(['advise', 'approve', 'delegate']);
-const GRANT_ARM_MS = 30_000;
+const FOREGROUND_WAIT_MS = 30_000;
+const FOCUS_RETRY_MS = 1000;
+const OBSERVE_WAIT_MS = 2000;
+const UIPI_HINT = '目标游戏以管理员权限运行，输入和跨权限窗口采集受 UIPI 限制。建议以管理员身份启动 Studio。';
 const MODEL_CONFIG_FIELDS = ['backend', 'active_model_dir', 'saved_models', 'saved_remotes', 'launch_options',
   'ssh_config', 'endpoint', 'api_token', 'inference_api', 'api_profiles', 'active_api_profile'];
-const EXTERNAL_MUTATIONS = new Set(['attach_window', 'select_preset', 'launch_game', 'import_extension', 'control_server',
-  'repair_shard', 'test_single_frame', 'execute_subgoal', 'stop_execution', 'request_handoff', 'delegate_goal', 'abort_goal']);
+const EXTERNAL_MUTATIONS = new Set(['attach_window', 'focus_game', 'select_preset', 'launch_game', 'import_extension', 'control_server',
+  'repair_shard', 'test_single_frame', 'execute_subgoal', 'stop_execution', 'request_handoff', 'delegate_goal', 'abort_goal',
+  'resume_goal', 'pause_goal', 'cancel_goal', 'cancel_task', 'planner_config', 'finish_session',
+  'set_autonomy', 'set_external_access', 'set_auto_focus', 'resolve_approval', 'focus_pause', 'focus_transition', 'resume', 'clear_logs']);
 const TACTICAL_EVENTS = new Set(['ui_mode_entered', 'motor_stalled', 'cursor_visibility_changed', 'world_epoch_changed']);
 const MOTOR_COMMANDS = new Set(['start_motor', 'update_goal', 'pause_motor', 'stop_motor']);
+const PLANNER_FIELDS = ['provider', 'model', 'thinking_level', 'system_prompt'];
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const GAME_INPUT = new Set([...MOTOR_COMMANDS, ...SEMANTIC_TOOLS]);
 
 function validateGameOperation(operation, args) {
@@ -34,10 +46,39 @@ function validateGameOperation(operation, args) {
 function workerResult(result) {
   if (result?.code && result.error) {
     const conflicts = ['stale_world_epoch', 'stale_session', 'stale_motor', 'busy'];
-    const status = result.code === 'input_not_authorized' ? 403 : conflicts.includes(result.code) ? 409 : 400;
+    const status = ['input_not_authorized', 'elevation_required'].includes(result.code) ? 403
+      : conflicts.includes(result.code) ? 409 : 400;
     throw new ControlError(result.code, result.error, status);
   }
   return result;
+}
+
+function previewOf(id, frame) {
+  if (!frame) return null;
+  return {
+    elapsed: frame.elapsed,
+    frame_id: frame.frame_id,
+    width: frame.width,
+    height: frame.height,
+    captured_at: Number.isFinite(frame.captured_at) ? frame.captured_at : null,
+    age_ms: frameAgeMs(frame.captured_at),
+    file: frame.file,
+    url: localMedia(id, frame.file),
+  };
+}
+
+function frameNewer(incoming, current) {
+  if (!incoming) return false;
+  if (!current) return true;
+  const incomingAt = Number.isFinite(incoming.captured_at) ? incoming.captured_at : null;
+  const currentAt = Number.isFinite(current.captured_at) ? current.captured_at : null;
+  if (incomingAt !== null && currentAt !== null) {
+    return incomingAt > currentAt
+      || (incomingAt === currentAt && (incoming.frame_id ?? -1) >= (current.frame_id ?? -1));
+  }
+  if (incomingAt !== null) return true;
+  if (currentAt !== null) return false;
+  return (incoming.frame_id ?? -1) >= (current.frame_id ?? -1);
 }
 export const CALLERS = new Set(['cli', 'mcp', 'browser']);
 
@@ -60,6 +101,18 @@ function optional(value, name, limit) {
 
 function sessionId(value) {
   if (typeof value !== 'string' || !SESSION_ID.test(value)) throw new ControlError('invalid_argument', '会话标识无效');
+  return value.toLowerCase();
+}
+
+function goalId(value) {
+  if (typeof value !== 'string' || !SESSION_ID.test(value)) throw new ControlError('invalid_argument', '目标标识无效');
+  return value.toLowerCase();
+}
+
+function taskId(value) {
+  if (typeof value !== 'string' || !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(value)) {
+    throw new ControlError('invalid_argument', '后台任务标识无效');
+  }
   return value.toLowerCase();
 }
 
@@ -194,6 +247,35 @@ function normalizeApiProfiles(raw, existing, fallback) {
   return [...profiles.values()];
 }
 
+function plannerRole(patch, previous, label) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)
+    || Object.keys(patch).some((key) => !PLANNER_FIELDS.includes(key))) throw new ControlError('invalid_argument', `${label} 配置无效`);
+  const role = { ...previous };
+  for (const [key, max] of [['provider', 120], ['model', 220]]) {
+    if (patch[key] !== undefined) role[key] = text(patch[key], `${label}.${key}`, max).trim();
+  }
+  if (Boolean(role.provider) !== Boolean(role.model)) throw new ControlError('invalid_argument', `${label} 需要同时配置 provider 和 model`);
+  if (patch.thinking_level !== undefined) {
+    if (!THINKING_LEVELS.includes(patch.thinking_level)) throw new ControlError('invalid_argument', `${label}.thinking_level 无效`);
+    role.thinking_level = patch.thinking_level;
+  }
+  if (patch.system_prompt !== undefined) {
+    if (typeof patch.system_prompt !== 'string' || patch.system_prompt.length > 8000) throw new ControlError('invalid_argument', `${label}.system_prompt 最多 8000 个字符`);
+    role.system_prompt = patch.system_prompt;
+  }
+  return role;
+}
+
+function savedPlannerFields(settings) {
+  const { thinking_level, system_prompt, fast } = settings;
+  let savedFast = null;
+  if (fast?.provider && fast?.model) {
+    try { savedFast = plannerRole(fast, {}, 'fast'); } catch { /* Load the valid single-model configuration. */ }
+  }
+  return { ...(THINKING_LEVELS.includes(thinking_level) && { thinking_level }),
+    ...(typeof system_prompt === 'string' && system_prompt.length <= 8000 && { system_prompt }), fast: savedFast };
+}
+
 function publicApi({ api_token, ...profile }) {
   return { ...profile, has_api_token: Boolean(api_token) };
 }
@@ -208,8 +290,8 @@ function externalMutation(operation, args) {
   return EXTERNAL_MUTATIONS.has(operation) || GAME_INPUT.has(operation);
 }
 
-function toolArgs({ instruction, reason, seconds, limit, max_steps, max_seconds, thinking_mode, reset }) {
-  return { instruction, reason, seconds, limit, max_steps, max_seconds, thinking_mode, reset };
+function toolArgs({ instruction, reason, seconds, limit, max_steps, max_seconds, thinking_mode, reset, stop_on_epoch_change, stop_on_state_change }) {
+  return { instruction, reason, seconds, limit, max_steps, max_seconds, thinking_mode, reset, stop_on_epoch_change, stop_on_state_change };
 }
 
 function normalizeSshConfig(raw, base = DEFAULT_SSH_CONFIG, requireHost = false) {
@@ -328,8 +410,10 @@ function readSettings(path, root) {
       preset: settings.preset ?? null,
       autonomy: AUTONOMY.has(settings.autonomy) ? settings.autonomy : 'approve',
       allow_external: settings.allow_external === true,
+      auto_focus: settings.auto_focus !== false,
       provider: typeof settings.provider === 'string' ? settings.provider : '',
       model: typeof settings.model === 'string' ? settings.model : '',
+      ...savedPlannerFields(settings),
       backend,
       active_model_dir,
       saved_models,
@@ -344,6 +428,7 @@ function readSettings(path, root) {
       preset: null,
       autonomy: 'approve',
       allow_external: false,
+      auto_focus: true,
       provider: '',
       model: '',
       backend: 'local',
@@ -369,17 +454,22 @@ export class Kernel extends EventEmitter {
   #plannerBinding;
   #transition;
   #closing = false;
-  #previewTimer;
   #execution;
   #motor;
   #latestFrame;
+  #lastFrameSeen;
+  #lastPlannerError;
   #latestEvent;
   #tacticalEvent;
   #activeGameInputs = new Set();
   #latestPending;
   #publishingLatest = false;
   #configuringApi = false;
+  #configuringPlanner = false;
   #grantLoss = null;
+  #goals;
+  #tasks = new BackgroundTasks();
+  #resumingGoal = false;
 
   constructor(root, data) {
     super();
@@ -388,23 +478,27 @@ export class Kernel extends EventEmitter {
     this.logger = new StudioLogger(data);
     this.settingsPath = join(data, 'control-settings.json');
     this.settings = readSettings(this.settingsPath, root);
+    this.#goals = new GoalStore(data, (value) => this.#safe(value));
+    this.#tasks.on('wake', (event) => this.#wakeGoal(event));
     this.logger.write('info', 'control', '控制内核已启动', {
       backend: this.settings.backend,
       endpoint: this.#activeApi().base_url,
       log_path: this.logger.path,
     });
-    this.session = new Worker(root, data, 'session');
+    this.session = new SessionRuntime(root, data, (value) => this.#safe(value));
     this.planner = new Worker(root, data, 'planner');
     this.state = {
       owner: this.settings.autonomy === 'advise' ? 'advise' : 'player', autonomy: this.settings.autonomy,
       target: null, session_id: null, preset: this.settings.preset, allow_external: this.settings.allow_external,
-      preview: null, telemetry: ZERO, sash: null, approval: null, agent: { status: 'idle' }, timeline: [], last_decision: null,
+      auto_focus: this.settings.auto_focus,
+      obs: null, preview: null, telemetry: ZERO, sash: null, approval: null, agent: { status: 'idle' }, timeline: [], last_decision: null,
       planner: { provider: this.settings.provider, model: this.settings.model },
       model_config: this.#modelConfigSnapshot(),
       model_runtime: { state: 'idle' },
       tunnel_runtime: { state: 'idle' },
     };
     this.session.on('record', (record) => this.#onSession(record));
+    this.session.on('obs', (record) => this.#onObs(record));
     this.session.on('offline', () => {
       if (!this.#closing) this.#onSessionOffline();
     });
@@ -424,9 +518,9 @@ export class Kernel extends EventEmitter {
     if (delta.length) this.emit('event', { type: EventType.STATE_DELTA, delta, timestamp: Date.now() });
   }
 
-  #saveSettings() {
+  #saveSettings(settings = this.settings) {
     const temporary = `${this.settingsPath}.new`;
-    writeFileSync(temporary, `${JSON.stringify(this.settings, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
     renameSync(temporary, this.settingsPath);
   }
 
@@ -466,9 +560,51 @@ export class Kernel extends EventEmitter {
     this.#timeline('control', { type: 'stop', reason: 'Windows 执行端已退出', owner: this.state.owner });
     this.#binding = undefined;
     this.#plannerBinding = undefined;
+    this.planner.notify('close_binding', { session_id: this.state.session_id }, { start: false });
     this.#latestFrame = undefined;
+    this.#lastFrameSeen = undefined;
     this.#latestEvent = undefined;
-    this.#change({ target: null, session_id: null, preview: null, telemetry: ZERO, sash: null, timeline: [], last_decision: null });
+    this.#change({ target: null, session_id: null, obs: null, preview: null, telemetry: ZERO, sash: null, timeline: [], last_decision: null });
+  }
+
+  #onObs(record) {
+    const id = this.state.session_id;
+    if (!id || (record && record.session_id !== id)) return;
+    const { latest, ...status } = record ?? {};
+    const previous = this.state.preview;
+    const previousObs = this.state.obs;
+    const statusAt = Number.isFinite(record?.status_at) ? record.status_at : Date.now();
+    const usable = !['starting', 'unreachable', 'offline'].includes(record?.state);
+    const previousFrame = this.#latestFrame;
+    let nextFrame;
+    if (usable && latest) {
+      const candidate = { ...latest, session_id: id, observed_at: statusAt };
+      nextFrame = frameNewer(candidate, previousFrame) ? candidate : previousFrame;
+    } else if (previousFrame && statusAt < (previousFrame.observed_at ?? 0)) {
+      // A status request started before a successful explicit observation may
+      // still report the previous pending evidence; keep that observation.
+      nextFrame = previousFrame;
+    } else {
+      nextFrame = undefined;
+    }
+    this.#latestFrame = nextFrame;
+    const elevated = Boolean(record?.uipi_elevated || this.state.target?.uipi_elevated);
+    const obs = record && { ...status, frame_changed: record.frame_hash_changed ?? false,
+      uipi_elevated: elevated, target_integrity: record.target_integrity ?? this.state.target?.target_integrity,
+      hint: elevated ? UIPI_HINT : null };
+    if (obs?.last_error && obs.last_error !== previousObs?.last_error) {
+      this.logger.write('warn', 'obs', this.#safe(obs.last_error));
+    }
+    const preview = previewOf(id, nextFrame);
+    const changed = Boolean(previous) !== Boolean(preview)
+      || previousObs?.state !== obs?.state
+      || Boolean(previousObs?.last_error) !== Boolean(obs?.last_error);
+    if (nextFrame) this.#lastFrameSeen = nextFrame;
+    this.#change({ obs, preview });
+    if (changed || (Number.isFinite(obs?.unique_frames) && obs.unique_frames > (previousObs?.unique_frames ?? 0))) {
+      this.#tasks.signal({ type: 'state', session_id: id, frame_id: preview?.frame_id });
+    }
+    if (changed) this.#publishLatest(id);
   }
 
   #onSession(record) {
@@ -476,16 +612,7 @@ export class Kernel extends EventEmitter {
       this.logger.write('error', 'session', this.#safe(String(record.error)));
     }
     if (record.session_id === this.state.session_id) {
-      if (record.type === 'frame') {
-        this.#latestFrame = record;
-        const { elapsed, frame_id, file, width, height } = record;
-        this.#change({ preview: { elapsed, frame_id, width, height, url: localMedia(record.session_id, file) } });
-        if (this.#previewTimer) this.#previewTimer.refresh();
-        else this.#previewTimer = setTimeout(() => {
-          this.#previewTimer = undefined;
-          this.#change({ preview: null });
-        }, 2200).unref();
-      } else if (record.type === 'telemetry') {
+      if (record.type === 'telemetry') {
         const { held, keys, dx, dy, wheel, accepted, slice, elapsed, input_sent, request_id } = record;
         this.#change({ telemetry: { keys: held ?? keys ?? [], dx, dy, wheel, accepted, slice, elapsed, input_sent, request_id },
           ...(record.sash === undefined ? {} : { sash: record.sash }) });
@@ -499,14 +626,16 @@ export class Kernel extends EventEmitter {
             this.#grantLoss = null;
             this.#change({ owner: 'agent' });
           } else if (record.state === 'suspended') {
-            this.#clearMotor();
+            this.#clearMotor(undefined, 'failed', { stop_reason: 'focus_lost' });
+            void this.#tasks.cancelWhere((task) => task.session_id === record.session_id && task.type === 'sequence', record.reason)
+              .catch((error) => this.logger.write('error', 'session', this.#safe(error.message)));
             this.#change({ owner: 'player', telemetry: ZERO });
           } else if (['expired', 'revoked'].includes(record.state)) {
-            this.#invalidate({ cancelRun: true });
+            this.#invalidate({ cancelRun: true, goalStatus: 'interrupted', reason: record.reason });
             this.#timeline('control', { type: 'stop', reason: record.reason, owner: this.state.owner });
           }
         } else if (this.#execution?.oneShot && this.#execution.grantId === record.grant_id && ['expired', 'revoked'].includes(record.state)) {
-          this.#invalidate({ cancelRun: true });
+          this.#invalidate({ cancelRun: true, goalStatus: 'interrupted', reason: record.reason });
           this.#timeline('control', { type: 'stop', reason: record.reason, owner: this.state.owner });
         }
       } else if (record.type === 'game_event' && TACTICAL_EVENTS.has(record.event)) {
@@ -535,10 +664,16 @@ export class Kernel extends EventEmitter {
   #traceDecision(id, decision, phase) {
     const { request_id, frame, frame_id, elapsed, after_frame, after_frame_id, thoughts, steps_executed,
       step, duration, instruction, error, input_sent, stop_reason, source, motor_id, goal_epoch, world_epoch } = decision;
+    const actions = phase === 'step' && Array.isArray(decision.actions) ? decision.actions : undefined;
+    const slices = phase === 'step' && Array.isArray(decision.slices) ? decision.slices : undefined;
+    const diagnostic = phase === 'step' && typeof decision.diagnostic === 'boolean' ? decision.diagnostic : undefined;
     this.#timeline('model', { type: 'decision', phase, request_id, frame, frame_id, frame_elapsed: elapsed,
       frame_url: localMedia(id, frame), after_frame, after_frame_id, after_frame_url: localMedia(id, after_frame),
       thoughts, steps_executed, step, duration, instruction, error, input_sent, stop_reason,
-      source, motor_id, goal_epoch, world_epoch }, id);
+      source, motor_id, goal_epoch, world_epoch,
+      ...(actions === undefined ? {} : { actions }),
+      ...(slices === undefined ? {} : { slices }),
+      ...(diagnostic === undefined ? {} : { diagnostic }) }, id);
   }
 
   #onPlanner(record) {
@@ -561,6 +696,7 @@ export class Kernel extends EventEmitter {
         text: this.#safe(text).slice(0, 16_000), thinking_summary: this.#safe(thinking).slice(0, 1500),
         status, error }, run.id);
       run.recordedTurn = true;
+      run.recordedError = error;
     }
     run.turn = { text: '', thinking: '' };
   }
@@ -578,14 +714,15 @@ export class Kernel extends EventEmitter {
     return true;
   }
 
-  #invalidate({ cancelRun = false, owner, keepApproval = false } = {}) {
+  #invalidate({ cancelRun = false, owner, keepApproval = false, goalStatus = 'interrupted', reason } = {}) {
     ++this.#epoch;
     this.#authority = undefined;
     this.#execution = undefined;
-    this.#clearMotor();
+    this.#clearMotor(undefined, 'cancelled', { stop_reason: 'revoked' });
     this.#activeGameInputs.clear();
     if (!keepApproval) this.#dismissApproval(false);
     if (cancelRun && this.#activeRun && !this.#activeRun.cancelled) {
+      this.#activeRun.goalEnd ??= { status: goalStatus, reason };
       this.#activeRun.cancelled = true;
       this.#activeRun.controller.abort();
       this.#change({ agent: { ...this.state.agent, status: 'cancelled' } });
@@ -595,9 +732,9 @@ export class Kernel extends EventEmitter {
     this.#change({ owner: next, telemetry: ZERO });
   }
 
-  async stop(reason, { cancelRun = true, owner, keepApproval = false, caller = 'system' } = {}) {
+  async stop(reason, { cancelRun = true, owner, keepApproval = false, caller = 'system', goalStatus = 'interrupted' } = {}) {
     if (this.#authority) this.#grantLoss = reason;
-    this.#invalidate({ cancelRun, owner, keepApproval });
+    this.#invalidate({ cancelRun, owner, keepApproval, goalStatus, reason });
     let stopped;
     try {
       stopped = this.state.session_id
@@ -607,10 +744,6 @@ export class Kernel extends EventEmitter {
       this.#timeline('control', { type: 'stop', owner: this.state.owner, reason, released: stopped?.released, caller });
     }
     return stopped;
-  }
-
-  disconnected(caller) {
-    if (this.#authority || this.#execution || this.#approval) void this.stop('控制客户端已断开', { caller }).catch(() => {});
   }
 
   #sessionMatch(requested) {
@@ -641,7 +774,7 @@ export class Kernel extends EventEmitter {
   }
 
   async #rebind(action, caller) {
-    if (this.#transition || this.#configuringApi) throw new ControlError('busy', '正在切换游戏会话或推理 API', 409);
+    if (this.#transition || this.#configuringApi || this.#configuringPlanner) throw new ControlError('busy', '正在切换游戏会话或模型配置', 409);
     const transition = Symbol();
     this.#transition = transition;
     try {
@@ -652,9 +785,11 @@ export class Kernel extends EventEmitter {
       if (previous) await this.session.request('finish', { caller }, 240_000);
       this.#binding = undefined;
       this.#plannerBinding = undefined;
+      if (previous) this.planner.notify('close_binding', { session_id: this.state.session_id }, { start: false });
       this.#latestFrame = undefined;
+      this.#lastFrameSeen = undefined;
       this.#latestEvent = undefined;
-      this.#change({ target: null, session_id: null, preview: null, telemetry: ZERO, sash: null, timeline: [], last_decision: null });
+      this.#change({ target: null, session_id: null, obs: null, preview: null, telemetry: ZERO, sash: null, timeline: [], last_decision: null });
       if (!binding) return { finished: true };
       this.#persistPreset(binding);
       if (!hwnd) return { preset: this.state.preset, target: null, session_id: null };
@@ -664,6 +799,7 @@ export class Kernel extends EventEmitter {
       this.#binding = binding;
       this.#sessionOrigins.set(attached.session_id, origin);
       this.#change({ target: attached.target, session_id: attached.session_id });
+      this.#onObs(this.session.obs.snapshot());
       this.#timeline('control', { type: 'attached', owner: this.state.owner, title: attached.target.title, caller });
       return attached;
     } finally {
@@ -676,12 +812,17 @@ export class Kernel extends EventEmitter {
     if (!AUTONOMY.has(mode) || typeof external !== 'boolean') throw new ControlError('invalid_argument', '自主权挡位无效');
     if (this.#transition) throw denied('正在切换游戏会话');
     const id = mode === 'delegate' ? this.#sessionMatch() : undefined;
+    if (id && this.state.autonomy === 'delegate' && this.#authority?.session === id
+        && this.#authority.armed && external === this.settings.allow_external) {
+      if (this.state.owner !== 'agent') await this.#autoFocus(id, caller);
+      return this.state;
+    }
     const epoch = this.#epoch + 1;
     const externalChanged = external !== this.settings.allow_external;
     Object.assign(this.settings, { autonomy: mode, allow_external: external });
     this.#saveSettings();
     const stopped = this.stop('玩家变更自主权挡位', { caller,
-      cancelRun: EXTERNAL.has(this.#activeRun?.caller) && (mode !== 'delegate' || !external),
+      cancelRun: EXTERNAL.has(this.#activeRun?.caller) && (mode === 'advise' || !external),
       owner: mode === 'advise' ? 'advise' : 'player' });
     this.#change({ autonomy: mode, allow_external: external });
     this.#timeline('control', { type: 'autonomy', mode, owner: this.state.owner, caller });
@@ -692,7 +833,7 @@ export class Kernel extends EventEmitter {
     const authority = { session: id, grantId: randomUUID().replaceAll('-', ''), armed: false };
     this.#authority = authority;
     try {
-      await this.session.request('grant', { session_id: id, grant_id: authority.grantId, mode: 'delegate', duration_ms: 30 * 60_000, caller });
+      await this.session.request('grant', { session_id: id, grant_id: authority.grantId, mode: 'delegate', caller });
       if (authority !== this.#authority) throw denied('授权请求已取消');
       authority.armed = true;
       this.#grantLoss = null;
@@ -700,6 +841,7 @@ export class Kernel extends EventEmitter {
       if (authority === this.#authority) await this.stop('授权失败', { caller, cancelRun: false });
       throw error;
     }
+    await this.#autoFocus(id, caller);
     return this.state;
   }
 
@@ -718,6 +860,22 @@ export class Kernel extends EventEmitter {
     return { allow_external: external };
   }
 
+  #setAutoFocus(auto_focus) {
+    if (typeof auto_focus !== 'boolean') throw new ControlError('invalid_argument', 'auto_focus 必须是布尔值');
+    if (this.settings.auto_focus !== auto_focus) {
+      this.#saveSettings({ ...this.settings, auto_focus });
+      this.settings.auto_focus = auto_focus;
+      this.#change({ auto_focus });
+    }
+    return { auto_focus };
+  }
+
+  #autoFocus(session_id, caller) {
+    if (this.settings.auto_focus && this.state.autonomy === 'delegate' && this.state.session_id === session_id) {
+      return this.session.request('focus', { session_id, caller }, 1500).catch(() => {});
+    }
+  }
+
   #requireDelegate(caller) {
     if (this.state.autonomy === 'advise') throw denied('仅建议挡位禁止发送键鼠');
     const authority = this.#authority;
@@ -725,27 +883,36 @@ export class Kernel extends EventEmitter {
     const external = EXTERNAL.has(caller);
     if (this.state.autonomy !== 'delegate') {
       throw denied(trusted
-        ? '当前是「审批执行」挡位，连续或无人值守执行需要在工作台切换到「委托托管」'
-        : '外部调用需要先在工作台切换到「委托托管」，并开启 CLI/MCP 执行权限');
+        ? '当前是「审批执行」挡位，连续或无人值守执行需要切换到「委托托管」'
+        : '外部连续执行需要「委托托管」和 CLI/MCP 执行权限');
     }
     if (!authority) {
-      throw denied(`当前会话没有生效的委托授权${this.#grantLoss ? `（${this.#grantLoss}）` : ''}：请在工作台点击「委托托管」，并在 30 秒内把游戏切回前台`);
+      throw denied(`当前会话没有生效的委托授权${this.#grantLoss ? `（${this.#grantLoss}）` : ''}：请重新授权`);
     }
     if (authority.session !== this.state.session_id) {
-      throw denied('委托授权属于上一个游戏会话，请为当前会话重新点击「委托托管」');
+      throw denied('委托授权属于上一个游戏会话，请为当前会话重新授权');
     }
     if (!authority.armed) {
-      throw denied('委托授权正在等待游戏回到前台（30 秒内有效），请把游戏窗口切回前台');
+      throw denied('委托授权正在提交，请稍后重试');
     }
     if (!(trusted || (external && this.settings.allow_external))) {
-      throw denied(external ? 'CLI/MCP 外部调用还需在工作台开启「外部执行」权限' : '当前调用方没有发送键鼠的权限');
+      throw denied(external ? 'CLI/MCP 外部调用还需开启「外部执行」权限' : '当前调用方没有发送键鼠的权限');
     }
     return authority;
   }
 
+  #canApprove(caller) {
+    return this.state.autonomy === 'approve' && (caller === 'ui' || (EXTERNAL.has(caller) && this.settings.allow_external));
+  }
+
+  #requireGoalAccess(caller) {
+    if (caller !== 'ui' && !this.#canApprove(caller)) this.#requireDelegate(caller);
+  }
+
   async #waitForGrant(epoch, id, signal, caller, grantId, authority, { waitForIdle = true, allowResume = true } = {}) {
-    const deadline = performance.now() + GRANT_ARM_MS;
-    let focusRequested = false;
+    const deadline = performance.now() + FOREGROUND_WAIT_MS;
+    let nextFocus = -Infinity;
+    let focused = false;
     const check = () => {
       if (this.#epoch !== epoch || signal?.aborted || this.state.session_id !== id) throw denied('操作授权已作废');
       if (authority && this.#requireDelegate(caller) !== authority) throw denied('操作授权已作废');
@@ -754,22 +921,21 @@ export class Kernel extends EventEmitter {
       check();
       const status = await this.session.request('status', { session_id: id }, 1500);
       check();
-      if (status.session_id !== id) break;
-      if (status.granted && status.focused && status.grant?.id === grantId && (!waitForIdle || !status.inflight)) return;
+      if (status.session_id !== id) throw denied('游戏会话已切换');
+      if (status.target?.uipi_elevated) throw denied(UIPI_HINT);
+      focused = status.focused;
+      if (status.granted && focused && status.grant?.id === grantId && (!waitForIdle || !status.inflight)) return;
+      const pending = (status.grant_pending && status.grant?.id === grantId) || status.suspended_grant_id === grantId;
+      if (!pending && !(status.granted && status.grant?.id === grantId)) throw denied('当前会话的执行授权已失效');
       if (!allowResume) break;
-      if (authority && status.suspended_grant_id === authority.grantId) {
-        try {
-          await this.session.request('grant', { session_id: id, mode: 'delegate', resume_grant_id: authority.grantId, caller });
-        } catch { throw denied('前台授权已作废，请在工作台重新授权'); }
-        check();
-      } else if (!status.grant_pending && !status.granted) break;
-      if (authority && !focusRequested && !status.focused) {
-        focusRequested = true;
-        await this.session.request('focus', { session_id: id, caller }, 1500).catch(() => {});
+      if (authority && this.settings.auto_focus && !focused && !status.focus_transition && performance.now() >= nextFocus) {
+        await this.#autoFocus(id, caller);
+        nextFocus = performance.now() + FOCUS_RETRY_MS;
       }
       await delay(60, undefined, { signal });
     } while (performance.now() < deadline);
-    throw denied('请将已绑定的游戏切回前台，并重新授权');
+    if (focused && waitForIdle) throw new ControlError('busy', '已绑定游戏窗口仍有动作在执行', 409);
+    throw denied(this.settings.auto_focus ? '未能将已绑定游戏窗口切到前台' : '已绑定的游戏窗口未在前台，请切回游戏');
   }
 
   async #execute(args, caller, signal, oneShot = false, source = caller) {
@@ -789,29 +955,24 @@ export class Kernel extends EventEmitter {
     }
     const id = this.#sessionMatch(args.session_id);
     const epoch = this.#epoch;
-    if (signal?.aborted || (oneShot && this.state.autonomy !== 'approve')) throw denied('操作授权已作废');
+    if (signal?.aborted || (oneShot && !this.#canApprove(caller))) throw denied('操作授权已作废');
     const grantId = authority?.grantId ?? randomUUID().replaceAll('-', '');
     const execution = { caller, oneShot, grantId };
     this.#execution = execution;
-    const onAbort = () => { if (this.#execution === execution) this.disconnected(caller); };
-    signal?.addEventListener('abort', onAbort, { once: true });
+    const onAbort = () => {
+      if (this.#execution === execution) void this.stop('一次审批请求已取消', { caller, cancelRun: false }).catch(() => {});
+    };
+    if (oneShot) signal?.addEventListener('abort', onAbort, { once: true });
     try {
       if (oneShot) await this.session.request('grant', { session_id: id, grant_id: grantId, mode: 'once', duration_ms: 30_000, caller });
       await this.#waitForGrant(epoch, id, signal, caller, grantId, authority);
       if (epoch !== this.#epoch || signal?.aborted) throw denied('操作授权已作废');
       if (authority) this.#requireDelegate(caller);
       this.#change({ owner: 'agent' });
-      const result = workerResult(await this.session.request('execute', { session_id: id, grant_id: grantId, instruction, caller: source, ...options }, 105_000));
+      const result = workerResult(await this.session.request('execute', { session_id: id, grant_id: grantId, instruction,
+        caller: source, signal, ...options }, 105_000));
+      if (signal?.aborted) throw denied('执行请求已取消');
       return this.#decision(id, result);
-    } catch (error) {
-      if (epoch !== this.#epoch || signal?.aborted) throw denied('操作授权已作废');
-      if (execution === this.#execution) {
-        // A focus change can race the worker's execute admission check.
-        const status = authority && await this.session.request('status', { session_id: id }, 1500).catch(() => null);
-        if (epoch !== this.#epoch || signal?.aborted || status?.suspended_grant_id === grantId) throw denied('游戏需在前台才能执行');
-        await this.stop('执行已中止', { cancelRun: false, caller }).catch(() => {});
-      }
-      throw error;
     } finally {
       signal?.removeEventListener('abort', onAbort);
       if (execution === this.#execution) {
@@ -821,18 +982,22 @@ export class Kernel extends EventEmitter {
     }
   }
 
-  #clearMotor(motor = this.#motor) {
+  #clearMotor(motor = this.#motor, status = 'completed', result) {
     if (!motor || motor !== this.#motor) return;
     this.#motor = undefined;
     this.#tacticalEvent = undefined;
     motor.signal?.removeEventListener('abort', motor.onAbort);
+    this.#tasks.settle(motor.id, status, result);
   }
 
   #motorEvent(record) {
     const motor = this.#motor;
     if (motor && record.motor_id === motor.id && record.state === 'stopped') {
       motor.stopped = true;
-      this.#clearMotor(motor);
+      const stop_reason = record.stop_reason ?? record.reason;
+      const status = motor.cancelling || stop_reason === 'stop_motor' ? 'cancelled'
+        : stop_reason === 'completed' ? 'completed' : 'failed';
+      this.#clearMotor(motor, status, { stop_reason });
     }
     this.#timeline('model', { ...record, source: 'motor_slice' });
     this.#publishLatest(record.session_id);
@@ -840,7 +1005,7 @@ export class Kernel extends EventEmitter {
 
   #motorCurrent(motor) {
     return !!motor && motor === this.#motor && motor.session === this.state.session_id
-      && motor.authority === this.#authority && !motor.signal?.aborted
+      && motor.authority === this.#authority && !motor.signal?.aborted && !motor.cancelling
       && (!EXTERNAL.has(motor.caller) || this.settings.allow_external);
   }
 
@@ -849,10 +1014,12 @@ export class Kernel extends EventEmitter {
       grant_id: motor.authority.grantId, motor_id: motor.id }, 5000).then(workerResult);
   }
 
-  async #gameOperation(operation, args, caller, signal, { approved = false, source = 'user', tacticalMotor } = {}) {
-    const oneShot = approved && caller === 'ui' && SEMANTIC_TOOLS.has(operation) && this.state.autonomy === 'approve';
+  async #gameOperation(operation, args, caller, signal, options = {}) {
+    const { approved = false, source = 'user', tacticalMotor, goalId: ownerGoal, sequence } = options;
+    if (operation === 'ui_sequence' && !sequence) return this.#sequence(args, caller, signal, options);
+    const oneShot = approved && SEMANTIC_TOOLS.has(operation) && this.#canApprove(caller);
     const authority = oneShot ? undefined : this.#requireDelegate(caller);
-    const fields = validateGameOperation(operation, args);
+    const fields = sequence?.fields ?? validateGameOperation(operation, args);
     const session = this.#sessionMatch(args.session_id);
     const epoch = this.#epoch;
     if (signal?.aborted) throw denied('操作授权已作废');
@@ -863,6 +1030,7 @@ export class Kernel extends EventEmitter {
       ? { id: randomUUID(), authority, session, caller, signal, ready: false }
       : this.#motor;
     if (MOTOR_COMMANDS.has(operation) && !motor) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
+    if (MOTOR_COMMANDS.has(operation) && motor.cancelling) throw new ControlError('busy', '连续执行正在取消', 409);
     if (operation === 'stop_motor' && !motor.submitted) {
       this.#clearMotor(motor);
       return { state: 'stopped', input_sent: false };
@@ -871,15 +1039,19 @@ export class Kernel extends EventEmitter {
       throw new ControlError('busy', '连续执行正在启动', 409);
     }
     if (operation === 'start_motor') {
+      this.#tasks.start({ task_id: motor.id, type: 'motor', session_id: session, goal_id: ownerGoal, cancel: async (reason) => {
+        if (this.#motor !== motor) return;
+        motor.cancelling = true;
+        try {
+          if (motor.submitted) await this.#motorRequest('stop_motor', motor, { caller, source, reason });
+        } catch (error) {
+          if (this.#epoch === epoch && this.#motor === motor) await this.stop('连续执行取消失败，已撤销授权', { caller, cancelRun: false });
+          throw error;
+        } finally { this.#clearMotor(motor, 'cancelled', { stop_reason: reason }); }
+      } });
       motor.onAbort = () => {
         if (this.#motor !== motor) return;
-        this.#clearMotor(motor);
-        if (!motor.submitted) return;
-        void this.#motorRequest('stop_motor', motor, { caller, source, reason: '控制请求已取消' }).catch((error) => {
-          if (!(error instanceof ControlError) && this.#epoch === epoch && !this.#motor) {
-            void this.stop('连续执行无法确认已停止', { caller, cancelRun: false }).catch(() => {});
-          }
-        });
+        void this.#tasks.cancel(motor.id, '控制请求已取消').catch(() => {});
       };
       this.#motor = motor;
       signal?.addEventListener('abort', motor.onAbort, { once: true });
@@ -893,7 +1065,9 @@ export class Kernel extends EventEmitter {
         if (this.#execution) throw new ControlError('busy', '另一个执行请求仍在处理', 409);
         execution = { caller, oneShot, grantId };
         this.#execution = execution;
-        onAbort = () => { if (execution === this.#execution) this.disconnected(caller); };
+        onAbort = () => {
+          if (execution === this.#execution) void this.stop('一次审批请求已取消', { caller, cancelRun: false }).catch(() => {});
+        };
         signal?.addEventListener('abort', onAbort, { once: true });
         await this.session.request('grant', { session_id: session, grant_id: grantId, mode: 'once', duration_ms: 30_000, caller });
       }
@@ -908,15 +1082,24 @@ export class Kernel extends EventEmitter {
       if (operation === 'start_motor') motor.submitted = true;
       const payload = { ...fields, source, caller: source === 'user' ? caller : 'pi',
         ...(tacticalMotor && { motor_id: tacticalMotor.id }) };
-      const result = MOTOR_COMMANDS.has(operation) && motor
+      if (sequence) {
+        sequence.submitted = true;
+        payload.sequence_id = sequence.id;
+        delete payload.background;
+      }
+      const receipt = MOTOR_COMMANDS.has(operation) && motor
         ? await this.#motorRequest(operation, motor, payload)
-        : workerResult(await this.session.request(operation, { ...payload, session_id: session, grant_id: grantId }, 30_000));
+        : await this.session.request(operation, { ...payload, session_id: session, grant_id: grantId }, 30_000);
+      const partial = (sequence && Number.isInteger(receipt?.steps_executed))
+        || (SEMANTIC_TOOLS.has(operation) && (receipt?.input_sent === true || receipt?.code === 'action_unverified'));
+      const result = partial ? receipt : workerResult(receipt);
       if (operation === 'start_motor') {
         if (epoch !== this.#epoch || signal?.aborted || authority !== this.#authority || (motor !== this.#motor && !motor.stopped)) {
           throw denied('操作授权已作废');
         }
         if (this.#motorCurrent(motor)) {
           motor.ready = true;
+          void this.planner.request('prepare_tactical', this.#tacticalOptions(session), 15_000).catch(() => {});
           this.#startTactical();
         }
       }
@@ -924,14 +1107,24 @@ export class Kernel extends EventEmitter {
       if (motor && EXTERNAL.has(caller) && (operation === 'update_goal' || (operation === 'pause_motor' && !fields.paused))) {
         motor.externallyDirected = true;
       }
+      const semantic = SEMANTIC_TOOLS.has(operation) ? await this.#semanticEvidence(session, result) : result;
       this.#timeline('control', { type: operation, source: SEMANTIC_TOOLS.has(operation) ? 'semantic_ui' : 'strategic_goal',
         caller, instruction: fields.instruction, world_epoch: result?.world_epoch ?? fields.expected_epoch,
-        input_sent: result?.input_sent ?? false }, session);
+        input_sent: result?.input_sent ?? false,
+        ...(operation === 'ui_hold_keys' && { duration_ms: result.duration_ms, held_ms: result.held_ms,
+          released: result.released }),
+        ...(sequence && { sequence_id: sequence.id, steps_executed: result.steps_executed,
+          elapsed_ms: result.elapsed_ms, released: result.released, stop_reason: result.stop_reason }),
+        ...(SEMANTIC_TOOLS.has(operation) ? {
+          frame: semantic?.after_frame, frame_id: semantic?.after_frame_id, frame_url: semantic?.after_frame_url,
+          after_frame_error: semantic?.after_frame_error, verification: semantic?.verification,
+          code: result.code, error: result.error,
+        } : {}) }, session);
       this.#publishLatest(session);
-      return result;
+      return semantic;
     } catch (error) {
       if (operation === 'start_motor' && this.#motor === motor) {
-        this.#clearMotor(motor);
+        this.#clearMotor(motor, 'failed', { stop_reason: this.#safe(error.message) });
         if (motor.submitted && !(error instanceof ControlError)) {
           await this.#motorRequest('stop_motor', motor, { caller, source, reason: '启动连续执行失败' }).catch(() => {});
         }
@@ -951,15 +1144,73 @@ export class Kernel extends EventEmitter {
     }
   }
 
+  #sequence(args, caller, signal, options) {
+    const fields = validateGameOperation('ui_sequence', args);
+    const oneShot = options.approved && this.#canApprove(caller);
+    if (fields.background || !oneShot) this.#requireDelegate(caller);
+    const session = this.#sessionMatch(fields.session_id);
+    if (signal?.aborted) throw denied('操作授权已作废');
+    const controller = new AbortController();
+    const sequence = { id: randomUUID(), fields, submitted: false };
+    let work;
+    const summarize = ({ after_image, image, ...receipt }) => this.#safe(receipt);
+    const task = this.#tasks.start({ task_id: sequence.id, type: 'sequence', session_id: session, goal_id: options.goalId,
+      cancel: async (reason) => {
+        controller.abort(new Error(reason));
+        if (sequence.submitted) {
+          try { workerResult(await this.session.request('cancel_ui_sequence', { session_id: session, sequence_id: sequence.id, caller }, 2000)); }
+          catch (error) {
+            if (this.state.session_id === session) await this.stop('动作序列取消失败，已撤销授权', { caller, cancelRun: false });
+            throw error;
+          }
+        }
+        return work.then(summarize, () => undefined);
+      },
+    });
+    const cancel = () => void this.#tasks.cancel(task.task_id, '动作序列请求已取消').catch(() => {});
+    signal?.addEventListener('abort', cancel, { once: true });
+    work = this.#gameOperation('ui_sequence', { session_id: session }, caller, controller.signal, { ...options, sequence });
+    void work.then((receipt) => {
+      this.#tasks.settle(task.task_id, receipt.error ? 'failed' : 'completed', summarize(receipt));
+    }, (error) => {
+      this.#tasks.settle(task.task_id, 'failed', { code: error.code, error: this.#safe(error.message), input_sent: false });
+    }).finally(() => signal?.removeEventListener('abort', cancel));
+    return fields.background ? { ...task, input_sent: false } : work.then((receipt) => ({ ...receipt, task_id: task.task_id }));
+  }
+
   async #gameContext(session, caller) {
     const context = workerResult(await this.session.request('get_game_context', { session_id: session, caller }));
     this.#sessionMatch(session);
-    const frame = this.#latestFrame;
-    const preview = frame?.session_id === session && { file: frame.file, frame_id: frame.frame_id,
-      elapsed: frame.elapsed, width: frame.width, height: frame.height, url: localMedia(session, frame.file) };
-    return { ...context, preview: preview || null, latest_event: this.#latestEvent ?? null,
+    const frame = this.#latestFrame?.session_id === session ? this.#latestFrame : undefined;
+    const preview = previewOf(session, frame);
+    const last = !frame && this.#lastFrameSeen?.session_id === session
+      ? { frame_id: this.#lastFrameSeen.frame_id,
+          captured_at: Number.isFinite(this.#lastFrameSeen.captured_at) ? this.#lastFrameSeen.captured_at : null }
+      : null;
+    const obs = this.state.obs;
+    return { ...context, playbook: this.#binding.profile.playbook, preview, sampled_at: Date.now(), latest_event: this.#latestEvent ?? null,
+      capture: obs && { state: obs.state, capture_backend: obs.capture_backend, fps: obs.fps,
+        preview_fps: obs.preview_fps ?? null, frame_age_ms: obs.frame_age_ms ?? null, last_frame: last,
+        uipi_elevated: obs.uipi_elevated, target_integrity: obs.target_integrity,
+        self_integrity: obs.self_integrity, hint: obs.hint, last_error: obs.last_error },
       summary: this.state.timeline.slice(-8).map(({ type, title, source, world_epoch, input_sent }) =>
         ({ type, title, source, world_epoch, input_sent })) };
+  }
+
+  #acceptObservation(session, observation) {
+    if (this.state.session_id !== session) return this.#latestFrame;
+    if (!observation || (observation.session_id && observation.session_id !== session)) return undefined;
+    if (typeof observation.file !== 'string' || !Number.isSafeInteger(observation.frame_id)) return undefined;
+    const currentAt = Number.isFinite(this.#latestFrame?.captured_at) ? this.#latestFrame.captured_at : null;
+    const incomingAt = Number.isFinite(observation.captured_at) ? observation.captured_at : null;
+    if (incomingAt !== null && currentAt !== null && incomingAt < currentAt) return this.#latestFrame;
+    const { image: _image, url: _url, title: _title, ...meta } = observation;
+    const frame = { ...meta, session_id: session, observed_at: Date.now() };
+    this.#latestFrame = frame;
+    this.#lastFrameSeen = frame;
+    this.#change({ preview: previewOf(session, frame) });
+    this.#publishLatest(session);
+    return frame;
   }
 
   #publishLatest(session) {
@@ -984,6 +1235,8 @@ export class Kernel extends EventEmitter {
   #gameEvent(record) {
     const { event, world_epoch, interaction_mode, reason, frame_id, session_id } = record;
     this.#latestEvent = { event, world_epoch, interaction_mode, reason, frame_id };
+    if (Number.isSafeInteger(world_epoch)) this.#tasks.signal({ ...this.#latestEvent, type: 'world_epoch', session_id });
+    this.#tasks.signal({ ...this.#latestEvent, type: 'state', session_id });
     this.#timeline('control', { type: 'game_event', ...this.#latestEvent, source: 'tactical_ui' });
     this.#publishLatest(session_id);
     if (!this.#motorCurrent(this.#motor)) return;
@@ -1030,12 +1283,20 @@ export class Kernel extends EventEmitter {
           : workerResult(await this.session.request('observe', { session_id: session, caller }));
         if (!this.#motorCurrent(motor)) break;
         if (this.#tacticalEvent) { event = undefined; continue; }
-        const { provider, model } = this.state.planner;
-        const action = await this.planner.request('tactical', { session_id: session, event, context: this.#safe(context),
-          observation: this.#safe(observation), provider, model }, 30_000);
+        const action = await this.planner.request('tactical', { ...this.#tacticalOptions(session), event, context: this.#safe(context),
+          observation: this.#safe(observation) }, 30_000);
         event = undefined;
         if (!this.#motorCurrent(motor) || this.#tacticalEvent) continue;
         const operation = action?.operation;
+        if (operation === 'continue_motor') {
+          // Explicit no-input continuation. The finally block only lifts the
+          // tactical pause, so a manual pause and revocation still win.
+          this.#audit(operation, 'tactical_ui', 'ok', {}, false);
+          this.#timeline('control', { type: 'tool_result', name: operation, source: 'tactical_ui',
+            summary: '结束战术暂停，继续当前连续执行（未发送语义输入）',
+            world_epoch: context.runtime.world_epoch, input_sent: false }, session);
+          continue;
+        }
         if (operation !== 'request_handoff' && !SEMANTIC_TOOLS.has(operation)) continue;
         const args = { ...action.args, session_id: session, expected_epoch: context.runtime.world_epoch };
         try {
@@ -1047,7 +1308,7 @@ export class Kernel extends EventEmitter {
             this.#audit(operation, 'tactical_ui', 'ok', args, false);
           } else {
             const result = await this.#gameOperation(operation, args, caller, motor.signal, { source: tactical.source, tacticalMotor: motor });
-            this.#audit(operation, 'tactical_ui', 'ok', args, result.input_sent);
+            this.#audit(operation, 'tactical_ui', result.code ?? 'ok', args, result.input_sent);
           }
         } catch (error) {
           this.#audit(operation, 'tactical_ui', error.code ?? 'error', args, false);
@@ -1084,6 +1345,47 @@ export class Kernel extends EventEmitter {
   #decision(id, decision) {
     return this.#safe({ ...decision, frame_url: localMedia(id, decision.frame ?? decision.frame_url),
       after_frame_url: localMedia(id, decision.after_frame ?? decision.after_frame_url) });
+  }
+
+  async #semanticEvidence(id, result) {
+    if (!result || typeof result !== 'object') return result;
+    const unavailable = (reason) => ({ ...result, after_frame: null, after_frame_url: null,
+      after_image: null, after_frame_error: reason });
+    const afterId = Number.isSafeInteger(result.after_frame_id) && result.after_frame_id >= 0
+      ? result.after_frame_id : undefined;
+    const verifiedId = result.verification?.after_frame_id;
+    if (afterId !== undefined && Number.isSafeInteger(verifiedId) && verifiedId !== afterId) {
+      return unavailable('动作核验帧与动作后帧编号不一致');
+    }
+    let file = typeof result.after_frame === 'string' && result.after_frame
+      ? result.after_frame.replaceAll('\\', '/') : undefined;
+    if (afterId !== undefined && file !== undefined) {
+      if (file !== `frames/${String(afterId).padStart(8, '0')}.jpg`) {
+        return unavailable('动作后帧与核验帧编号不一致');
+      }
+    } else if (afterId !== undefined) {
+      file = `frames/${String(afterId).padStart(8, '0')}.jpg`;
+    } else {
+      return { ...result, after_frame: null, after_frame_url: null, after_image: null,
+        after_frame_error: '动作结果缺少取证帧标识' };
+    }
+    let path;
+    try {
+      path = await sessionFile(this.data, id, file);
+    } catch {
+      return unavailable('动作后取证帧尚未归档');
+    }
+    let image;
+    try {
+      const bytes = await readFile(path);
+      if (bytes.length < 2 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+        return unavailable('动作后取证帧不是有效 JPEG');
+      }
+      image = bytes.toString('base64');
+    } catch {
+      return unavailable('动作后取证帧读取失败');
+    }
+    return { ...result, after_frame: file, after_frame_url: localMedia(id, file), after_image: image };
   }
 
   async #replay(id) {
@@ -1296,45 +1598,135 @@ export class Kernel extends EventEmitter {
     return status;
   }
 
-  async #configure(args) {
-    if (args.provider === undefined && args.model === undefined) return { provider: this.settings.provider, model: this.settings.model };
-    if (this.#activeRun) throw new ControlError('busy', '请先取消当前 Pi 目标', 409);
-    const candidate = { provider: text(args.provider, 'provider', 120), model: text(args.model, 'model', 220) };
-    const config = await this.planner.request('open', { ...candidate, session_id: this.state.session_id ?? 'configuration', pi_prompt: this.#binding?.profile.pi_prompt });
-    Object.assign(this.settings, candidate);
-    this.#saveSettings();
-    this.#plannerBinding = this.state.session_id;
-    this.#change({
-      planner: {
-        provider: candidate.provider,
-        model: candidate.model,
-        image: Boolean(config?.image),
-        source: config?.source,
-      },
-    });
-    this.logger.write('info', 'planner', `已切换规划模型为 ${candidate.provider}/${candidate.model}`, {
-      image: Boolean(config?.image),
-      thinking: Boolean(config?.thinking),
-      source: config?.source ?? 'pi',
-    });
-    return config;
+  #plannerOptions() {
+    const { provider, model, thinking_level, system_prompt, fast } = this.settings;
+    return { provider, model, thinking_level, system_prompt, fast: fast ?? null };
   }
 
-  #delegate(args, caller) {
-    if (caller !== 'ui') this.#requireDelegate(caller);
+  #plannerSnapshot() {
+    const { fast, ...slow } = this.#plannerOptions();
+    return { ...slow, slow, fast, image: this.state.planner.image, source: this.state.planner.source };
+  }
+
+  #tacticalOptions(session_id) {
+    const { provider, model, fast } = this.#plannerOptions();
+    return { session_id, provider: provider || this.state.planner.provider, model: model || this.state.planner.model,
+      fast, playbook: this.#binding?.profile.playbook };
+  }
+
+  async #configure(args) {
+    if (!Object.keys(args).length) return this.#plannerSnapshot();
+    if (this.#activeRun || this.#configuringPlanner || this.#resumingGoal || this.#transition) {
+      throw new ControlError('busy', '请先等待当前模型配置、会话切换或 Pi 目标结束', 409);
+    }
+    const { fast, slow, ...base } = args;
+    const { fast: previousFast, ...previousSlow } = this.#plannerOptions();
+    const candidate = plannerRole(base, slow === undefined ? previousSlow : plannerRole(slow, previousSlow, 'slow'), 'slow');
+    candidate.fast = fast === undefined ? previousFast : fast === null ? null : plannerRole(fast, previousFast ?? {}, 'fast');
+    if (candidate.fast && !candidate.fast.model) throw new ControlError('invalid_argument', 'fast 需要同时配置 provider 和 model');
+    if (candidate.fast) candidate.fast.thinking_level ??= 'off';
+    this.#configuringPlanner = true;
+    try {
+      const id = this.state.session_id;
+      const profile = this.#binding?.profile;
+      const config = await this.planner.request('open', { ...candidate, session_id: id ?? 'configuration',
+        pi_prompt: profile?.pi_prompt, playbook: profile?.playbook }, 45_000);
+      this.#plannerBinding = undefined;
+      this.#saveSettings({ ...this.settings, ...candidate });
+      Object.assign(this.settings, candidate);
+      this.#plannerBinding = id;
+      this.#change({ planner: { provider: config?.provider ?? candidate.provider, model: config?.model ?? candidate.model,
+        thinking_level: config?.thinking_level ?? candidate.thinking_level, fast: config?.fast ?? candidate.fast,
+        image: Boolean(config?.image), source: config?.source } });
+      return this.#plannerSnapshot();
+    } finally { this.#configuringPlanner = false; }
+  }
+
+  #delegate(args, caller, { existing, observation } = {}) {
+    this.#requireGoalAccess(caller);
     const id = this.#sessionMatch(args.session_id);
-    if (this.#activeRun || this.#transition) throw new ControlError('busy', '请先取消当前 Pi 目标', 409);
-    const goal = text(args.text, 'text', 16_000);
+    if (this.#activeRun || this.#transition || this.#configuringPlanner || (this.#resumingGoal && !existing)) {
+      throw new ControlError('busy', '请先取消当前 Pi 目标', 409);
+    }
+    const goalText = existing?.text ?? text(args.text, 'text', 16_000);
     const runId = optional(args.run_id, 'run_id', 150) ?? randomUUID();
     const events = new AgentRun((event) => this.emit('event', event), optional(args.thread_id, 'thread_id', 150) ?? id, runId);
-    const run = { events, id, caller, cancelled: false, controller: new AbortController(), turn: { text: '', thinking: '' } };
+    const goal = existing
+      ? this.#goals.update(existing.goal_id, { status: 'active', session_id: id, run_id: runId })
+      : this.#goals.create({ text: goalText, preset: this.state.preset, session_id: id, run_id: runId });
+    const controller = new AbortController();
+    const run = { events, id, goalId: goal.goal_id, caller, controller, turn: { text: '', thinking: '' }, wake: [] };
+    controller.signal.addEventListener('abort', () => run.waitForWake?.(), { once: true });
     this.#activeRun = run;
-    this.#change({ agent: { run_id: runId, status: 'running', goal: this.#safe(goal), caller } });
+    this.#change({ agent: { run_id: runId, goal_id: goal.goal_id, status: 'running', goal: this.#safe(goalText), caller,
+      ...(existing && { resumed: true }) } });
     events.start();
-    if (caller !== 'ui') events.send(EventType.CUSTOM, { name: 'external-prompt', value: { caller, text: this.#safe(goal) } });
-    this.#timeline('plan', { type: 'goal', run_id: runId, text: goal, caller });
-    void this.#runPrompt(run, goal);
-    return { run_id: runId, thread_id: events.threadId };
+    if (caller !== 'ui') events.send(EventType.CUSTOM, { name: 'external-prompt', value: { caller, text: this.#safe(goalText) } });
+    this.#timeline('plan', { type: 'goal', run_id: runId, goal_id: goal.goal_id, text: goalText, caller,
+      ...(existing && { resumed: true }) });
+    const prompt = existing ? `恢复目标：${goalText}\n已保存子目标：${JSON.stringify(goal.subgoals)}\n最近核验检查点：${JSON.stringify(goal.checkpoint ?? null)}\n当前会话新观察帧：${observation.frame_id}。先核对当前画面及游戏状态，确认中断前未核验操作的效果，再决定下一步。` : goalText;
+    run.done = this.#runPrompt(run, prompt);
+    return { goal_id: goal.goal_id, run_id: runId, thread_id: events.threadId };
+  }
+
+  #getGoal(id) {
+    const goal = this.#goals.get(goalId(id));
+    if (!goal) throw new ControlError('goal_not_found', '找不到目标', 404);
+    return goal;
+  }
+
+  async #resumeGoal(args, caller, signal) {
+    this.#requireGoalAccess(caller);
+    if (this.#activeRun || this.#transition || this.#configuringPlanner || this.#resumingGoal) throw new ControlError('busy', '另一个 Pi 目标正在运行或恢复', 409);
+    const id = this.#sessionMatch(args.session_id);
+    const goal = this.#getGoal(args.goal_id);
+    if (!['interrupted', 'paused', 'handoff'].includes(goal.status)) throw new ControlError('invalid_goal_state', '当前目标状态无法恢复', 409);
+    if (goal.preset?.extension_id !== this.state.preset?.extension_id || goal.preset?.profile_id !== this.state.preset?.profile_id) {
+      throw new ControlError('goal_preset_mismatch', '请先绑定目标对应的游戏预设', 409);
+    }
+    const epoch = this.#epoch;
+    this.#resumingGoal = true;
+    try {
+      const observation = await this.#dispatch('observe_game', { session_id: id }, caller, signal);
+      if (signal?.aborted || epoch !== this.#epoch || this.#closing) throw new ControlError('stale_session', '目标恢复请求已过期', 409);
+      this.#sessionMatch(id);
+      const current = this.#getGoal(goal.goal_id);
+      if (current.status !== goal.status) throw new ControlError('invalid_goal_state', '目标状态已变化', 409);
+      this.#plannerBinding = undefined;
+      return this.#delegate({ session_id: id }, caller, { existing: current, observation });
+    } finally { this.#resumingGoal = false; }
+  }
+
+  async #endGoal(args, caller, status) {
+    const goal = this.#getGoal(args.goal_id);
+    const run = this.#activeRun;
+    const reason = status === 'paused' ? '已暂停 Pi 目标' : '已取消 Pi 目标';
+    if (run?.goalId === goal.goal_id) {
+      await this.stop(reason, { caller, goalStatus: status });
+      await run.done;
+      if (run.persistenceError) throw run.persistenceError;
+      return this.#getGoal(goal.goal_id);
+    }
+    if (goal.status === status) return goal;
+    return this.#goals.update(goal.goal_id, { status, reason });
+  }
+
+  #wakeGoal(event) {
+    const run = this.#activeRun;
+    if (!run || run.cancelled || run.goalEnd || run.goalId !== event.goal_id || run.id !== event.session_id) return;
+    if (event.status === 'cancelled' && !run.waitForWake) return;
+    if (run.wake.length >= 32) run.wake.shift();
+    run.wake.push(this.#safe(event));
+    run.waitForWake?.();
+  }
+
+  async #nextWake(run) {
+    if (run.cancelled || run.goalEnd) return [];
+    if (!run.wake.length && this.#tasks.list({ goal_id: run.goalId, active: true }).length) {
+      await new Promise((resolve) => { run.waitForWake = resolve; });
+      run.waitForWake = undefined;
+    }
+    return run.cancelled || run.goalEnd ? [] : run.wake.splice(0);
   }
 
   async #runPrompt(run, text) {
@@ -1342,14 +1734,16 @@ export class Kernel extends EventEmitter {
     let error;
     try {
       if (this.#plannerBinding !== run.id) {
-        const opened = await this.planner.request('open', { session_id: run.id, pi_prompt: this.#binding.profile.pi_prompt,
-          provider: this.settings.provider, model: this.settings.model });
+        const opened = await this.planner.request('open', { ...this.#plannerOptions(), session_id: run.id,
+          pi_prompt: this.#binding.profile.pi_prompt, playbook: this.#binding.profile.playbook });
         this.#plannerBinding = run.id;
         if (opened?.provider && opened?.model) {
           this.#change({
             planner: {
               provider: opened.provider,
               model: opened.model,
+              thinking_level: opened.thinking_level,
+              fast: opened.fast ?? this.settings.fast,
               image: Boolean(opened.image),
               source: opened.source,
             },
@@ -1361,23 +1755,116 @@ export class Kernel extends EventEmitter {
           });
         }
       }
-      const context = run.cancelled ? undefined : await this.#gameContext(run.id, 'pi').catch(() => undefined);
-      if (!run.cancelled) result = await this.planner.request('prompt', { text, context: this.#safe(context) }, 12 * 60_000);
+      let prompt = text;
+      while (!run.cancelled) {
+        const context = await this.#gameContext(run.id, 'pi');
+        if (run.cancelled) break;
+        result = await this.planner.request('prompt', { text: prompt, context: this.#safe(context) }, 12 * 60_000);
+        const events = await this.#nextWake(run);
+        if (!events.length) break;
+        prompt = `后台任务唤醒。继续当前目标，依据最新游戏状态处理这些事件：${JSON.stringify(events)}`;
+      }
     } catch (failure) {
       if (!run.cancelled) {
-        error = 'Pi 请求失败。请检查已配置的 Provider、模型和本机凭据。';
-        this.logger.write('error', 'planner', 'Pi 对话执行失败：' + this.#safe(failure?.message ?? error));
+        error = this.#safe(failure?.message || String(failure));
+        this.#lastPlannerError = { message: error, at: new Date().toISOString() };
+        this.logger.write('error', 'planner', error);
       }
     } finally {
+      const end = run.goalEnd ?? (error ? { status: 'failed', reason: error }
+        : run.hasGameplay ? { status: 'paused', reason: '大脑回合结束，待核验目标完成条件' } : { status: 'completed' });
+      run.goalEnd = end;
+      try { await this.#tasks.cancelWhere((task) => task.goal_id === run.goalId, '目标回合已结束'); }
+      catch (failure) { error ??= this.#safe(failure.message); }
+      try {
+        this.#goals.update(run.goalId, { ...end, ...(result?.text && { result: result.text.slice(0, 16_000) }) });
+      } catch (failure) {
+        run.persistenceError = failure;
+        error = this.#safe(failure.message);
+        this.logger.write('error', 'planner', error);
+      }
       this.#dismissApproval(false);
       this.#activeRun = undefined;
-      const status = run.cancelled ? 'cancelled' : error ? 'error' : 'completed';
-      if (run.turn.text || run.turn.thinking || !run.recordedTurn || error) {
+      const status = error ? 'error' : run.cancelled ? 'cancelled' : 'completed';
+      if (run.turn.text || run.turn.thinking || !run.recordedTurn || (error && error !== this.#safe(run.recordedError))) {
         this.#assistantTurn(run, { text: result?.text ?? run.turn.text, error, status });
       }
       this.#change({ agent: { ...this.state.agent, status, ...(error ? { error } : {}) } });
       run.events.finish({ ...this.#safe(result), error, cancelled: run.cancelled });
     }
+  }
+
+  #getTask(id) {
+    const task = this.#tasks.get(taskId(id));
+    if (!task) throw new ControlError('task_not_found', '找不到后台任务', 404);
+    return task;
+  }
+
+  #listTasks(args, ownerGoal) {
+    if (args.active !== undefined && typeof args.active !== 'boolean') throw new ControlError('invalid_argument', 'active 必须是布尔值');
+    return this.#tasks.list({ goal_id: ownerGoal ?? (args.goal_id === undefined ? undefined : goalId(args.goal_id)),
+      session_id: args.session_id === undefined ? undefined : sessionId(args.session_id), active: args.active });
+  }
+
+  async #goalTool(run, name, args) {
+    if (run.cancelled || run.goalEnd) throw denied('当前目标已请求结束');
+    if (name === 'list_tasks') return this.#listTasks(args, run.goalId);
+    if (name === 'task_status' || name === 'cancel_task' || name === 'cancel_timer') {
+      const task = this.#getTask(args.task_id);
+      if (task.goal_id !== run.goalId || (name === 'cancel_timer' && task.type !== 'timer')) {
+        throw new ControlError('task_not_found', '找不到当前目标的后台任务', 404);
+      }
+      return name === 'task_status' ? task : this.#tasks.cancel(task.task_id, '大脑取消后台任务');
+    }
+    if (name === 'goal_checkpoint') {
+      const patch = {};
+      if (args.subgoals !== undefined) patch.subgoals = args.subgoals;
+      if (args.summary !== undefined || args.frame_id !== undefined) {
+        const summary = text(args.summary, 'summary', 2000);
+        const frame_id = intOption(args.frame_id, 'frame_id', 0, 99_999_999);
+        const path = `frames/${String(frame_id).padStart(8, '0')}.jpg`;
+        if (!await sessionFile(this.data, run.id, path).catch(() => false)) {
+          throw new ControlError('evidence_not_found', '找不到当前会话的检查点取证帧', 404);
+        }
+        patch.checkpoint = { summary, frame_id, session_id: run.id };
+      }
+      const status = args.finish;
+      const reason = optional(args.reason, 'reason', 500);
+      if (status !== undefined && !['completed', 'failed', 'handoff', 'paused'].includes(status)) {
+        throw new ControlError('invalid_argument', '目标终态无效');
+      }
+      if (run.cancelled || run.goalEnd || run !== this.#activeRun) throw denied('当前目标已请求结束');
+      const previous = this.#getGoal(run.goalId);
+      if (!patch.checkpoint && Array.isArray(patch.subgoals) && patch.subgoals.some((step) => step?.status === 'completed'
+        && !previous.subgoals.some((saved) => saved.id === step.id && saved.status === 'completed'))) {
+        throw new ControlError('invalid_argument', '新完成的子目标需要已核验取证帧');
+      }
+      if (status === 'completed' && !patch.checkpoint && !previous.checkpoint) {
+        throw new ControlError('invalid_argument', '目标完成需要已核验检查点');
+      }
+      const goal = Object.keys(patch).length ? this.#goals.update(run.goalId, patch) : previous;
+      if (status) {
+        run.goalEnd = { status, reason };
+        await this.#tasks.cancelWhere((task) => task.goal_id === run.goalId, reason ?? '目标已请求结束');
+        if (status === 'handoff') await this.stop(reason ?? '请求玩家接管', { caller: 'pi', cancelRun: false });
+      }
+      return { ...goal, ...(status && { finishing: status }) };
+    }
+    const watcher = name === 'watch_game';
+    const condition = args.condition ?? (watcher ? 'state' : undefined);
+    if (condition !== undefined && !WAKE_CONDITIONS.has(condition)) throw new ControlError('invalid_argument', '唤醒条件无效');
+    const seconds = floatOption(args.seconds, 'seconds', 0.05, 3600);
+    const prompt = optional(args.prompt, 'prompt', 500);
+    const task = condition === 'task' ? this.#getTask(args.task_id) : undefined;
+    if (task && (task.goal_id !== run.goalId || task.session_id !== run.id)) throw new ControlError('task_not_found', '找不到当前目标的后台任务', 404);
+    if (args.task_id !== undefined && !task) throw new ControlError('invalid_argument', 'task_id 需要 task 唤醒条件');
+    const context = condition === 'world_epoch' ? await this.#gameContext(run.id, 'pi') : undefined;
+    const world_epoch = context?.runtime?.world_epoch;
+    if (context && !Number.isSafeInteger(world_epoch)) throw new ControlError('observation_unavailable', '当前世界代次未知', 503);
+    if (run.cancelled || run.goalEnd || run !== this.#activeRun) throw denied('当前目标已请求结束');
+    const options = { goal_id: run.goalId, session_id: run.id, seconds, prompt: this.#safe(prompt), condition,
+      task_id: task?.task_id, world_epoch };
+    return watcher ? this.#tasks.watcher(options) : this.#tasks.timer(options);
   }
 
   #ask(run, toolId, instruction) {
@@ -1394,27 +1881,61 @@ export class Kernel extends EventEmitter {
 
   async #plannerTool(run, name, args, approved) {
     const signal = run.controller.signal;
+    if (GOAL_TOOLS.has(name)) return this.#goalTool(run, name, args);
+    if (run.goalEnd && (name === 'execute_subgoal' || GAME_INPUT.has(name) || name === 'focus_game')) {
+      throw denied('当前目标已请求结束');
+    }
     if (name === 'execute_subgoal') return this.#execute(args, run.caller, signal, approved, 'pi');
-    if (GAME_INPUT.has(name)) return this.#gameOperation(name, args, run.caller, signal, { approved, source: 'strategic_brain' });
-    if (run.caller !== 'ui' && (name === 'stop_execution' || name === 'request_handoff')) this.#requireDelegate(run.caller);
+    if (GAME_INPUT.has(name)) return this.#gameOperation(name, args, run.caller, signal,
+      { approved, source: 'strategic_brain', goalId: run.goalId });
+    if (name === 'stop_execution' || name === 'request_handoff') this.#requireGoalAccess(run.caller);
     switch (name) {
-      case 'wait_and_observe':
-        await delay(floatOption(args.seconds, 'seconds', 0.5, 15) * 1000, undefined, { signal });
-        return this.#dispatch('observe_game', args, 'pi', signal);
+      case 'request_handoff': {
+        const reason = optional(args.reason, 'reason', 500) ?? '请求玩家接管';
+        run.goalEnd = { status: 'handoff', reason };
+        return this.#dispatch(name, args, 'pi', signal);
+      }
+      case 'wait_and_observe': {
+        const seconds = floatOption(args.seconds, 'seconds', 0.5, 15);
+        const epochChanged = args.stop_on_epoch_change ?? true;
+        const stateChanged = args.stop_on_state_change ?? true;
+        if (typeof epochChanged !== 'boolean' || typeof stateChanged !== 'boolean') throw new ControlError('invalid_argument', '早停开关必须是布尔值');
+        const context = epochChanged ? await this.#gameContext(run.id, 'pi') : undefined;
+        signal.throwIfAborted();
+        const condition = epochChanged && stateChanged ? 'change' : epochChanged ? 'world_epoch' : stateChanged ? 'state' : undefined;
+        const task = this.#tasks.watcher({ goal_id: run.goalId, session_id: run.id, seconds, condition,
+          world_epoch: context?.runtime?.world_epoch, silent: true });
+        let result;
+        try { result = await this.#tasks.wait(task.task_id, signal); }
+        finally { if (signal.aborted) await this.#tasks.cancel(task.task_id, '等待已取消'); }
+        if (result.status === 'cancelled') throw new ControlError('task_cancelled', '观察等待已取消', 409);
+        const observation = await this.#dispatch('observe_game', args, 'pi', signal);
+        return { ...observation, wakeup: result.result };
+      }
       case 'focus_game':
-        if (run.caller !== 'ui') this.#requireDelegate(run.caller);
-        return this.session.request('focus', { session_id: this.#sessionMatch(args.session_id), caller: 'pi' }, 5000);
+        return this.#focusGame(args, run.caller, 'pi');
       case 'get_studio_context': {
-        const { label, controls, scenario } = this.#binding.profile;
+        const { label, controls, scenario, playbook } = this.#binding.profile;
         const { autonomy, owner, sash, allow_external, timeline } = this.state;
-        return { preset: { label, controls, scenario }, autonomy, owner, sash, allow_external,
+        return { preset: { label, controls, scenario, ...(playbook && { playbook }) }, autonomy, owner, sash, allow_external,
           endpoint: this.#activeApi().base_url, timeline: timeline.slice(-8) };
       }
       case 'inspect_recent_decisions': {
         const limit = args.limit === undefined ? 8 : intOption(args.limit, 'limit', 1, 32);
-        const decisions = this.state.timeline.filter((item) => item.type === 'decision' && item.phase === 'response').slice(-limit);
-        return { decisions: decisions.map(({ request_id, instruction, thoughts, input_sent, steps_executed, error, duration, stop_reason }) =>
-          ({ request_id, instruction, thoughts, input_sent, steps_executed, error, duration, stop_reason })) };
+        const decisions = this.state.timeline.filter((item) => item.type === 'decision'
+          && item.session_id === this.state.session_id
+          && (item.phase === 'response' || item.source === 'motor_slice')).slice(-limit);
+        return { decisions: decisions.map(({ request_id, phase, source, motor_id, step, instruction, thoughts,
+          input_sent, steps_executed, error, duration, stop_reason, frame, frame_id, frame_url, after_frame,
+          after_frame_id, after_frame_url, after_frame_error, verification, actions, slices, diagnostic,
+          world_epoch, goal_epoch }) => ({
+          request_id, phase, source, motor_id, step, instruction, thoughts, input_sent, steps_executed, error,
+          duration, stop_reason, frame, frame_id, frame_url, after_frame, after_frame_id, after_frame_url,
+          after_frame_error, verification, world_epoch, goal_epoch,
+          ...(Array.isArray(actions) ? { actions } : {}),
+          ...(Array.isArray(slices) ? { slices } : {}),
+          ...(typeof diagnostic === 'boolean' ? { diagnostic } : {}),
+        })) };
       }
       default: return this.#dispatch(name, args, 'pi', signal);
     }
@@ -1423,12 +1944,12 @@ export class Kernel extends EventEmitter {
   async #tool(run, record) {
     const { id, session_id: session } = record;
     const name = record.name ?? ({ observe: 'observe_game', execute: 'execute_subgoal', stop: record.reason === 'Pi 停止执行' ? 'stop_execution' : 'request_handoff' })[record.op];
-    if (session !== run.id || session !== this.state.session_id || run.cancelled || !TOOLS.has(name)) {
+    if (session !== run.id || session !== this.state.session_id || run.cancelled || (!TOOLS.has(name) && !GOAL_TOOLS.has(name))) {
       this.planner.notify('tool_response', { tool_id: id, error: 'Pi 工具请求已过期' });
       return;
     }
     const toolId = record.call_id ?? record.tool_call_id ?? id;
-    const displayArgs = GAME_TOOL_NAMES.has(name) ? { ...record.args } : toolArgs(record.args ?? record);
+    const displayArgs = GAME_TOOL_NAMES.has(name) || GOAL_TOOLS.has(name) ? { ...record.args } : toolArgs(record.args ?? record);
     delete displayArgs.session_id;
     const args = { ...displayArgs, session_id: session };
     run.events.tool(toolId, name, this.#safe(displayArgs));
@@ -1438,30 +1959,37 @@ export class Kernel extends EventEmitter {
     let code;
     const writes = name === 'execute_subgoal' || GAME_INPUT.has(name);
     try {
+      if (run.goalEnd && writes) throw denied('当前目标已请求结束');
       let approved = false;
-      if ((name === 'execute_subgoal' || SEMANTIC_TOOLS.has(name)) && this.state.autonomy === 'approve' && run.caller === 'ui') {
+      if ((name === 'execute_subgoal' || SEMANTIC_TOOLS.has(name)) && this.#canApprove(run.caller)) {
         if (SEMANTIC_TOOLS.has(name)) validateGameOperation(name, args);
         const description = name === 'execute_subgoal' ? args.instruction : `${name} ${JSON.stringify(displayArgs)}`;
-        if (!await this.#ask(run, toolId, description) || run.cancelled || this.state.autonomy !== 'approve') {
+        if (!await this.#ask(run, toolId, description) || run.cancelled || !this.#canApprove(run.caller)) {
           throw denied('玩家未放行这一次执行');
         }
         approved = true;
       }
+      if (writes) run.hasGameplay = true;
       result = await this.#plannerTool(run, name, args, approved);
     } catch (failure) {
       error = this.#safe(failure.message);
       code = failure.code ?? 'error';
     }
-    this.#audit(name, 'pi', code ?? (result?.error ? 'error' : 'ok'), args, result?.input_sent ?? (writes ? false : undefined));
+    this.#audit(name, 'pi', code ?? result?.code ?? (result?.error ? 'error' : 'ok'), args, result?.input_sent ?? (writes ? false : undefined));
     const { image, after_image, raw, prompt, actions, slices, ...details } = result ?? {};
     const frame = details.after_frame ?? details.frame ?? details.file;
     const frame_url = details.after_frame_url ?? details.frame_url ?? details.url;
     const frame_id = details.after_frame_id ?? details.frame_id;
     const failure = error ?? details.error;
+    const summary = failure ?? details.stop_reason
+      ?? (details.after_frame_error ? `动作已发送（${details.after_frame_error}）`
+        : frame ? '已获取游戏画面' : '工具已完成');
     this.#timeline('plan', { type: 'tool_result', name, tool_call_id: toolId, run_id: run.events.runId,
-      request_id: details.request_id, summary: failure ?? details.stop_reason ?? (frame ? '已获取游戏画面' : '工具已完成'),
+      request_id: details.request_id, summary,
       frame, frame_url, frame_id, thoughts: details.thoughts, steps_executed: details.steps_executed,
-      input_sent: details.input_sent ?? (writes ? false : undefined), code, error: failure, caller: 'pi' }, run.id);
+      verification: details.verification, after_frame_error: details.after_frame_error,
+      ...(name === 'ui_hold_keys' && { duration_ms: details.duration_ms, held_ms: details.held_ms, released: details.released }),
+      input_sent: details.input_sent ?? (writes ? false : undefined), code: code ?? details.code, error: failure, caller: 'pi' }, run.id);
     if (run.cancelled || run !== this.#activeRun) return;
     run.events.toolResult(toolId, error ? { code, error, input_sent: false } : this.#safe({ ...details, frame_url, frame_id }));
     this.planner.notify('tool_response', { tool_id: id, result: this.#safe(result), error, code, ...(error ? { input_sent: false } : {}) });
@@ -1472,8 +2000,13 @@ export class Kernel extends EventEmitter {
     if (['control_server', 'model_job', 'model_config', 'model_health', 'verify_shards', 'repair_shard', 'test_single_frame'].includes(operation)) return 'model';
     if (['planner_config', 'planner_models', 'delegate_goal', 'abort_goal'].includes(operation)) return 'planner';
     if (GAME_TOOL_NAMES.has(operation)) return 'session';
-    if (['attach_window', 'select_preset', 'launch_game', 'list_windows', 'observe_game', 'execute_subgoal', 'stop_execution', 'request_handoff', 'finish_session'].includes(operation)) return 'session';
+    if (['attach_window', 'focus_game', 'select_preset', 'launch_game', 'list_windows', 'observe_game', 'execute_subgoal', 'stop_execution', 'request_handoff', 'finish_session'].includes(operation)) return 'session';
     return 'control';
+  }
+
+  #focusGame(args, caller, source = caller) {
+    if (caller !== 'ui') this.#requireDelegate(caller);
+    return this.session.request('focus', { session_id: this.#sessionMatch(args.session_id), caller: source }, 5000);
   }
 
   #summarizeLogDetail(result) {
@@ -1496,22 +2029,46 @@ export class Kernel extends EventEmitter {
     if (operation === 'list_windows' || operation === 'list_presets' || operation === 'list_sessions' || operation === 'planner_models') return false;
     return true;
   }
+  async #diagSnapshot() {
+    const session_id = this.state.session_id;
+    const context = session_id ? await this.session.request('get_game_context', { session_id, caller: 'system' }, 650)
+      .then(workerResult).catch((error) => ({ error: error.message })) : null;
+    const current = session_id === this.state.session_id;
+    const target = this.state.target;
+    const obs = this.state.obs;
+    const runtime = current ? context?.runtime : null;
+    const diagnostics = current ? context?.capabilities : null;
+    const elevated = Boolean(target?.uipi_elevated || diagnostics?.uipi_elevated || obs?.uipi_elevated);
+    const logs = this.logger.query({ limit: 20 }).entries.map((entry) => this.#safe(entry));
+    return {
+      session_id: this.state.session_id, target,
+      integrity: {
+        target_integrity: target?.target_integrity ?? obs?.target_integrity ?? null,
+        self_integrity: target?.self_integrity ?? diagnostics?.self_integrity ?? null,
+        obs_integrity: obs?.self_integrity ?? null, uipi_elevated: elevated, hint: elevated ? UIPI_HINT : null,
+      },
+      obs: { capture_backend: null, fps: 0, unique_frames: 0, frame_changed: false,
+        frame_hash_changed: false, stream_url: null, last_error: null, ...obs },
+      planner: { ...this.state.planner, ...this.state.agent, last_error: this.#lastPlannerError ?? null },
+      motor: current ? context?.motor ?? null : null, input_lease: runtime?.input_lease ?? null,
+      world_epoch: runtime?.world_epoch ?? null, session_error: current ? context?.error ?? null : null, logs,
+    };
+  }
 
   async call(operation, args, caller, signal) {
     if (typeof operation !== 'string' || !/^[a-z_]{1,40}$/.test(operation) || !args || typeof args !== 'object' || Array.isArray(args)) {
       throw new ControlError('invalid_request', '无效的控制请求');
     }
     const initialSession = this.state.session_id;
-    const traceExternal = EXTERNAL.has(caller) && (externalMutation(operation, args) || CONTROLLED.has(operation));
+    const traceExternal = caller !== 'ui' && externalMutation(operation, args);
     const trace = (status, error) => {
       if (traceExternal) this.#timeline('control', { type: 'external_op', operation, caller, status, error,
         owner: this.state.owner, title: operation }, this.state.session_id ?? initialSession);
     };
     try {
-      if (CONTROLLED.has(operation) && caller !== 'ui') throw denied('此操作需要可信桌面工作台');
       const result = await this.#dispatch(operation, args, caller, signal);
       const status = result?.error ? 'error' : 'ok';
-      this.#audit(operation, caller, status, args, result?.input_sent ?? (GAME_INPUT.has(operation) ? false : undefined));
+      if (operation !== 'diag_snapshot') this.#audit(operation, caller, status, args, result?.input_sent ?? (GAME_INPUT.has(operation) ? false : undefined));
       trace(status, result?.error);
       const safeResult = this.#safe(result);
       if (this.#shouldLogOperation(operation, args)) {
@@ -1540,6 +2097,7 @@ export class Kernel extends EventEmitter {
     }
     switch (operation) {
       case 'state': return this.state;
+      case 'diag_snapshot': return this.#diagSnapshot();
       case 'get_logs': return this.logger.query({
         limit: Number.isInteger(args.limit) ? args.limit : undefined,
         level: optional(args.level, 'level', 16),
@@ -1613,26 +2171,50 @@ export class Kernel extends EventEmitter {
         throw new ControlError('invalid_argument', '请指定 install 或 status');
       case 'test_single_frame': {
         const id = this.#sessionMatch(args.session_id);
-        return this.#decision(id, await this.session.request('model_test', { session_id: id, caller }, 105_000));
+        return this.#decision(id, workerResult(await this.session.request('model_test', { session_id: id, caller }, 105_000)));
       }
       case 'observe_game': {
         const session_id = this.#sessionMatch(args.session_id);
-        const observation = await this.session.request('observe', { session_id, caller });
-        return { ...observation, url: localMedia(session_id, observation.file) };
+        let observation;
+        try {
+          observation = await this.session.request('observe', { session_id, caller,
+            wait_ms: OBSERVE_WAIT_MS, ...(signal ? { signal } : {}) });
+        } catch (error) {
+          if (error?.name === 'AbortError' || signal?.aborted) throw error;
+          if (error?.code === 'stale_session') throw new ControlError('stale_session', error.message, 409);
+          const message = typeof error?.message === 'string' && error.message
+            ? error.message : '当前会话没有可用的取证画面；请确认游戏窗口未最小化且仍在渲染';
+          throw new ControlError('observation_unavailable', message, 503);
+        }
+        if (!observation) throw new ControlError('observation_unavailable', '当前会话没有可用的取证画面', 503);
+        this.#acceptObservation(session_id, observation);
+        const result = { ...observation, url: localMedia(session_id, observation.file) };
+        if (Number.isFinite(observation.captured_at) && !Number.isFinite(observation.frame_age_ms)) {
+          result.frame_age_ms = frameAgeMs(observation.captured_at);
+        }
+        return result;
       }
+      case 'focus_game': return this.#focusGame(args, caller);
       case 'execute_subgoal': return this.#execute(args, caller, signal);
       case 'stop_execution':
       case 'request_handoff': {
         if (args.session_id !== undefined) this.#sessionMatch(args.session_id);
         const reason = optional(args.reason, 'reason', 500) ?? (operation === 'request_handoff' ? '请求玩家接管' : '停止执行');
         const owner = operation === 'request_handoff' && /boss|首领/i.test(reason) ? 'boss' : undefined;
-        const stopped = this.stop(reason, { caller, cancelRun: caller !== 'pi', owner });
+        const stopped = this.stop(reason, { caller, cancelRun: caller !== 'pi', owner,
+          goalStatus: operation === 'request_handoff' ? 'handoff' : 'interrupted' });
         if (operation === 'request_handoff') this.#timeline('control', { type: 'handoff', reason, owner: this.state.owner, caller, granted: false });
         return stopped;
       }
-      case 'focus_pause': return this.stop('浮窗进入交互，已暂停输入', { caller, cancelRun: false, keepApproval: !this.#execution });
+      case 'focus_pause': return this.stop('已暂停输入', { caller, cancelRun: false, keepApproval: !this.#execution });
+      case 'focus_transition': {
+        if (typeof args.active !== 'boolean') throw new ControlError('invalid_argument', 'active 必须是布尔值');
+        const session_id = this.state.session_id;
+        return session_id ? this.session.request('focus_transition', { session_id, active: args.active }, 2000) : { released: true };
+      }
       case 'set_autonomy': return this.#setAutonomy(args, caller);
       case 'set_external_access': return this.#setExternalAccess(args.allow_external, caller);
+      case 'set_auto_focus': return this.#setAutoFocus(args.auto_focus);
       case 'resolve_approval': {
         const id = text(args.id, 'id', 200);
         if (typeof args.approved !== 'boolean') throw new ControlError('invalid_argument', '审批结论无效');
@@ -1644,12 +2226,22 @@ export class Kernel extends EventEmitter {
       case 'resume': return this.#setAutonomy({ mode: 'delegate', allow_external: args.allow_external }, caller);
       case 'planner_config': return this.#configure(args);
       case 'delegate_goal': return this.#delegate(args, caller);
+      case 'list_goals': return this.#goals.list();
+      case 'goal_status': return this.#getGoal(args.goal_id);
+      case 'resume_goal': return this.#resumeGoal(args, caller, signal);
+      case 'pause_goal': return this.#endGoal(args, caller, 'paused');
+      case 'cancel_goal': return this.#endGoal(args, caller, 'aborted');
+      case 'list_tasks': return this.#listTasks(args);
+      case 'task_status': return this.#getTask(args.task_id);
+      case 'cancel_task': return this.#tasks.cancel(this.#getTask(args.task_id).task_id, '已取消后台任务');
       case 'get_goal_status': return args.run_id && args.run_id !== this.state.agent.run_id ? { status: 'unknown' } : this.state.agent;
       case 'abort_goal':
         if (args.run_id && args.run_id !== this.state.agent.run_id) throw new ControlError('stale_run', 'Pi 目标已切换', 409);
-        await this.stop('已取消 Pi 目标', { caller });
+        await this.stop('已取消 Pi 目标', { caller, goalStatus: 'aborted' });
         return { cancelled: true };
-      case 'finish_session': return this.#rebind(async () => ({}), caller);
+      case 'finish_session':
+        if (args.session_id !== undefined) this.#sessionMatch(args.session_id);
+        return this.#rebind(async () => ({}), caller);
       case 'list_sessions': return this.session.request('history', { caller });
       case 'session_replay': return this.#replay(sessionId(args.session_id));
       case 'session_manifest': return JSON.parse(await readFile(await sessionFile(this.data, sessionId(args.session_id), 'manifest.json'), 'utf8'));
@@ -1668,8 +2260,9 @@ export class Kernel extends EventEmitter {
   async close() {
     if (this.#closing) return;
     this.#closing = true;
-    clearTimeout(this.#previewTimer);
-    this.#invalidate({ cancelRun: true });
-    await Promise.all([this.session.close(), this.planner.close()]);
+    const run = this.#activeRun;
+    this.#invalidate({ cancelRun: true, reason: 'Control 已关闭' });
+    await Promise.all([this.session.close(), this.planner.close(),
+      this.#tasks.cancelWhere(() => true, 'Control 已关闭'), run?.done]);
   }
 }

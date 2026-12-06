@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { ControlClient, ControlError, lockCandidates, normalizeBaseUrl } from "../dist/control.js";
+import { ControlClient, ControlError, lockCandidates, normalizeBaseUrl, OPERATION_TIMEOUTS } from "../dist/control.js";
 import { TOOL_DEFINITIONS, TOOL_NAMES } from "../dist/operations.js";
 import { GAME_TOOLS, GAME_TOOL_NAMES, SEMANTIC_TOOLS, validateGameTool } from "../dist/game-tools.mjs";
 import { UsageError, parseGlobal, parseOptions } from "../dist/cli-args.js";
@@ -14,8 +17,10 @@ import { createMcpServer } from "../dist/mcp-server.js";
 import { controlToolFailure, latestContext, parseTacticalProposal } from "../../planner/main.mjs";
 
 const EXPECTED_TOOLS = [
+  "diag_snapshot",
   "list_windows",
   "attach_window",
+  "focus_game",
   "launch_game",
   "list_presets",
   "import_extension",
@@ -27,6 +32,13 @@ const EXPECTED_TOOLS = [
   "model_config",
   "control_tunnel",
   "list_planner_models",
+  "planner_config",
+  "set_autonomy",
+  "set_external_access",
+  "set_auto_focus",
+  "focus_pause",
+  "resume",
+  "resolve_approval",
   "test_single_frame",
   "observe_game",
   "execute_subgoal",
@@ -35,10 +47,20 @@ const EXPECTED_TOOLS = [
   "delegate_goal",
   "get_goal_status",
   "abort_goal",
+  "list_goals",
+  "goal_status",
+  "resume_goal",
+  "pause_goal",
+  "cancel_goal",
+  "list_tasks",
+  "task_status",
+  "cancel_task",
   "list_sessions",
+  "finish_session",
   "get_decision_evidence",
   "session_replay",
   "get_logs",
+  "clear_logs",
   "get_game_context",
   "start_motor",
   "update_goal",
@@ -47,8 +69,16 @@ const EXPECTED_TOOLS = [
   "ui_click",
   "ui_type_text",
   "ui_tap_key",
+  "ui_hold_keys",
   "ui_scroll",
+  "ui_sequence",
 ];
+
+function invokeCli(...tokens) {
+  const match = findCommand(tokens);
+  assert.ok(match, tokens.join(" "));
+  return match.spec.build(parseOptions(match.rest, match.spec.options));
+}
 
 test("normalizeBaseUrl accepts only loopback roots", () => {
   assert.equal(normalizeBaseUrl("http://127.0.0.1:43123/"), "http://127.0.0.1:43123");
@@ -72,18 +102,21 @@ test("lock discovery order matches the documented contract", () => {
   assert.match(paths[2], /LuminePlayStudio[\\/]runtime\.json$/);
 });
 
-test("MCP exposes the legacy and game tools with unique names", () => {
-  assert.equal(TOOL_DEFINITIONS.length, EXPECTED_TOOLS.length);
-  assert.deepEqual([...TOOL_NAMES].sort(), [...EXPECTED_TOOLS].sort());
-  assert.equal(new Set(TOOL_NAMES).size, TOOL_NAMES.length);
+test("MCP registers the required operations under unique tool names", () => {
+  const registeredNames = new Set(TOOL_NAMES);
+  assert.equal(registeredNames.size, TOOL_DEFINITIONS.length);
+  for (const name of EXPECTED_TOOLS) assert.ok(registeredNames.has(name), `missing MCP tool ${name}`);
   const execute = TOOL_DEFINITIONS.find((definition) => definition.name === "execute_subgoal");
   assert.equal(execute?.operation, "execute_subgoal");
   assert.equal(execute?.annotations.readOnlyHint, false);
+  assert.equal(TOOL_DEFINITIONS.find(({ name }) => name === "diag_snapshot")?.annotations.readOnlyHint, true);
+  const diag = findCommand(["diag"]);
+  assert.deepEqual(diag.spec.build({ positionals: [], options: {} }), { operation: "diag_snapshot", args: {} });
 });
 
 test("shared game tool contract validates epoch, targets, keys, text and defaults", () => {
   assert.deepEqual(GAME_TOOL_NAMES, new Set(GAME_TOOLS.map(({ name }) => name)));
-  assert.deepEqual(SEMANTIC_TOOLS, new Set(["ui_click", "ui_type_text", "ui_tap_key", "ui_scroll"]));
+  assert.deepEqual(SEMANTIC_TOOLS, new Set(["ui_click", "ui_type_text", "ui_tap_key", "ui_hold_keys", "ui_scroll", "ui_sequence"]));
   assert.deepEqual(validateGameTool("pause_motor", {}), { paused: true });
   assert.deepEqual(validateGameTool("pause_motor", { paused: false }), { paused: false });
   assert.deepEqual(validateGameTool("update_goal", { instruction: "  Next room  ", expected_epoch: 0 }),
@@ -93,12 +126,24 @@ test("shared game tool contract validates epoch, targets, keys, text and default
   assert.throws(() => validateGameTool("update_goal", { instruction: "Next room", expected_epoch: -1 }), TypeError);
   assert.throws(() => validateGameTool("ui_click", { target: { x: 1.01, y: 0 } }), TypeError);
   assert.throws(() => validateGameTool("ui_tap_key", { key: "space", choice: 1 }), TypeError);
+  assert.deepEqual(validateGameTool("ui_hold_keys", { keys: ["shift", "w"], duration_ms: 1200, expected_epoch: 4 }),
+    { keys: ["shift", "w"], duration_ms: 1200, expected_epoch: 4 });
+  for (const keys of [[], ["w", "w"], ["alt", "tab"], ["f12"], ["win"]]) {
+    assert.throws(() => validateGameTool("ui_hold_keys", { keys, duration_ms: 1200, expected_epoch: 4 }), TypeError);
+  }
+  for (const duration_ms of [0, 1.5, 3001]) {
+    assert.throws(() => validateGameTool("ui_hold_keys", { keys: ["w"], duration_ms, expected_epoch: 4 }), TypeError);
+  }
+  assert.throws(() => validateGameTool("ui_hold_keys", { keys: ["w"], duration_ms: 1200 }), TypeError);
   assert.throws(() => validateGameTool("ui_scroll", { delta: 0 }), TypeError);
   assert.equal(validateGameTool("ui_scroll", { delta: -2147483648 }).delta, -2147483648);
   const target = { x: 1, y: 0 };
+  assert.equal(GAME_TOOLS.find(({ name }) => name === "ui_type_text").properties.text.pattern, undefined);
   assert.equal(validateGameTool("ui_type_text", { target, text: " 你好🌻 " }).text, " 你好🌻 ");
   assert.throws(() => validateGameTool("ui_type_text", { target, text: "name\n" }), TypeError);
+  assert.throws(() => validateGameTool("ui_type_text", { target, text: "name\u0085" }), TypeError);
   assert.throws(() => validateGameTool("ui_type_text", { target, text: "\ud800" }), TypeError);
+  assert.throws(() => validateGameTool("ui_type_text", { target, text: "\udfff" }), TypeError);
 });
 
 test("MCP advertises and forwards the shared game tool contract", async () => {
@@ -116,6 +161,7 @@ test("MCP advertises and forwards the shared game tool contract", async () => {
     for (const { name, properties, required, readOnly } of GAME_TOOLS) {
       const listed = tools.find((tool) => tool.name === name);
       assert.ok(listed, name);
+      assert.ok(listed.title, name);
       assert.deepEqual(Object.keys(listed.inputSchema.properties).sort(), Object.keys(properties).sort());
       assert.deepEqual([...(listed.inputSchema.required ?? [])].sort(), [...required].sort());
       assert.equal(listed.annotations.readOnlyHint, readOnly);
@@ -129,9 +175,14 @@ test("MCP advertises and forwards the shared game tool contract", async () => {
       grant_id: "untrusted", source: "untrusted",
     } });
     await client.callTool({ name: "pause_motor", arguments: {} });
+    await client.callTool({ name: "ui_sequence", arguments: {
+      expected_epoch: 7, steps: [{ type: "wait", duration_ms: 150 }],
+    } });
     assert.deepEqual(calls, [
       { operation: "ui_click", args: { target: { x: 0, y: 1 }, intent: "advance_dialogue", expected_epoch: 7 } },
       { operation: "pause_motor", args: { paused: true } },
+      { operation: "ui_sequence", args: { expected_epoch: 7, steps: [{ type: "wait", duration_ms: 150 }],
+        stop_on_epoch_change: true, max_duration_ms: 8000, background: false } },
     ]);
   } finally {
     await client.close();
@@ -230,7 +281,7 @@ test("CLI accepts --json anywhere and keeps friendly positionals", () => {
   });
 });
 
-test("external CLI and MCP expose bounded execution and API profiles without grant controls", () => {
+test("external CLI and MCP expose bounded execution and API profiles", () => {
   const execute = findCommand(["execute", "Advance", "--max-steps", "40", "--max-seconds", "2.5", "--thinking-mode", "instant", "--reset", "true"]);
   assert.deepEqual(execute.spec.build(parseOptions(execute.rest, execute.spec.options)).args,
     { instruction: "Advance", max_steps: 40, max_seconds: 2.5, thinking_mode: "instant", reset: true });
@@ -245,7 +296,129 @@ test("external CLI and MCP expose bounded execution and API profiles without gra
   const configSchema = TOOL_DEFINITIONS.find(({ name }) => name === "model_config").schema;
   assert.equal(configSchema.api_profiles.safeParse([{ id: "vision", protocol: "openai_compat" }]).success, true);
   assert.equal(configSchema.inference_api.safeParse({ protocol: "unsupported" }).success, false);
-  assert.ok(!TOOL_NAMES.includes("set_autonomy") && !TOOL_NAMES.includes("set_external_access"));
+});
+
+test("agent config reads and applies partial planner patches", () => {
+  assert.deepEqual(invokeCli("agent", "config"), { operation: "planner_config", args: {} });
+  assert.deepEqual(invokeCli("agent", "config", "--provider", "pi-provider", "--model", "planner", "--thinking", "xhigh",
+    "--system-prompt", "Plan carefully", "--fast-provider", "pi-provider", "--fast-model", "quick", "--fast-thinking", "minimal",
+    "--fast-system-prompt", "Respond briefly"), {
+    operation: "planner_config", args: {
+      provider: "pi-provider", model: "planner", thinking_level: "xhigh", system_prompt: "Plan carefully",
+      fast: { provider: "pi-provider", model: "quick", thinking_level: "minimal", system_prompt: "Respond briefly" },
+    },
+  });
+  assert.deepEqual(invokeCli("agent", "config", "--clear-fast", "true"), { operation: "planner_config", args: { fast: null } });
+  assert.throws(() => invokeCli("agent", "config", "--clear-fast", "true", "--fast-model", "quick"), UsageError);
+  assert.throws(() => invokeCli("agent", "config", "--fast-thinking", "adaptive"), UsageError);
+  assert.throws(() => invokeCli("agent", "config", "--provider", "p".repeat(121)), UsageError);
+  const schema = TOOL_DEFINITIONS.find(({ name }) => name === "planner_config").schema;
+  assert.equal(schema.fast.safeParse(null).success, true);
+  assert.equal(schema.slow.safeParse({ thinking_level: "off", system_prompt: "" }).success, true);
+  assert.equal(schema.fast.safeParse({ model: "m".repeat(221) }).success, false);
+  assert.equal(schema.system_prompt.safeParse("x".repeat(8001)).success, false);
+  assert.equal(schema.thinking_level.safeParse("adaptive").success, false);
+});
+
+test("external access, approval and log commands forward typed Control arguments", () => {
+  const cases = [
+    [["access", "mode", "delegate", "--allow-external", "false"], "set_autonomy", { mode: "delegate", allow_external: false }],
+    [["access", "external", "false"], "set_external_access", { allow_external: false }],
+    [["access", "auto-focus", "false"], "set_auto_focus", { auto_focus: false }],
+    [["access", "pause"], "focus_pause", {}],
+    [["access", "resume", "--allow-external", "true"], "resume", { allow_external: true }],
+    [["approval", "resolve", "approval-1", "false"], "resolve_approval", { id: "approval-1", approved: false }],
+    [["logs", "clear"], "clear_logs", {}],
+  ];
+  for (const [tokens, operation, args] of cases) {
+    assert.deepEqual(invokeCli(...tokens), { operation, args });
+    const definition = TOOL_DEFINITIONS.find(({ name }) => name === operation);
+    assert.equal(definition.operation, operation);
+    assert.equal(definition.annotations.readOnlyHint, false);
+    for (const [field, value] of Object.entries(args)) {
+      assert.deepEqual(definition.schema[field].parse(value), value);
+      if (typeof value === "boolean") assert.equal(definition.schema[field].safeParse(String(value)).success, false);
+    }
+  }
+  assert.throws(() => invokeCli("access", "mode", "automatic"), UsageError);
+  assert.throws(() => invokeCli("access", "external", "1"), UsageError);
+  assert.throws(() => invokeCli("access", "resume", "--allow-external", "yes"), UsageError);
+  assert.throws(() => invokeCli("approval", "resolve", "approval-1"), UsageError);
+});
+
+test("CLI maps session, model install and Motor lifecycle operations", () => {
+  const id = "a".repeat(32);
+  const cases = [
+    [["window", "focus", "--session-id", id], "focus_game", { session_id: id }],
+    [["session", "finish"], "finish_session", {}],
+    [["session", "finish", "--session-id", id], "finish_session", { session_id: id }],
+    [["session", "frame", id, "frames/00000042.jpg"], "session_frame", { session_id: id, frame_id: "frames/00000042.jpg" }],
+    [["model", "install", "--model-dir", "D:/models"], "model_job", { action: "install", model_dir: "D:/models" }],
+    [["game", "context", "--session-id", id], "get_game_context", { session_id: id }],
+    [["motor", "start", "Advance", "--thinking-mode", "instant"], "start_motor", { instruction: "Advance", thinking_mode: "instant" }],
+    [["motor", "update", "Next room", "--expected-epoch", "0"], "update_goal", { instruction: "Next room", expected_epoch: 0 }],
+    [["motor", "pause"], "pause_motor", { paused: true }],
+    [["motor", "resume"], "pause_motor", { paused: false }],
+    [["motor", "stop", "--reason", "Done"], "stop_motor", { reason: "Done" }],
+  ];
+  for (const [tokens, operation, args] of cases) assert.deepEqual(invokeCli(...tokens), { operation, args });
+  assert.throws(() => invokeCli("session", "frame", id, "../recording.mp4"), UsageError);
+  assert.throws(() => invokeCli("motor", "update", "Next room"), UsageError);
+  assert.throws(() => invokeCli("motor", "start", "Advance", "--expected-epoch", "9007199254740992"), UsageError);
+  assert.equal(OPERATION_TIMEOUTS.finish_session, 300_000);
+});
+
+test("CLI reads model patches and game sequences from JSON files", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lumine-cli-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "arguments.json");
+  const patchArgs = ["model", "config", "--patch-file", path];
+  const patch = {
+    backend: "remote", active_model_dir: "D:/models", saved_models: [], saved_remotes: [],
+    launch_options: { port: 8008 }, ssh_config: { host: "gpu.example.com" },
+    api_profiles: [{ id: "vision", protocol: "openai_compat" }], active_api_profile: "vision",
+  };
+  writeFileSync(path, `\uFEFF${JSON.stringify(patch)}`);
+  assert.deepEqual(invokeCli(...patchArgs), { operation: "model_config", args: patch });
+  assert.throws(() => invokeCli(...patchArgs, "--backend", "local"), UsageError);
+  writeFileSync(path, '{"__proto__":{},"caller":"ui"}');
+  assert.throws(() => invokeCli(...patchArgs), UsageError);
+
+  const steps = [{ type: "tap", key: "enter" }, { type: "wait", duration_ms: 200 }];
+  const sequenceArgs = ["game", "sequence", "--steps-file", path];
+  writeFileSync(path, JSON.stringify(steps));
+  assert.deepEqual(invokeCli(...sequenceArgs, "--expected-epoch", "0", "--background", "true",
+    "--max-duration-ms", "3000", "--stop-on-epoch-change", "false"), {
+    operation: "ui_sequence", args: {
+      steps, expected_epoch: 0, background: true, max_duration_ms: 3000, stop_on_epoch_change: false,
+    },
+  });
+  assert.throws(() => invokeCli(...sequenceArgs), UsageError);
+  assert.throws(() => invokeCli(...sequenceArgs, "--expected-epoch", "0", "--max-duration-ms", "199"), UsageError);
+  assert.throws(() => invokeCli(...sequenceArgs, "--expected-epoch", "0", "--background", "yes"), UsageError);
+  assert.throws(() => invokeCli(...patchArgs), UsageError);
+  writeFileSync(path, "[");
+  assert.throws(() => invokeCli(...sequenceArgs, "--expected-epoch", "0"), UsageError);
+});
+
+test("persistent goal and background task CLI contracts validate IDs and filters", () => {
+  const goal = "f".repeat(32);
+  const task = "11111111-2222-3333-4444-555555555555";
+  const invoke = (...args) => {
+    const command = findCommand(args);
+    return command.spec.build(parseOptions(command.rest, command.spec.options));
+  };
+  assert.deepEqual(invoke("goal", "resume", goal, "--session-id", "a".repeat(32)), {
+    operation: "resume_goal", args: { goal_id: goal, session_id: "a".repeat(32) },
+  });
+  assert.deepEqual(invoke("task", "list", "--goal-id", goal, "--active", "true"), {
+    operation: "list_tasks", args: { goal_id: goal, active: true },
+  });
+  assert.deepEqual(invoke("task", "cancel", task), { operation: "cancel_task", args: { task_id: task } });
+  assert.throws(() => invoke("goal", "status", task), UsageError);
+  assert.throws(() => invoke("task", "list", "--active", "invalid"), UsageError);
+  assert.equal(TOOL_DEFINITIONS.find(({ name }) => name === "task_status").schema.task_id.safeParse(task).success, true);
+  assert.equal(TOOL_DEFINITIONS.find(({ name }) => name === "resume_goal").schema.goal_id.safeParse(task).success, false);
 });
 
 test("CLI rejects ambiguous or incomplete arguments", () => {

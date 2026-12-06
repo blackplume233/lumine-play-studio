@@ -14,14 +14,28 @@ const target = {
 };
 const intent = { type: 'string', minLength: 1, maxLength: 120, description: '动作的游戏语义，例如 advance_dialogue 或 select_choice' };
 
+const holdKeys = [...'abcdefghijklmnopqrstuvwxyz0123456789', 'up', 'down', 'left', 'right',
+  'space', 'shift', 'shiftright', 'ctrl', 'ctrlright', 'alt', 'altright', 'tab', 'esc', 'enter',
+  'backspace', 'insert', 'delete', 'home', 'end', 'pageup', 'pagedown',
+  ...Array.from({ length: 11 }, (_, index) => `f${index + 1}`)];
+
 function gameTool(name, description, properties = {}, required = [], readOnly = false) {
   return { name, description, properties: { session_id: sessionId, ...properties }, required, readOnly };
+}
+
+const sequenceKeys = { type: 'array', items: { type: 'string', enum: holdKeys }, minItems: 1, maxItems: 4 };
+const duration = { type: 'integer', minimum: 1, maximum: 3000 };
+const button = { type: 'string', enum: ['left', 'right', 'middle'] };
+
+function step(type, properties, required) {
+  return { type: 'object', properties: { type: { type: 'string', enum: [type] }, ...properties },
+    required: ['type', ...required], additionalProperties: false };
 }
 
 const semanticTools = [
   gameTool('ui_click', '点击画面中可见的游戏控件。受玩家授权和当前游戏状态约束。', {
     target,
-    button: { type: 'string', enum: ['left', 'right', 'middle'] },
+    button,
     click_type: { type: 'string', enum: ['single', 'double'] },
     intent,
     expected_epoch: expectedEpoch,
@@ -30,7 +44,6 @@ const semanticTools = [
     target,
     text: {
       type: 'string', minLength: 1, maxLength: 4096,
-      pattern: '^(?:[^\\u0000-\\u001f\\u007f-\\u009f\\ud800-\\udfff]|[\\ud800-\\udbff][\\udc00-\\udfff])+$',
       description: '原样输入的单行文字',
     },
     clear_first: { type: 'boolean', description: '先清除输入框内容' },
@@ -45,6 +58,24 @@ const semanticTools = [
     intent,
     expected_epoch: expectedEpoch,
   }),
+  gameTool('ui_hold_keys', '按当前画面一次性持续按住游戏键或组合键，到时自动松开。例如沿开阔方向按住 W 1200 毫秒。完成后观察实际变化。', {
+    keys: { ...sequenceKeys, description: '同时按住的游戏键，小写，修饰键放在前面，不可重复' },
+    duration_ms: { ...duration, description: '组合键持续按下的毫秒数' },
+    expected_epoch: expectedEpoch,
+    intent,
+  }, ['keys', 'duration_ms', 'expected_epoch']),
+  gameTool('ui_sequence', '从当前观察一次执行最多 12 步确定的点击、轻按、按住与等待。界面或世界变化时优先停止并重新观察。可托管到后台并查询 task_id。', {
+    steps: { type: 'array', minItems: 1, maxItems: 12, items: { oneOf: [
+      step('click', { target, button, intent }, ['target']),
+      step('tap', { key: { type: 'string', enum: holdKeys }, intent }, ['key']),
+      step('hold', { keys: sequenceKeys, duration_ms: duration, intent }, ['keys', 'duration_ms']),
+      step('wait', { duration_ms: duration }, ['duration_ms']),
+    ] } },
+    expected_epoch: expectedEpoch,
+    stop_on_epoch_change: { type: 'boolean', default: true },
+    max_duration_ms: { type: 'integer', minimum: 1, maximum: 10000, default: 8000 },
+    background: { type: 'boolean', default: false },
+  }, ['steps', 'expected_epoch']),
   gameTool('ui_scroll', '滚动可见游戏界面中的面板。', {
     target,
     delta: {
@@ -62,7 +93,7 @@ const semanticTools = [
 
 export const GAME_TOOLS = [
   gameTool('get_game_context', '读取当前游戏操作契约、交互模式、世界版本与连续执行状态。', {}, [], true),
-  gameTool('start_motor', '在已授权的游戏会话中启动常驻连续执行。调用立即返回，随后可继续观察并更新目标。', {
+  gameTool('start_motor', '委托托管时由 Lumine 2 小脑持续操作的主力工具，适合寻路、转视角、接近目标和需要连续反馈的玩法。立即返回，随后用 watch_game 等待阶段变化、用 update_goal 热更新目标。', {
     instruction,
     expected_epoch: expectedEpoch,
     thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
@@ -86,6 +117,9 @@ export const SEMANTIC_TOOLS = new Set(semanticTools.map(({ name }) => name));
 
 function validateObject(schema, value, path) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`${path} 必须是对象`);
+  if (schema.additionalProperties === false && Object.keys(value).some((field) => !Object.hasOwn(schema.properties, field))) {
+    throw new TypeError(`${path} 包含不支持的字段`);
+  }
   const result = {};
   for (const [name, property] of Object.entries(schema.properties)) {
     const field = Object.hasOwn(value, name) ? value[name] : undefined;
@@ -102,9 +136,19 @@ function withinBounds(schema, value) {
 }
 
 function validateValue(schema, value, path) {
+  if (schema.oneOf) {
+    const variant = schema.oneOf.find((option) => option.properties.type.enum.includes(value?.type));
+    if (!variant) throw new TypeError(`${path}.type 的值无效`);
+    return validateObject(variant, value, path);
+  }
   switch (schema.type) {
     case 'object':
       return validateObject(schema, value, path);
+    case 'array':
+      if (Array.isArray(value) && value.length >= schema.minItems && value.length <= schema.maxItems) {
+        return Array.from(value, (item, index) => validateValue(schema.items, item, `${path}[${index}]`));
+      }
+      break;
     case 'string':
       if (typeof value === 'string' && value.length >= (schema.minLength ?? 0)
         && value.length <= (schema.maxLength ?? Infinity) && (!schema.enum || schema.enum.includes(value))
@@ -127,6 +171,9 @@ export function validateGameTool(name, args) {
   if (!definition) throw new TypeError('未知游戏工具');
   const validated = validateObject(definition, args, name);
   if (validated.session_id) validated.session_id = validated.session_id.toLowerCase();
+  if (name === 'ui_type_text' && (!validated.text.isWellFormed() || /[\u0000-\u001f\u007f-\u009f]/u.test(validated.text))) {
+    throw new TypeError(`${name}.text 包含控制字符或孤立代理项`);
+  }
   for (const field of ['instruction', 'reason', 'key', 'intent']) {
     if (validated[field] === undefined) continue;
     validated[field] = validated[field].trim();
@@ -141,5 +188,28 @@ export function validateGameTool(name, args) {
     || (validated.key && validated.choice))) {
     throw new TypeError('ui_tap_key 需要 key、choice 或 intent，且 key 与 choice 不能同时使用');
   }
+  if (name === 'ui_hold_keys') validateChord(validated.keys);
+  if (name === 'ui_sequence') {
+    let duration = 0;
+    for (const step of validated.steps) {
+      duration += step.duration_ms ?? 0;
+      if (step.type === 'hold') validateChord(step.keys);
+      if (step.intent !== undefined) {
+        step.intent = step.intent.trim().toLowerCase().replace(/[\s-]+/g, '_');
+        if (!/^[a-z][a-z0-9_]{0,63}$/.test(step.intent)) throw new TypeError('ui_sequence.steps.intent 需要有效的语义标识');
+      }
+    }
+    if (duration > validated.max_duration_ms) throw new TypeError('ui_sequence 步骤时长超过总时长预算');
+  }
   return validated;
+}
+
+function validateChord(chord) {
+  const keys = new Set(chord);
+  const alt = keys.has('alt') || keys.has('altright');
+  const ctrl = keys.has('ctrl') || keys.has('ctrlright');
+  if (keys.size !== chord.length || (alt && (keys.has('tab') || keys.has('f4') || keys.has('esc')
+    || keys.has('space') || (ctrl && keys.has('delete')))) || (ctrl && keys.has('esc'))) {
+    throw new TypeError('组合键不允许重复按键或系统快捷键');
+  }
 }

@@ -54,6 +54,7 @@ export const OPERATION_TIMEOUTS: Record<string, number> = {
   get_goal_status: 15_000,
   abort_goal: 15_000,
   list_sessions: 30_000,
+  finish_session: 300_000,
   get_decision_evidence: 30_000,
   session_replay: 60_000,
   session_manifest: 30_000,

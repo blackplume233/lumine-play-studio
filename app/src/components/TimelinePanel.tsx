@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
 import type { Lane, Owner, TimelineItem } from '../lib/types';
-import { callerLabel, formatTime } from '../lib/normalize';
+import { actionSummaryOf, callerLabel, formatTime } from '../lib/normalize';
 import { Icon } from '../lib/icons';
 
 interface TimelinePanelProps {
@@ -101,7 +101,8 @@ export function TimelinePanel(props: TimelinePanelProps) {
   const playhead = (time / span) * 100;
   const latency = selected ? latencyLabel(selected) : null;
   const caller = selected ? callerLabel(selected.caller) : '';
-  const send = selected ? sendLabel(selected) : '';
+  const action = selected ? actionSummaryOf(selected.raw) : null;
+  const send = selected && !action ? sendLabel(selected) : '';
 
   const secondsAt = (clientX: number, limit: number) => {
     const bounds = ruler.current?.getBoundingClientRect();
@@ -294,7 +295,8 @@ export function TimelinePanel(props: TimelinePanelProps) {
                 <div className="ev-pills">
                   {caller ? <span className="mini-pill">{caller}</span> : null}
                   {latency ? <span className="mini-pill">{latency}</span> : null}
-                  {send ? <span className="mini-pill">{send}</span> : null}
+                  {action ? <span className="mini-pill" data-testid="timeline-action-summary" title={`${action.proposed} 条提议，${action.receipts} 条 Windows 回执`}>{action.label}</span> : null}
+                  {send ? <span className="mini-pill" data-testid="timeline-send-status">{send}</span> : null}
                 </div>
                 <button type="button" className="btn" onClick={() => props.onOpenInspector(selected)} data-testid="evidence-open">
                   取证详情 ↗

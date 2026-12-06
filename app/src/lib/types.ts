@@ -27,6 +27,20 @@ export interface PreviewFrame {
   height?: number;
 }
 
+export interface ObsState {
+  session_id: string;
+  state?: 'starting' | 'running' | 'unreachable' | 'offline';
+  stream_url?: string;
+  capture_backend?: string;
+  fps?: number;
+  unique_frames?: number;
+  frame_hash_changed?: boolean;
+  last_error?: string;
+  uipi_elevated?: boolean;
+  target_integrity?: number;
+  self_integrity?: number;
+}
+
 export interface Telemetry {
   keys: string[];
   dx: number;
@@ -45,6 +59,8 @@ export interface Approval {
 
 export interface AgentState {
   run_id?: string;
+  goal_id?: string;
+  resumed?: boolean;
   status?: string;
   goal?: string;
   error?: string;
@@ -182,7 +198,7 @@ export interface PlannerCatalogResponse {
 }
 
 export type StudioLogLevel = 'info' | 'warn' | 'error';
-export type StudioLogSource = 'control' | 'model' | 'tunnel' | 'planner' | 'session' | 'rpc';
+export type StudioLogSource = 'control' | 'model' | 'tunnel' | 'planner' | 'session' | 'obs' | 'rpc';
 
 export interface StudioLogEntry {
   id: string;
@@ -230,6 +246,7 @@ export interface StudioState {
   session_id: string | null;
   preset: PresetRef | null;
   preview: PreviewFrame | null;
+  obs: ObsState | null;
   telemetry: Telemetry;
   sash: Record<string, unknown> | null;
   approval: Approval | null;
@@ -237,6 +254,7 @@ export interface StudioState {
   timeline: TimelineItem[];
   last_decision: Record<string, unknown> | null;
   allow_external?: boolean;
+  auto_focus: boolean;
   planner: PlannerConfigState;
   model_config: ModelConfigState;
   model_runtime: ModelRuntimeState;

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "extension_id": "samsara-room",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "target_id": "samsara-room",
   "label": "Samsara Room",
   "profiles": [{
@@ -12,6 +12,10 @@
     "pi_prompt": "这是点击式解谜。只使用画面可见的场景导航和交互，不覆盖存档。短任务是切换房间视角并确认画面已变化。",
     "lumine_prompt": "Game: Samsara Room. It is a point-and-click adventure. Move the cursor and click visible navigation arrows. Never reset progress or start a new game over an existing save.",
     "controls": "移动指针，鼠标左键点击场景和导航箭头。",
-    "scenario": "在已进入的房间里切换一次视角。"
+    "scenario": "在已进入的房间里切换一次视角。",
+    "playbook": {
+      "shortcuts": [],
+      "flows": [{ "goal": "切换房间视角", "steps": ["定位当前画面中的导航箭头", "点击已确认可见的箭头", "观察新画面"], "verify": "主要场景物件或导航箭头发生符合预期的变化" }]
+    }
   }]
 }

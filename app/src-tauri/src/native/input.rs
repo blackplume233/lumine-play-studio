@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const EXTENDED_KEY_OFFSET: u16 = 1024;
 const WHEEL_DELTA: i32 = 120;
 
-fn scan_code(key: &str) -> Option<u16> {
+pub fn scan_code(key: &str) -> Option<u16> {
     let lower = key.trim().to_ascii_lowercase();
     let code = match lower.as_str() {
         "escape" | "esc" => 0x01,
@@ -129,9 +129,13 @@ fn send_one(input: INPUT) -> bool {
 }
 
 pub fn set_key(key: &str, pressed: bool) -> bool {
-    let Some(mut code) = scan_code(key) else {
+    let Some(code) = scan_code(key) else {
         return false;
     };
+    set_scan_code(code, pressed)
+}
+
+pub fn set_scan_code(mut code: u16, pressed: bool) -> bool {
     let mut flags: KEYBD_EVENT_FLAGS = KEYEVENTF_SCANCODE;
     if code >= EXTENDED_KEY_OFFSET {
         code -= EXTENDED_KEY_OFFSET;

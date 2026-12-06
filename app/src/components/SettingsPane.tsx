@@ -37,7 +37,7 @@ const SETTINGS_CATEGORIES = [
   { id: 'all', label: '全部设置', keywords: '' },
   { id: 'api', label: '执行模型 API', keywords: 'lumine sash openai_compat thinking_mode adaptive instant base_url model bearer api_token 连接 地址 协议 思考 令牌 健康检查 RTT 延迟 单帧 首帧 测试' },
   { id: 'planner', label: '规划模型', keywords: 'pi omp planner provider model 目录 列表 手动 推荐 视觉' },
-  { id: 'access', label: '外部访问', keywords: 'allow_external CLI MCP 外部执行 权限 安全 授权 自主权 仅建议 审批 委托' },
+  { id: 'access', label: '外部访问', keywords: 'allow_external auto_focus CLI MCP 外部执行 权限 安全 授权 自主权 仅建议 审批 委托 聚焦 前台' },
   { id: 'deployment', label: '模型部署', keywords: 'deployment runtime lumine GPU 运行 环境' },
 ] as const;
 
@@ -203,6 +203,7 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const session = useStudioState((state) => state.session_id);
   const autonomy = useStudioState((state) => state.autonomy);
   const allowExternal = useStudioState((state) => state.allow_external ?? false);
+  const autoFocus = useStudioState((state) => state.auto_focus);
   const modelConfig = useStudioState((state) => state.model_config);
   const modelRuntime = useStudioState((state) => state.model_runtime);
   const tunnelRuntime = useStudioState((state) => state.tunnel_runtime);
@@ -784,6 +785,12 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                   <button type="button" className="switch" role="switch" aria-checked={allowExternal}
                     aria-labelledby="settings-external-label" aria-describedby="settings-external-hint"
                     disabled={!!externalBlocked || savingExternal} onClick={() => void toggleExternal()}><span /></button>
+                </div>
+                <div className="toggle-row">
+                  <strong id="settings-auto-focus-label">委托托管时自动聚焦游戏窗口</strong>
+                  <button type="button" className="switch" role="switch" aria-checked={autoFocus}
+                    aria-labelledby="settings-auto-focus-label" disabled={connection !== 'online' || pending}
+                    onClick={() => void run('更新托管自动聚焦', 'set_auto_focus', { auto_focus: !autoFocus })}><span /></button>
                 </div>
               </div>
             </article>

@@ -6,7 +6,6 @@ import { Icon } from '../lib/icons';
 interface ComposerProps {
   draft: string;
   onDraft: (text: string) => void;
-  onFocusChange: (active: boolean) => void;
   running: boolean;
   stopping: boolean;
   onStop: () => void;
@@ -14,7 +13,7 @@ interface ComposerProps {
   onToggleStream: () => void;
 }
 
-export function Composer({ draft, onDraft, onFocusChange, running, stopping, onStop, streamOpen, onToggleStream }: ComposerProps) {
+export function Composer({ draft, onDraft, running, stopping, onStop, streamOpen, onToggleStream }: ComposerProps) {
   const notify = useNotify();
   const aui = useAui();
   const connection = useConnection();
@@ -67,8 +66,6 @@ export function Composer({ draft, onDraft, onFocusChange, running, stopping, onS
           rows={2}
           value={draft}
           disabled={!connected}
-          onFocus={() => onFocusChange(true)}
-          onBlur={() => onFocusChange(false)}
           onChange={(event) => onDraft(event.target.value)}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}

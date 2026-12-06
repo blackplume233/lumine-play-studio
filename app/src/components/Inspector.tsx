@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { TimelineItem } from '../lib/types';
-import { callerLabel, formatTime, isRecordValue, rawOutputOf, slicesOf, waterfallOf } from '../lib/normalize';
+import { actionSummaryOf, actionsOf, callerLabel, formatTime, isRecordValue, rawOutputOf, slicesOf, waterfallOf } from '../lib/normalize';
 import { useControlClient, useStudioState } from '../lib/use-control';
 import { Icon } from '../lib/icons';
 
@@ -129,11 +129,20 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
   const isStep = event.phase === 'step';
   const stepOutput = rawOutputOf(event);
   const output = stepOutput || rawOutputOf(record);
-  const sliceRecord = isStep && event.slices === undefined && decision ? decision : record;
-  const slices = slicesOf(sliceRecord);
-  const waterfall = waterfallOf(sliceRecord);
+  // A step row that carries its own actions/slices is authoritative. Historic
+  // steps fall back to the on-demand decision evidence, which aggregates the
+  // bounded request and is the only place older runs kept this detail.
+  const actionRecord = Array.isArray(event.actions) ? event : decision && Array.isArray(decision.actions) ? decision : record;
+  const actions = actionsOf(actionRecord);
+  const receiptRecord = Array.isArray(event.slices) ? event
+    : isStep && !Array.isArray(event.actions) && decision ? decision : record;
+  const slices = slicesOf(receiptRecord);
+  const diagnostic = event.diagnostic === true || decision?.diagnostic === true || actionRecord.diagnostic === true;
+  const actionSummary = actions.length ? actionSummaryOf({ ...receiptRecord, actions: actionRecord.actions, diagnostic }) : null;
+  const waterfall = waterfallOf(receiptRecord);
   const instruction = text(record.instruction) || (isRecordValue(event.args) ? text(event.args.instruction) : '');
   const utterance = text(event.text);
+  const turnError = item?.kind === 'assistant_turn' ? text(event.error) : '';
   const thinking = text(event.thinking_summary) || text(event.thinking);
   const thoughts = (Array.isArray(record.thoughts) ? record.thoughts.map(text) : [text(record.thoughts)]).filter(Boolean);
   const caller = callerLabel(item?.caller ?? (text(event.caller) || undefined));
@@ -188,16 +197,24 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
               {typeof record.steps_executed === 'number' ? <div className="kv-tile"><small>执行步数</small><strong>{record.steps_executed}</strong></div> : null}
               {typeof record.stop_reason === 'string' ? <div className="kv-tile"><small>停止原因</small><strong>{record.stop_reason}</strong></div> : null}
               {typeof record.duration === 'number' ? <div className="kv-tile"><small>耗时</small><strong>{Math.round(record.duration * 1000)} ms</strong></div> : null}
-              {isDecision ? <div className="kv-tile"><small>键鼠发送</small><strong>{sendLabel(isStep ? event : record)}</strong></div> : null}
+              {isDecision ? (
+                <div className="kv-tile">
+                  <small>{actions.length ? 'Action 输出' : '键鼠发送'}</small>
+                  <strong data-testid={actions.length ? 'inspector-action-summary' : undefined}>
+                    {actions.length ? actionSummary?.label ?? `${actions.length} 项` : sendLabel(receiptRecord)}
+                  </strong>
+                </div>
+              ) : null}
               {instruction ? <div className="kv-tile" style={{ gridColumn: '1 / -1' }}><small>指令</small><strong style={{ whiteSpace: 'pre-wrap' }}>{instruction}</strong></div> : null}
             </div>
             {text(record.error) ? <p className="notice warn">{text(record.error)}</p> : null}
           </div>
         ) : null}
 
-        {utterance || thinking || thoughts.length > 0 || text(event.message) ? (
+        {utterance || turnError || thinking || thoughts.length > 0 || text(event.message) ? (
           <div className="insp-section">
             {utterance || text(event.message) ? <><h4>{item?.kind === 'assistant_turn' ? 'Pi 回复' : '消息'}</h4><p style={{ whiteSpace: 'pre-wrap' }}>{utterance || text(event.message)}</p></> : null}
+            {turnError ? <p className="notice error">{turnError}</p> : null}
             {thinking ? <><h4>Pi 思考</h4><p style={{ whiteSpace: 'pre-wrap' }}>{thinking}</p></> : null}
             {thoughts.length ? <><h4>模型思考</h4><p style={{ whiteSpace: 'pre-wrap' }}>{thoughts.join('\n\n')}</p></> : null}
           </div>
@@ -210,11 +227,38 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
           </div>
         ) : null}
 
-        {slices.length ? (
-        <div className="insp-section">
-          <h4>{isStep && sliceRecord !== record ? '子目标动作切片' : '动作切片'} · {slices.length} × 33 ms</h4>
+        {actions.length ? (
+        <div className="insp-section" data-testid="action-proposals">
+          <h4>
+            Action 输出 · {actions.length} × 33 ms
+            {diagnostic ? ' · 诊断未发送' : slices.length < actions.length ? ` · 实际回执 ${slices.length}/${actions.length}` : ''}
+          </h4>
             <div className="table-scroll">
-              <table className="slice-table">
+              <table className="slice-table" data-testid="action-table">
+                <thead>
+                  <tr><th>切片</th><th>提议鼠标 (dx, dy, wheel)</th><th>提议按键</th></tr>
+                </thead>
+                <tbody>
+                  {actions.map((action) => (
+                    <tr key={action.index}>
+                      <td>{action.label}</td>
+                      <td>{action.mouse}</td>
+                      <td>{action.keys}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {diagnostic ? <p className="muted" data-testid="action-diagnostic">诊断模式：模型提出 {actions.length} 条动作，实际发送 0 条。</p>
+              : slices.length < actions.length ? <p className="muted" data-testid="action-partial">实际回执 {slices.length}/{actions.length}，其余提议未执行。</p> : null}
+        </div>
+        ) : null}
+
+        {slices.length ? (
+        <div className="insp-section" data-testid="slice-receipts">
+          <h4>实际执行回执 · {slices.length} 条</h4>
+            <div className="table-scroll">
+              <table className="slice-table" data-testid="slice-table">
                 <thead>
                   <tr><th>切片</th><th>鼠标 (dx, dy, wheel)</th><th>保持按键</th><th>SendInput 状态</th></tr>
                 </thead>
@@ -230,6 +274,11 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
                 </tbody>
               </table>
             </div>
+        </div>
+        ) : actions.length ? (
+        <div className="insp-section" data-testid="slice-receipts-empty">
+          <h4>实际执行回执 · 0 条</h4>
+          <p className="muted">{diagnostic ? '诊断零输入，Windows 未收到任何动作。' : 'Windows 未返回任何动作回执。'}</p>
         </div>
         ) : null}
 

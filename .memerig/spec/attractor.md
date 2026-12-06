@@ -22,7 +22,7 @@
 
 - **模块可拆分、可组合、可调用、可测试**。领域模块各自拥有状态与规则，通过明确入口和显式 Schema 对外提供操作、状态与事件。Agent 可独立使用模块能力，也可按同一会话与版本组合完整流程。AI 与 CI 能根据真实返回、错误码和证据验证操作结果。
 - **单一契约真源（Schema-First）**。操作描述、入参、校验规则、错误码、结果和权限要求来自同一契约，同时服务 Control、MCP、CLI 与桌面工作台。授权按调用主体与会话校验。
-- **Studio 全部操作可由 CI 驱动**。包括启动游戏、绑定窗口、调整权限、审批、撤销、观察和执行。新增或修改 Studio 操作时，对应的 CI 路径应能触发真实操作、核验结果并识别拒绝原因。权限变更必须通过具有对应授权的受信入口执行，外部 Agent 和内部 Agent 都不能自行提升执行权限。涉及真实游戏窗口的场景使用具备相应桌面条件的 Windows CI 执行环境。
+- **Studio 全部操作可由 CI 驱动（无 UI 专属操作，用户明确确立）**。后续不应存在任何仅限桌面 UI 点击才能触发的专属操作（包括启动游戏、绑定窗口、切换大脑/小脑配置、会话收尾、调整权限、审批、撤销、观察和执行）。全部 Studio 能力通过受本机凭据/会话身份认证的 CLI、MCP 与 Control RPC 对等开放，彻底消除桌面 UIA 指针模拟需求；新增或修改 Studio 操作时，对应的 CI 路径应能直接触发真实操作、核验结果并识别拒绝原因。涉及真实游戏窗口的场景使用具备相应桌面条件的 Windows CI 执行环境。
 - **可插拔的采集、输入与策略后端**：
   - 采集接口（`FrameSource`）与输入接口（`InputDriver`）相互正交，支持新增 WGC 采集或虚拟手柄（如 ViGEm）驱动而不改微内核主循环；
   - 动作策略（`PolicyRunner`）与物理切片执行器解耦，使执行端不感知具体模型协议。
@@ -31,7 +31,7 @@
 
 ## Tradeoffs and boundaries
 
-- **安全性永远高于吞吐与便利**：`advise` 零键鼠、`Ctrl+F12` 全局硬释放、失焦即时撤销并清键、无授权外部调用 403 拒绝（`input_sent: false`）在任何重构中都不可退让。
+- **安全性永远高于吞吐与便利**：`advise` 零键鼠、`Ctrl+F12` 全局硬释放、失焦立即释放键鼠并使当前动作租约失效、无授权外部调用 403 拒绝（`input_sent: false`）在任何重构中都不可退让。
 - **渐进切片演进，拒绝推倒重来**：新架构通过 `12-06-ai-friendly-control-actuator` 等获批任务按可验证切片推进，过渡期保持 `/rpc`、AG-UI `/events`、`/media`、MCP/CLI 及历史 `sessions/<id>/` 兼容。
 - **反对过度抽象**：抽象只服务于明确存在的变化轴（控制域拆分、采集/输入后端、TS SDK 协议内化、单一契约），不制造无消费者的中间层。
 
@@ -42,5 +42,6 @@
 ## Evolution notes
 
 - 2026-12-06（核心目标校准）：用户明确校准项目第一性定位为 **Player Studio**——利用各种 AI 能力快速构建各类游戏的自动游玩适配器，并真正把游戏玩好；游玩模式中**全权托管**为核心目标，**人类陪伴助手**在此基础上慢慢迭代。
+- 2026-12-06（无 UI 专属操作原则）：用户明确确立后续不应存在任何 UI 专属操作——`CONTROLLED` 等仅限 `'ui'` 调用的限制将迁移为基于认证凭据与可审计权限策略的对等无头契约，不再逼迫外部控制或测试走桌面 UIA 指针模拟（关联任务 `.memerig/tasks/12-06-studio-headless-cli-control/`）。
 - 2026-12-06：基于对 `services/control/kernel.mjs`（1330 行单体）、`services/session/main.py`（1394 行单体）与 `../Lumine2/client/` 的架构拆解，确立 AI 友好模块化方向及 Lumine2 Python SDK 的 TypeScript 内化路线，关联规划任务 `.memerig/tasks/12-06-ai-friendly-control-actuator/`。
 - 采用 Rust `lumine-win` 与 `lumine-obs` 分别承担 Windows 输入和采集归档。Node Control 调度 SASH 与会话。UIPI 更高的游戏保持只读观察，输入授权返回 `elevation_required`。当前接口见 [原生 OBS 与诊断快照](control/native-obs.md)。

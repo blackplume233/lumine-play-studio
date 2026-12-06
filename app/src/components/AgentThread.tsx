@@ -6,13 +6,17 @@ import {
 } from '@assistant-ui/react';
 import type {
   DataMessagePartProps,
+  MessageStatus,
   ReasoningMessagePartProps,
   TextMessagePartProps,
   ToolCallMessagePartProps,
 } from '@assistant-ui/react';
 import { Icon } from '../lib/icons';
+import { isRecordValue } from '../lib/normalize';
+import { useStudioState } from '../lib/use-control';
 import type { Approval } from '../lib/types';
 import { ApprovalGate } from './ApprovalGate';
+import { ExternalTurns, useExternalTurns } from './ExternalTurns';
 import { GenericCard } from './ToolUIs';
 
 function BubbleText({ text }: TextMessagePartProps) {
@@ -54,7 +58,7 @@ function UserMessage() {
   );
 }
 
-function statusPill(status: ReturnType<typeof useMessageStatus>): { label: string; className: string } {
+function statusPill(status: MessageStatus | undefined): { label: string; className: string } {
   if (!status) return { label: '规划器', className: 'pill-tag blue' };
   if (status.type === 'running') return { label: '规划中', className: 'pill-tag blue' };
   if (status.type === 'requires-action') return { label: '待审批', className: 'pill-tag amber' };
@@ -75,10 +79,30 @@ function useMessageTime(): string {
   }
 }
 
+function runError(status: MessageStatus | undefined): string | undefined {
+  if (status?.type !== 'incomplete' || status.reason !== 'error') return;
+  const { error } = status;
+  const detail = typeof error === 'string' ? error : isRecordValue(error) && typeof error.message === 'string' ? error.message : '';
+  const message = detail.trim();
+  return message && message !== 'Run failed' ? message : undefined;
+}
+
+function ErrorNotice({ message }: { message: string }) {
+  return (
+    <div className="message-error" role="alert">
+      <Icon name="alert" size={14} />
+      <span>{message}</span>
+    </div>
+  );
+}
+
 function AssistantMessage() {
   const status = useMessageStatus();
   const time = useMessageTime();
   const pill = statusPill(status);
+  const latest = useAuiState((state) => state.thread.messages.at(-1)?.id === state.message.id);
+  const agentError = useStudioState((state) => state.agent.error);
+  const failed = status?.type === 'incomplete' && status.reason === 'error';
   return (
     <MessagePrimitive.Root className="agent-turn">
       <div className="turn-head">
@@ -95,17 +119,22 @@ function AssistantMessage() {
           tools: { Fallback: ToolFallback },
         }}
       />
-      <MessagePrimitive.Error>
-        <div className="message-error" role="alert">
-          <Icon name="alert" size={14} />
-          <span>Pi 请求失败，请检查规划模型配置。</span>
-        </div>
-      </MessagePrimitive.Error>
+      {failed ? <ErrorNotice message={runError(status) || (latest && agentError) || 'Pi 请求失败，请检查规划模型配置。'} /> : null}
     </MessagePrimitive.Root>
   );
 }
 
 export function AgentThread({ approval }: { approval: Approval | null }) {
+  const agent = useStudioState((state) => state.agent);
+  const agentError = agent.error;
+  const externalTurns = useExternalTurns();
+  const externalOwnsError = externalTurns.some((turn) =>
+    turn.runId === agent.run_id && (agent.status === 'error' || turn.replies.some((reply) => reply.error)),
+  );
+  const lastMessageFailed = useAuiState((state) => {
+    const message = state.thread.messages.at(-1);
+    return message?.role === 'assistant' && message.status?.type === 'incomplete' && message.status.reason === 'error';
+  });
   const approvalRendered = useAuiState((state) =>
     approval
       ? state.thread.messages.some((message) =>
@@ -117,13 +146,15 @@ export function AgentThread({ approval }: { approval: Approval | null }) {
   return (
     <ThreadPrimitive.Root className="thread-root">
       <ThreadPrimitive.Viewport className="thread-viewport" autoScroll>
-        <AuiIf condition={(state) => state.thread.isEmpty}>
+        <AuiIf condition={(state) => state.thread.isEmpty && externalTurns.length === 0}>
           <div className="thread-empty">
             <span className="pi-orb" aria-hidden="true">π</span>
             <h2>把目标交给 Pi</h2>
           </div>
         </AuiIf>
         <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+        <ExternalTurns turns={externalTurns} agent={agent} />
+        {agentError && !lastMessageFailed && !externalOwnsError ? <ErrorNotice message={agentError} /> : null}
         {approval && !approvalRendered ? <ApprovalGate key={approval.id} approval={approval} /> : null}
       </ThreadPrimitive.Viewport>
     </ThreadPrimitive.Root>

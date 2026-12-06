@@ -1,10 +1,8 @@
 """Assemble Lumine Play Studio Tauri v2 Windows resources and packages.
 
-The script keeps the proven NSH baseline layout (runtime + services/session +
-services/planner + extensions + models + vendor/Lumine2) and adds the headless
-control kernel and the CLI/MCP entry point. Files are staged into
-``app/src-tauri/resources`` so ``tauri build`` bundles them exactly where the
-Rust host resolves its resource root.
+Staging collects Node services, native actuator and OBS executables, game
+presets, and the optional Lumine 2 server under ``app/src-tauri/resources``.
+Tauri bundles these paths as the application's resource root.
 
 Examples:
     python tools/package-windows.py --stage-only
@@ -21,18 +19,16 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import uuid
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "app"
 SRC_TAURI = APP / "src-tauri"
 RESOURCES = SRC_TAURI / "resources"
-DEFAULT_PYTHON = ROOT / ".local" / "python-3.13.5-embed-amd64.zip"
 DEFAULT_LUMINE = ROOT.parent / "Lumine2"
 RESOURCE_TARGETS = ("runtime", "services", "extensions", "models", "vendor")
 
@@ -52,9 +48,16 @@ def copy_service(source: Path, destination: Path) -> None:
     )
 
 
+def remove_read_only(function, path, error):
+    if not isinstance(error, PermissionError):
+        raise error
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
 def reset(directory: Path) -> None:
     if directory.exists():
-        shutil.rmtree(directory)
+        shutil.rmtree(directory, onexc=remove_read_only)
     directory.mkdir(parents=True)
 
 
@@ -89,48 +92,22 @@ def npm_prune(directory: Path, npm: str, expected: str) -> None:
     )
 
 
-def stage_python(runtime: Path, python_embed: Path) -> None:
-    if not python_embed.is_file():
-        raise SystemExit(f"找不到 Python 嵌入式发行包：{python_embed}")
-    with zipfile.ZipFile(python_embed) as archive:
-        archive.extractall(runtime)
-    site_packages = runtime / "Lib" / "site-packages"
-    site_packages.mkdir(parents=True, exist_ok=True)
-    runtime.joinpath("python313._pth").write_text(
-        "python313.zip\n.\nLib/site-packages\n../services/session\nimport site\n",
-        encoding="ascii",
-    )
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "--only-binary=:all:",
-            "--disable-pip-version-check",
-            "--no-warn-script-location",
-            "--target",
-            str(site_packages),
-            "-r",
-            str(ROOT / "services" / "session" / "requirements.txt"),
-        ],
-        check=True,
-    )
-
-
 def stage_binaries(runtime: Path, node: Path, ffmpeg: Path) -> None:
     for source, name in ((node, "node.exe"), (ffmpeg, "ffmpeg.exe")):
         if not source.is_file():
             raise SystemExit(f"找不到运行时文件：{source}")
         shutil.copy2(source, runtime / name)
+    binaries = ("lumine-win", "lumine-obs")
     subprocess.run(
-        ["cargo", "build", "--release", "--bin", "lumine-win", "--manifest-path", str(SRC_TAURI / "Cargo.toml")],
+        ["cargo", "build", "--release", "--no-default-features", "--manifest-path", str(SRC_TAURI / "Cargo.toml"),
+         *(arg for name in binaries for arg in ("--bin", name))],
         check=True,
     )
-    lumine_win = SRC_TAURI / "target" / "release" / "lumine-win.exe"
-    if not lumine_win.is_file():
-        raise SystemExit(f"找不到原生执行器：{lumine_win}")
-    shutil.copy2(lumine_win, runtime / "lumine-win.exe")
+    for name in binaries:
+        binary = SRC_TAURI / "target" / "release" / f"{name}.exe"
+        if not binary.is_file():
+            raise SystemExit(f"找不到原生运行程序：{binary}")
+        shutil.copy2(binary, runtime / binary.name)
 
 
 def stage_vendor(lumine: Path, vendor: Path) -> None:
@@ -159,12 +136,9 @@ def stage_resources(args: argparse.Namespace) -> Path:
     for name in RESOURCE_TARGETS:
         reset(RESOURCES / name)
     runtime = RESOURCES / "runtime"
-    print(f"暂存 Python 运行时：{runtime}", flush=True)
-    stage_python(runtime, args.python_embed)
     stage_binaries(runtime, args.node, args.ffmpeg)
 
-    print("暂存基线服务与扩展", flush=True)
-    copy_service(ROOT / "services" / "session", RESOURCES / "services" / "session")
+    print("暂存控制服务、规划服务与扩展", flush=True)
     planner = RESOURCES / "services" / "planner"
     copy_service(ROOT / "services" / "planner", planner)
     control = RESOURCES / "services" / "control"
@@ -187,14 +161,16 @@ def stage_resources(args: argparse.Namespace) -> Path:
         require_package(control, "@lumine-play-studio/control")
         require_package(mcp, "@lumine-play-studio/mcp")
         for directory in (planner, control, mcp):
-            if not (directory / "node_modules").is_dir():
-                raise SystemExit(f"--skip-npm 但缺少依赖：{directory / 'node_modules'}")
+            installed = ROOT / "services" / directory.name / "node_modules"
+            if not installed.is_dir():
+                raise SystemExit(f"--skip-npm 但缺少已安装的依赖：{installed}")
+            shutil.copytree(installed, directory / "node_modules")
         if not (mcp / "dist" / "cli.js").is_file():
             raise SystemExit("--skip-npm 但 services/mcp/dist 未构建")
 
     shutil.copytree(ROOT / "extensions", RESOURCES / "extensions", dirs_exist_ok=True)
     shutil.copytree(ROOT / "models", RESOURCES / "models", dirs_exist_ok=True)
-    print("暂存 Lumine2 客户端与服务端基线", flush=True)
+    print("暂存可选的 Lumine2 服务端", flush=True)
     stage_vendor(args.lumine.resolve(), RESOURCES / "vendor" / "Lumine2")
     return RESOURCES
 
@@ -210,41 +186,6 @@ def wait_line(process: subprocess.Popen, timeout: float) -> str:
     return result.get(timeout=timeout)
 
 
-def check_session(resources: Path) -> None:
-    runtime = resources / "runtime" / "python.exe"
-    script = resources / "services" / "session" / "main.py"
-    with tempfile.TemporaryDirectory(prefix="lumine-session-") as data:
-        environment = {
-            **os.environ,
-            "LUMINE_STUDIO_DATA": data,
-            "PYTHONUTF8": "1",
-        }
-        completed = subprocess.run(
-            [str(runtime), str(script)],
-            input='{"op":"library","id":"package-check"}\n',
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-            check=True,
-            timeout=90,
-            cwd=resources,
-            env=environment,
-        )
-    reply = None
-    for line in completed.stdout.splitlines():
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if value.get("type") == "result" and value.get("id") == "package-check":
-            reply = value
-            break
-    if not reply or reply.get("error"):
-        raise SystemExit(f"产品包内的游戏库无法启动：{completed.stdout or completed.stderr}")
-    if len(reply.get("result", {}).get("extensions", [])) < 2:
-        raise SystemExit(f"产品包内的游戏库缺少内置扩展：{reply}")
-
-
 def check_control(resources: Path) -> None:
     runtime = resources / "runtime" / "node.exe"
     script = resources / "services" / "control" / "main.mjs"
@@ -255,8 +196,10 @@ def check_control(resources: Path) -> None:
             "LUMINE_CONTROL_PARENT": "1",
             "LUMINE_STUDIO_ROOT": str(resources),
             "LUMINE_STUDIO_DATA": data,
-            "PYTHONUTF8": "1",
+            "LUMINE_CONTROL_LOCK": str(Path(data) / "runtime.json"),
         }
+        environment.pop("LUMINE_CONTROL_URL", None)
+        environment.pop("LUMINE_CONTROL_TOKEN", None)
         process = subprocess.Popen(
             [str(runtime), str(script)],
             cwd=resources,
@@ -290,6 +233,21 @@ def check_control(resources: Path) -> None:
                 and len(info["token"]) >= 32
             ):
                 raise SystemExit(f"控制服务就绪信息无效：{line}")
+            for args, check in (
+                (["preset", "list"], lambda value: len(value.get("extensions", [])) >= 2),
+                (["window", "list"], lambda value: isinstance(value, list)),
+                (["diag"], lambda value: "obs" in value and "planner" in value),
+            ):
+                cli = resources / "services" / "mcp" / "dist" / "cli.js"
+                reply = subprocess.run([str(runtime), str(cli), *args, "--json"], cwd=resources,
+                                       env=environment, capture_output=True, encoding="utf-8", timeout=15)
+                try:
+                    record = json.loads(reply.stdout)
+                    valid = reply.returncode == 0 and record.get("ok") and check(record.get("result"))
+                except (TypeError, ValueError, AttributeError):
+                    valid = False
+                if not valid:
+                    raise SystemExit(f"已打包的 CLI {' '.join(args)} 校验失败：{reply.stdout or reply.stderr}")
         except queue.Empty:
             process.kill()
             process.wait(timeout=5)
@@ -317,8 +275,6 @@ def check_mcp(resources: Path) -> None:
 
 
 def run_checks(resources: Path) -> None:
-    print("校验基线 Python 会话服务", flush=True)
-    check_session(resources)
     print("校验控制服务就绪握手", flush=True)
     check_control(resources)
     check_mcp(resources)
@@ -413,10 +369,9 @@ def main() -> None:
     parser.add_argument("--output", type=Path, help="空的输出目录，用于安装包与便携包")
     parser.add_argument("--stage-only", action="store_true", help="只暂存并校验资源，不构建 Tauri")
     parser.add_argument("--skip-build", action="store_true", help="使用已存在的 Tauri release 产物")
-    parser.add_argument("--skip-npm", action="store_true", help="复用已暂存的服务 node_modules/dist")
+    parser.add_argument("--skip-npm", action="store_true", help="使用源码目录已安装的依赖和已构建的 MCP dist")
     parser.add_argument("--no-checks", action="store_true", help="跳过资源启动校验")
     parser.add_argument("--bundles", default="nsis", help="传给 tauri build 的 bundle 目标（默认 nsis）")
-    parser.add_argument("--python-embed", type=Path, default=DEFAULT_PYTHON)
     parser.add_argument("--lumine", type=Path, default=DEFAULT_LUMINE)
     parser.add_argument("--node", type=Path, default=Path(executable("node")))
     parser.add_argument("--ffmpeg", type=Path, default=Path(executable("ffmpeg")))

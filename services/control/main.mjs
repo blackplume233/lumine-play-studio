@@ -94,7 +94,8 @@ export async function startControl({ root, data, lock, port = 0, uiToken } = {})
   data = resolve(data ?? process.env.LUMINE_STUDIO_DATA ?? join(process.env.LOCALAPPDATA ?? homedir(), 'LuminePlayStudio'));
   lock = resolve(lock ?? process.env.LUMINE_CONTROL_LOCK ?? join(data, 'runtime.json'));
   const keys = { ui: uiToken, token: randomBytes(32).toString('hex') };
-  const kernel = new Kernel(root, data);
+  let kernel;
+  let claimed = false;
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
   const active = new Set();
   let current;
@@ -151,24 +152,12 @@ export async function startControl({ root, data, lock, port = 0, uiToken } = {})
         ws.alive = true;
         ws.on('error', () => ws.terminate());
         ws.on('pong', () => { ws.alive = true; });
-        ws.once('close', () => {
-          active.delete(ws);
-          if (!closed) kernel.disconnected(caller);
-        });
+        ws.once('close', () => active.delete(ws));
         ws.send(JSON.stringify(kernel.snapshot()));
       });
     } catch { socket.destroy(); }
   });
 
-  kernel.on('event', (event) => {
-    if (!active.size) return;
-    const data = JSON.stringify(event);
-    for (const ws of active) {
-      if (ws.readyState !== WebSocket.OPEN) continue;
-      if (ws.bufferedAmount > 1024 * 1024) ws.terminate();
-      else ws.send(data);
-    }
-  });
   const heartbeat = setInterval(() => {
     for (const ws of active) {
       if (!ws.alive) ws.terminate();
@@ -180,9 +169,21 @@ export async function startControl({ root, data, lock, port = 0, uiToken } = {})
   server.listen(port, '127.0.0.1');
   try {
     await once(server, 'listening');
-    current = `http://127.0.0.1:${server.address().port}`;
-    const info = { version: 1, pid: process.pid, url: current, token: keys.token };
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const info = { version: 1, pid: process.pid, url, token: keys.token };
     await claimLock(lock, info);
+    claimed = true;
+    kernel = new Kernel(root, data);
+    kernel.on('event', (event) => {
+      if (!active.size) return;
+      const data = JSON.stringify(event);
+      for (const ws of active) {
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        if (ws.bufferedAmount > 1024 * 1024) ws.terminate();
+        else ws.send(data);
+      }
+    });
+    current = url;
     return { info, kernel, async close() {
       if (closed) return;
       closed = true;
@@ -190,16 +191,19 @@ export async function startControl({ root, data, lock, port = 0, uiToken } = {})
       for (const ws of active) ws.terminate();
       sockets.close();
       server.close();
-      await kernel.close();
-      server.closeAllConnections();
-      await unlink(lock).catch(() => {});
+      try { await kernel.close(); }
+      finally {
+        server.closeAllConnections();
+        await unlink(lock).catch(() => {});
+      }
     } };
   } catch (error) {
     closed = true;
     clearInterval(heartbeat);
     sockets.close();
     server.close();
-    await kernel.close();
+    try { await kernel?.close(); }
+    finally { if (claimed) await unlink(lock).catch(() => {}); }
     throw error;
   }
 }

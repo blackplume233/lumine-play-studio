@@ -1,4 +1,4 @@
-"""Windows session process. stdin/stdout carry JSON Lines, never input authority from Pi.
+"""Legacy Windows actuator regression harness. The Studio runtime uses Rust and Node.
 
 Third-party integrations:
 - Integrates LumineResearch/Lumine2 (`lumine2_client.env.windows_input`,
@@ -27,19 +27,17 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from PIL import Image, ImageGrab
+from PIL import Image
 import psutil
 import win32gui
 import win32process
-import win32ui
 
 from action_protocol import parse_output
 from game_context import RuntimeGameContext, StaticGameContext
 from input_arbiter import InputArbiter
 from input_driver import SendInputDriver, enable_dpi_awareness
-from local_events import LocalEventDetector, center_signature
+from local_events import LocalEventDetector
 from motor_runner import MotorRunner
-from native_win import NativeWinClient
 from semantic_actions import SemanticActionExecutor
 from profiles import Library
 from model_assets import inspect_assets
@@ -88,7 +86,6 @@ DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect
 REMOTE = urllib.request.build_opener(NoRedirect())
 EMIT_LOCK = threading.Lock()
 FRAME_INTERVAL = 0.2
-SEGMENT_FRAMES = 150
 GRANT_ARM_SECONDS = 30
 GRANT_MAX_MS = 3_600_000
 CONTROLLED = (os.environ.get("LUMINE_SESSION_MODE", "").casefold() == "controlled"
@@ -185,163 +182,10 @@ def validate_endpoint(raw: str):
     return normalized, kind
 
 
-def ffmpeg_command():
-    bundled = ROOT / "runtime" / "ffmpeg.exe"
-    return str(bundled) if bundled.is_file() else "ffmpeg"
-
-
-
-def crop_client_frame(frame, client, window_bounds):
-    left, top, right, bottom = client
-    for x0, y0, x1, y1 in window_bounds:
-        if (frame.size == (x1 - x0, y1 - y0)
-                and x0 <= left < right <= x1 and y0 <= top < bottom <= y1):
-            return frame.crop((left - x0, top - y0, right - x0, bottom - y0))
-    return None
-
-
-def print_window(hwnd):
-    """Fallback DWM window capture using PrintWindow(PW_RENDERFULLCONTENT=2)."""
-    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-    width, height = right - left, bottom - top
-    if width <= 0 or height <= 0:
-        return None
-    hwnd_dc = win32gui.GetWindowDC(hwnd)
-    if not hwnd_dc:
-        return None
-    mfc_dc = save_dc = bmp = None
-    try:
-        mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
-        save_dc = mfc_dc.CreateCompatibleDC()
-        bmp = win32ui.CreateBitmap()
-        bmp.CreateCompatibleBitmap(mfc_dc, width, height)
-        save_dc.SelectObject(bmp)
-        if not ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2):
-            return None
-        info = bmp.GetInfo()
-        raw = bmp.GetBitmapBits(True)
-        image = Image.frombuffer("RGB", (info["bmWidth"], info["bmHeight"]), raw, "raw", "BGRX", 0, 1)
-        return image if image.getbbox() is not None else None
-    except (OSError, win32gui.error, win32ui.error, ValueError):
-        return None
-    finally:
-        if bmp is not None:
-            try:
-                win32gui.DeleteObject(bmp.GetHandle())
-            except win32gui.error:
-                pass
-        if save_dc is not None:
-            try:
-                save_dc.DeleteDC()
-            except win32ui.error:
-                pass
-        if mfc_dc is not None:
-            try:
-                mfc_dc.DeleteDC()
-            except win32ui.error:
-                pass
-        try:
-            win32gui.ReleaseDC(hwnd, hwnd_dc)
-        except win32gui.error:
-            pass
-
-
-class WindowCaptureStream:
-    """Capture live DX11/DX12/Vulkan window frames via Windows Graphics Capture."""
-
-    def __init__(self, hwnd):
-        self.hwnd = hwnd
-        self._lock = threading.Lock()
-        self._buffer = None
-        self._captured_at = 0.0
-        self._control = None
-        self._closed = False
-        self._start()
-
-    def _start(self):
-        from windows_capture import WindowsCapture
-        for draw_border in (False, None):
-            try:
-                capture = WindowsCapture(cursor_capture=False, draw_border=draw_border, window_hwnd=self.hwnd)
-                break
-            except Exception:
-                if draw_border is None:
-                    raise
-
-        @capture.event
-        def on_frame_arrived(frame, control):
-            buf = frame.frame_buffer
-            if buf is None or getattr(buf, "ndim", 0) != 3 or buf.shape[0] <= 0 or buf.shape[1] <= 0 or buf.shape[2] < 3:
-                return
-            snapshot = buf.copy()
-            now = time.monotonic()
-            with self._lock:
-                if self._closed:
-                    control.stop()
-                    return
-                self._buffer = snapshot
-                self._captured_at = now
-
-        @capture.event
-        def on_closed():
-            with self._lock:
-                self._closed = True
-
-        self._control = capture.start_free_threaded()
-
-    def is_closed(self):
-        with self._lock:
-            return self._closed
-
-    def latest_image(self, max_age=None):
-        with self._lock:
-            if self._closed or self._buffer is None:
-                return None
-            if max_age is not None and time.monotonic() - self._captured_at > max_age:
-                return None
-            buf = self._buffer
-        if buf.ndim == 3 and buf.shape[2] >= 3:
-            rgb = buf[:, :, [2, 1, 0]]
-            return Image.fromarray(rgb, mode="RGB")
-        return None
-
-    def stop(self):
-        with self._lock:
-            self._closed = True
-            control = self._control
-            self._control = None
-        if control is not None:
-            try:
-                control.stop()
-            except Exception:
-                pass
-
-
-class NativeCaptureStream:
-    """Capture live window frames via native Rust lumine-win.exe (WGC + fallbacks)."""
-
-    def __init__(self, client: NativeWinClient, hwnd: int):
-        self.client = client
-        self.hwnd = hwnd
-        self._closed = False
-        self.client.attach(hwnd)
-
-    def is_closed(self):
-        return self._closed
-
-    def capture_jpeg(self, client_bbox):
-        return None if self._closed else self.client.capture_jpeg(self.hwnd, client_bbox=client_bbox)
-
-    def stop(self):
-        self._closed = True
-        self.client.detach()
-
-
 class Studio:
     def __init__(self, input_backends=None):
         self.library = Library(ROOT / "extensions", DATA / "extensions")
         self.lock = threading.RLock()
-        self.native_win = NativeWinClient(ROOT)
         self.input_backends = {"sendinput": SendInputDriver, **(input_backends or {})}
         self.driver = self.input_backends["sendinput"]()
         self.arbiter = InputArbiter(lambda: self.driver.release_all())
@@ -376,13 +220,6 @@ class Studio:
         self.resolved_api_model = None
         self.latest = None
         self.duration = 0
-        self.frame_count = 0
-        self.segment_count = 0
-        self.recording_stop = None
-        self.recording = None
-        self.encoder = None
-        self.encode_queue = None
-        self.finalized = True
         self.sash = None
         self.sash_signature = None
         self.runtime = ModelRuntime(DATA / "model-jobs", CLIENT.parent)
@@ -620,7 +457,6 @@ class Studio:
         driver = factory()
         if not self.revoke("切换会话"):
             raise ValueError("系统没有释放全部输入，不能切换会话")
-        self.stop_recording()
         target = {**target, "extension_id": extension["extension_id"],
                   "profile_id": profile["profile_id"], "executable": profile["executable"]}
         with self.lock:
@@ -636,9 +472,6 @@ class Studio:
             self.directory.mkdir(parents=True)
             self.latest = None
             self.duration = 0
-            self.frame_count = 0
-            self.segment_count = 0
-            self.finalized = False
             self.sash = None
             self.sash_signature = None
             manifest = {
@@ -653,17 +486,9 @@ class Studio:
                 "sha256": extension["sha256"],
                 "model_endpoint": self.endpoint,
                 "controlled": CONTROLLED,
-                "recording": {"fps": round(1 / FRAME_INTERVAL, 3), "jpeg": True, "segments": True},
+                "recording": {"source": "external"},
             }
             self.directory.joinpath("manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-            self.recording_stop = threading.Event()
-            self.encode_queue = queue.Queue()
-            stop = self.recording_stop
-            encoder_queue = self.encode_queue
-            self.recording = threading.Thread(target=self.record, args=(self.directory, target, stop, encoder_queue), daemon=True)
-            self.encoder = threading.Thread(target=self.encode_loop, args=(self.directory, encoder_queue), daemon=True)
-            self.recording.start()
-            self.encoder.start()
             self.event("attached", title=target["title"], session_id=self.directory.name,
                        hwnd=target["hwnd"], pid=target["pid"],
                        extension_id=extension["extension_id"], profile_id=profile["profile_id"])
@@ -919,287 +744,6 @@ class Studio:
         except Exception as error:
             return {"code": "input_rejected", "error": str(error) or type(error).__name__, "input_sent": False}
 
-    def capture(self, target, wgc_stream=None, *, metadata=None):
-        hwnd = target["hwnd"]
-        if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != target["pid"] or psutil.Process(target["pid"]).create_time() != target["started"]:
-            raise ValueError("目标窗口已关闭或最小化")
-        geometry = self.driver.get_client_geometry(hwnd)
-        if not geometry:
-            raise ValueError("没有可用的物理客户区")
-        x, y = geometry["client_screen_origin"]
-        width, height = geometry["client_size"]
-        bbox = (x, y, x + width, y + height)
-        if isinstance(wgc_stream, NativeCaptureStream):
-            try:
-                captured = wgc_stream.capture_jpeg(bbox)
-            except (ValueError, OSError, RuntimeError):
-                captured = None
-            if captured is not None:
-                jpeg, out_w, out_h = captured
-                if metadata is not None:
-                    with Image.open(io.BytesIO(jpeg)) as decoded:
-                        metadata.update(geometry=geometry, signature=center_signature(decoded),
-                                        cursor=self.driver.get_cursor_info() if self.foreground() else None)
-                return jpeg, out_w, out_h
-            frame = None
-        else:
-            frame = wgc_stream.latest_image() if wgc_stream is not None else None
-        if frame is not None and frame.size != (width, height):
-            bounds = wintypes.RECT()
-            try:
-                native = ctypes.windll.dwmapi.DwmGetWindowAttribute(
-                    wintypes.HWND(hwnd), 9, ctypes.byref(bounds), ctypes.sizeof(bounds))
-            except (AttributeError, OSError):
-                native = -1
-            candidates = [(bounds.left, bounds.top, bounds.right, bounds.bottom)] if native == 0 else []
-            candidates.append(win32gui.GetWindowRect(hwnd))
-            frame = crop_client_frame(frame, bbox, candidates)
-        host_foreground = win32gui.GetForegroundWindow() == hwnd
-        if frame is None:
-            if host_foreground:
-                frame = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
-            else:
-                frame = print_window(hwnd)
-                if frame is None:
-                    frame = ImageGrab.grab(window=hwnd).convert("RGB")
-                if frame.size != (width, height):
-                    frame = crop_client_frame(frame, bbox, [win32gui.GetWindowRect(hwnd)])
-                if frame is None:
-                    raise ValueError("无法将窗口画面映射到物理客户区")
-        frame.thumbnail((1280, 720))
-        if frame.getbbox() is None:
-            raise ValueError("目标窗口捕获到空画面")
-        if metadata is not None:
-            metadata.update(geometry=geometry, signature=center_signature(frame),
-                            cursor=self.driver.get_cursor_info() if self.foreground() else None)
-        stream = io.BytesIO()
-        frame.save(stream, format="JPEG", quality=85)
-        return stream.getvalue(), frame.width, frame.height
-
-    def record(self, folder, target, stop, encoder_queue):
-        frames = folder / "frames"
-        segments = folder / "segments"
-        try:
-            frames.mkdir(exist_ok=True)
-            segments.mkdir(exist_ok=True)
-            folder.joinpath("segments.jsonl").touch(exist_ok=True)
-        except OSError as error:
-            self.revoke("录像目录创建失败")
-            emit(type="error", error=str(error))
-            return
-        wgc_stream = None
-        wgc_retry_at = 0.0
-        wgc_warned = False
-        capture_failures = 0
-        last_capture_error = None
-        last_error_at = 0.0
-        frame_id = 0
-        segment_number = 0
-        segment_rows = []
-
-        def ensure_wgc(now):
-            nonlocal wgc_stream, wgc_retry_at, wgc_warned
-            if wgc_stream is not None and not wgc_stream.is_closed():
-                return
-            if now < wgc_retry_at:
-                return
-            if wgc_stream is not None:
-                wgc_stream.stop()
-                wgc_stream = None
-            try:
-                if self.native_win.available():
-                    wgc_stream = NativeCaptureStream(self.native_win, target["hwnd"])
-                else:
-                    wgc_stream = WindowCaptureStream(target["hwnd"])
-                wgc_warned = False
-            except Exception as error:
-                wgc_stream = None
-                wgc_retry_at = now + 1.5
-                if not wgc_warned:
-                    wgc_warned = True
-                    emit(type="error", error=f"WGC 窗口捕获初始化失败，将回退兼容取帧：{error}")
-
-        def flush_segment(end_elapsed=None):
-            nonlocal segment_number, segment_rows
-            if not segment_rows:
-                return
-            segment_number += 1
-            end = end_elapsed if end_elapsed is not None else segment_rows[-1]["elapsed"] + FRAME_INTERVAL
-            encoder_queue.put({"number": segment_number, "rows": list(segment_rows),
-                               "start": segment_rows[0]["elapsed"], "end": end})
-            segment_rows = []
-
-        try:
-            while not stop.is_set():
-                started = time.monotonic()
-                ensure_wgc(started)
-                try:
-                    metadata = {}
-                    image, width, height = self.capture(target, wgc_stream, metadata=metadata)
-                    capture_failures = 0
-                    last_capture_error = None
-                except (ValueError, OSError, psutil.Error, win32gui.error) as error:
-                    capture_failures += 1
-                    message = str(error)
-                    if capture_failures >= 4 and (message != last_capture_error or started - last_error_at >= 10):
-                        last_capture_error = message
-                        last_error_at = started
-                        emit(type="error", error=f"目标窗口取帧失败：{message}")
-                    stop.wait(0.25)
-                    continue
-                frame_id += 1
-                relative = f"frames/{frame_id:08}.jpg"
-                try:
-                    (folder / relative).write_bytes(image)
-                except OSError as error:
-                    self.revoke("录像写入失败")
-                    emit(type="error", error=str(error))
-                    break
-                elapsed = round(time.monotonic() - self.origin, 4)
-                row = {"file": relative, "elapsed": elapsed, "frame_id": frame_id,
-                       "width": width, "height": height, "bytes": len(image),
-                       "captured_at": round(time.time(), 3)}
-                try:
-                    jsonl(folder / "frames.jsonl", row)
-                    with self.lock:
-                        if self.directory != folder or stop.is_set():
-                            break
-                        self.duration = elapsed
-                        self.frame_count = frame_id
-                        self.latest = {**row, "image": image}
-                        self.update_observation(metadata, frame_id)
-                        self.semantic_frame.notify_all()
-                except OSError as error:
-                    self.revoke("录像写入失败")
-                    emit(type="error", error=str(error))
-                    break
-                if len(segment_rows) >= SEGMENT_FRAMES:
-                    flush_segment(end_elapsed=elapsed)
-                segment_rows.append(row)
-                self.live("frame", elapsed=elapsed, session_id=folder.name, frame_id=frame_id,
-                          file=relative, width=row["width"], height=row["height"], bytes=len(image))
-                stop.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
-        finally:
-            if wgc_stream is not None:
-                wgc_stream.stop()
-        flush_segment()
-
-    def encode_segment(self, folder, job):
-        rows = job["rows"]
-        if not rows:
-            return
-        number = job["number"]
-        relative = f"segments/segment-{number:06}.mp4"
-        playlist = folder / f"segment-{number:06}.txt"
-        lines = []
-        for index, row in enumerate(rows):
-            end = rows[index + 1]["elapsed"] if index + 1 < len(rows) else job["end"]
-            lines.extend([f"file '{row['file']}'", f"duration {max(.04, end - row['elapsed']):.6f}"])
-        lines.append(f"file '{rows[-1]['file']}'")
-        playlist.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
-            subprocess.run([ffmpeg_command(), "-nostdin", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-                            "-i", playlist.name, "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
-                            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                            "-movflags", "+faststart", relative],
-                           cwd=folder, check=True, timeout=180)
-        finally:
-            playlist.unlink(missing_ok=True)
-        entry = {"file": relative, "start": round(job["start"], 4), "end": round(job["end"], 4),
-                 "duration": round(max(0, job["end"] - job["start"]), 4),
-                 "frame_start": rows[0].get("frame_id"), "frame_end": rows[-1].get("frame_id")}
-        jsonl(folder / "segments.jsonl", entry)
-        with self.lock:
-            self.segment_count = max(self.segment_count, number)
-
-    def encode_loop(self, folder, jobs):
-        while True:
-            job = jobs.get()
-            if job is None:
-                return
-            try:
-                self.encode_segment(folder, job)
-            except Exception as error:
-                emit(type="error", error=f"录像分段编码失败，已保留逐帧记录：{error}")
-
-    def encode(self, folder):
-        index = folder / "frames.jsonl"
-        if not index.exists():
-            return
-        rows = [json.loads(line) for line in index.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if not rows:
-            return
-        playlist = []
-        for position, row in enumerate(rows):
-            end = rows[position + 1]["elapsed"] if position + 1 < len(rows) else row["elapsed"] + FRAME_INTERVAL
-            playlist.extend([f"file '{row['file']}'", f"duration {max(.04, end - row['elapsed']):.6f}"])
-        playlist.append(f"file '{rows[-1]['file']}'")
-        folder.joinpath("frames.txt").write_text("\n".join(playlist) + "\n", encoding="utf-8")
-        try:
-            subprocess.run([ffmpeg_command(), "-nostdin", "-loglevel", "error", "-y", "-f", "concat", "-safe", "1",
-                            "-i", "frames.txt", "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
-                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "recording.mp4"],
-                           cwd=folder, check=True, timeout=180)
-        except (OSError, subprocess.SubprocessError) as error:
-            emit(type="error", error=f"录像编码失败，已保留逐帧记录：{error}")
-
-    def finalize(self, folder):
-        segments = []
-        try:
-            source = folder / "segments.jsonl"
-            if source.is_file():
-                for line in source.read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    row = json.loads(line)
-                    path = folder / row.get("file", "")
-                    if path.is_file() and path.resolve().is_relative_to(folder.resolve()):
-                        segments.append(row)
-        except (OSError, ValueError):
-            segments = []
-        video = folder / "recording.mp4"
-        merged = False
-        if segments:
-            playlist = folder / "segments.txt"
-            try:
-                playlist.write_text("\n".join(f"file '{row['file']}'" for row in segments) + "\n", encoding="utf-8")
-                subprocess.run([ffmpeg_command(), "-nostdin", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-                                "-i", "segments.txt", "-c", "copy", "-movflags", "+faststart", "recording.mp4"],
-                               cwd=folder, check=True, timeout=180)
-                merged = True
-            except (OSError, subprocess.SubprocessError) as error:
-                emit(type="error", error=f"录像分段合并失败：{error}")
-            finally:
-                playlist.unlink(missing_ok=True)
-        covered = max((row.get("end") for row in segments if isinstance(row.get("end"), (int, float))), default=0)
-        if not merged or not video.is_file() or covered + 1 < self.duration:
-            self.encode(folder)
-        self.finalized = True
-
-    def stop_recording(self):
-        with self.lock:
-            stop = self.recording_stop
-            recording = self.recording
-            encoder_queue = self.encode_queue
-            encoder = self.encoder
-            folder = self.directory
-            finalized = self.finalized
-        if stop:
-            stop.set()
-        if recording:
-            recording.join()
-        if encoder_queue:
-            encoder_queue.put(None)
-        if encoder:
-            encoder.join()
-        with self.lock:
-            self.recording_stop = None
-            self.recording = None
-            self.encode_queue = None
-            self.encoder = None
-        if folder and not finalized:
-            self.finalize(folder)
-
     def latest_public(self):
         if not self.latest:
             return None
@@ -1379,7 +923,7 @@ class Studio:
                     check()
                     self.resolved_api_model = model
 
-            base = ROOT / "services" / "session" / "default_prompt.txt"
+            base = ROOT / "services" / "control" / "default_prompt.txt"
             if not base.is_file():
                 base = CLIENT.parent / "server" / "sash" / "assets" / "default_prompt.txt"
             # SASH resets upstream history whenever the system prefix changes.
@@ -1626,11 +1170,6 @@ class Studio:
                     "execution": ({"request_id": self.execution, "generation": self.generation}
                                   if self.execution else None),
                     "held": sorted(self.held),
-                    "recording": {"active": self.recording is not None,
-                                  "finalized": self.finalized,
-                                  "frames": self.frame_count,
-                                  "segments": self.segment_count,
-                                  "video": bool(self.directory and (self.directory / "recording.mp4").is_file())},
                     "sash": self.sash_snapshot(),
                     "endpoint": self.endpoint,
                     "controlled": CONTROLLED,
@@ -1895,7 +1434,6 @@ class Studio:
             return self.focus(record)
         if operation == "finish":
             self.revoke("结束会话")
-            self.stop_recording()
             with self.lock:
                 folder = self.directory
                 session_id = folder.name if folder else None
@@ -1909,7 +1447,6 @@ class Studio:
                 self.duration = 0
                 self.sash = None
                 self.sash_signature = None
-                self.finalized = True
             return {"finished": True, "session_id": session_id}
         if operation == "manifest":
             return self.manifest(record)
@@ -1992,8 +1529,6 @@ def main():
             studio.tunnel.shutdown()
         except Exception as error:
             print(f"关闭工作台模型进程失败：{error}", file=sys.stderr)
-        studio.stop_recording()
-        studio.native_win.close()
         studio.events.put(None)
         studio.event_writer.join(timeout=1)
 

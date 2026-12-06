@@ -3,7 +3,7 @@
   Lumine Play Studio 新设备一键初始化脚本（Windows PowerShell 5.1 / 7+）。
 .DESCRIPTION
   从 references.lock.json 读取锁定版本，自动检查本机环境、拉取官方 Lumine2 服务端基线、
-  安装 Node/Python 依赖、构建 CLI/MCP，并可选下载/校验 Lumine 2 权重、安装 WSL2 推理环境
+  安装 Node 依赖、构建原生执行端和 CLI/MCP，并可选下载/校验权重、安装 WSL2 推理环境
   以及打包独立 Windows 桌面应用。
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\setup.ps1
@@ -25,7 +25,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$RefPath = Join-Path $Root 'references.lock.json'
+$RefPath = Join-Path $Root 'docs\references.lock.json'
 if (-not (Test-Path $RefPath)) {
   throw "找不到 references.lock.json：$RefPath"
 }
@@ -67,17 +67,20 @@ Step '1/5 检查开发与运行环境'
 $git = Require-Cmd 'git' '请先安装 Git for Windows。'
 $node = Require-Cmd 'node' '请先安装 Node.js 22.x（推荐 22.17.1）。'
 $npm = Require-Cmd 'npm' '请确认 npm 已随 Node.js 安装。'
-$python = Require-Cmd 'python' '请先安装 Python 3.13（或 3.11+）。'
+$python = $null
+if ($BuildPackage -or $DownloadModel) {
+  $python = Require-Cmd 'python' '请先安装 Python 3.13 以运行下载或打包工具。'
+}
 
 Write-Host "  git    : $(& $git --version)"
 Write-Host "  node   : $(& $node --version)"
-Write-Host "  python : $(& $python --version)"
+if ($python) { Write-Host "  python : $(& $python --version)" }
 
 $cargo = Get-Command 'cargo' -ErrorAction SilentlyContinue
 if ($cargo) {
   Write-Host "  cargo  : $(& $cargo.Source --version)"
-} elseif ($BuildPackage) {
-  throw '启用 -BuildPackage 需要安装 Rust / Cargo 与 MSVC Build Tools。'
+} elseif ($BuildPackage -or $Verify) {
+  throw '启用 -BuildPackage 或 -Verify 需要 Rust / Cargo 与 MSVC Build Tools。'
 } else {
   Write-Host '  cargo  : 未安装（仅运行开发/打包 Tauri 桌面壳时需要）' -ForegroundColor Yellow
 }
@@ -124,13 +127,15 @@ if ($SkipLumine) {
   }
 }
 
-Step '3/5 安装 Node.js 与 Python 依赖并构建 CLI / MCP'
+Step '3/5 安装 Node.js 依赖并构建 CLI / MCP'
 Run-Checked $npm @('--prefix', 'services/control', 'ci', '--no-audit', '--no-fund')
 Run-Checked $npm @('--prefix', 'services/planner', 'ci', '--no-audit', '--no-fund')
 Run-Checked $npm @('--prefix', 'services/mcp', 'ci', '--no-audit', '--no-fund')
 Run-Checked $npm @('--prefix', 'services/mcp', 'run', 'build')
 Run-Checked $npm @('--prefix', 'app', 'ci', '--no-audit', '--no-fund')
-Run-Checked $python @('-m', 'pip', 'install', '-r', 'services/session/requirements.txt')
+if ($cargo -and -not $BuildPackage) {
+  Run-Checked $cargo.Source @('build', '--no-default-features', '--manifest-path', 'app/src-tauri/Cargo.toml', '--bin', 'lumine-win', '--bin', 'lumine-obs')
+}
 
 if ($DownloadModel) {
   Step '4/5 下载并校验 Lumine 2 模型权重（~18 GiB）'
@@ -173,7 +178,8 @@ if ($InstallWslServer) {
 
 if ($Verify) {
   Step '附加：运行自动化校验'
-  Run-Checked $python @('-m', 'py_compile', 'services/session/main.py', 'services/session/model_runtime.py', 'services/session/model_assets.py', 'services/session/profiles.py')
+  Run-Checked $npm @('--prefix', 'app', 'run', 'build')
+  Run-Checked $cargo.Source @('test', '--manifest-path', 'app/src-tauri/Cargo.toml')
   Run-Checked $npm @('--prefix', 'services/control', 'test')
   Run-Checked $npm @('--prefix', 'services/mcp', 'run', 'typecheck')
   Run-Checked $npm @('--prefix', 'services/mcp', 'test')
@@ -182,19 +188,12 @@ if ($Verify) {
 
 if ($BuildPackage) {
   Step '5/5 打包独立 Windows 桌面应用与安装程序'
-  $embedZip = Join-Path $Root $Refs.windows_packaging_runtime.python_embed_local_path
-  if (-not (Test-Path $embedZip)) {
-    New-Item -ItemType Directory -Force -Path (Split-Path $embedZip -Parent) | Out-Null
-    $embedUrl = $Refs.windows_packaging_runtime.python_embed_url
-    Write-Host "  下载嵌入式 Python：$embedUrl -> $embedZip"
-    Invoke-WebRequest -Uri $embedUrl -OutFile $embedZip
-  }
   $outDir = Join-Path $Root '.local\LuminePlayStudio-release'
   if (Test-Path $outDir) {
     Remove-Item -Recurse -Force $outDir
   }
   $env:CARGO_BUILD_JOBS = [string]$CargoJobs
-  Run-Checked $python @('tools/package-windows.py', '--python-embed', $embedZip, '--lumine', $LumineDir, '--output', $outDir)
+  Run-Checked $python @('tools/package-windows.py', '--lumine', $LumineDir, '--output', $outDir)
   Write-Host "  打包完成：$outDir" -ForegroundColor Green
 } else {
   Step '5/5 初始化完成'

@@ -9,6 +9,7 @@ const SOURCE_LABELS: Record<StudioLogSource, string> = {
   tunnel: 'SSH 隧道',
   planner: 'Pi 规划',
   session: '游戏会话',
+  obs: 'OBS 采集',
   rpc: 'RPC',
 };
 

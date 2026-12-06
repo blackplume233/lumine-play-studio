@@ -7,6 +7,7 @@ import type {
   ModelConfigState,
   ModelLaunchOptions,
   ModelRuntimeState,
+  ObsState,
   Owner,
   PlannerConfigState,
   PreviewFrame,
@@ -98,6 +99,10 @@ export function callerLabel(caller: string | undefined): string {
   return caller ?? '';
 }
 
+export function isExternalCaller(caller: string | undefined): caller is string {
+  return caller === 'cli' || caller === 'mcp';
+}
+
 function normalizeOwner(value: unknown): Owner {
   return value === 'advise' || value === 'agent' || value === 'boss' ? value : 'player';
 }
@@ -119,6 +124,10 @@ const TOOL_LABELS: Record<string, string> = {
   focus_game: '聚焦游戏',
   get_studio_context: '读取工作台状态',
   inspect_recent_decisions: '读取近期决策',
+  goal_checkpoint: '保存目标检查点',
+  set_timer: '设置后台计时器',
+  cancel_timer: '取消后台计时器',
+  watch_game: '监控游戏状态',
 };
 
 function titleFor(kind: string, raw: Record<string, unknown>): string {
@@ -257,6 +266,27 @@ export function normalizePreview(value: unknown): PreviewFrame | null {
   };
 }
 
+function normalizeObs(value: unknown): ObsState | null {
+  const raw = asRecord(value);
+  const session_id = string(raw.session_id);
+  if (!session_id) return null;
+  return {
+    session_id,
+    state: raw.state === 'starting' || raw.state === 'running' || raw.state === 'unreachable' || raw.state === 'offline'
+      ? raw.state
+      : undefined,
+    stream_url: string(raw.stream_url),
+    capture_backend: string(raw.capture_backend),
+    fps: finite(raw.fps),
+    unique_frames: finite(raw.unique_frames),
+    frame_hash_changed: bool(raw.frame_hash_changed),
+    last_error: string(raw.last_error),
+    uipi_elevated: bool(raw.uipi_elevated),
+    target_integrity: finite(raw.target_integrity),
+    self_integrity: finite(raw.self_integrity),
+  };
+}
+
 export function normalizeApproval(value: unknown): Approval | null {
   const raw = asRecord(value);
   const id = string(raw.id);
@@ -288,6 +318,8 @@ export function normalizeAgent(value: unknown): AgentState {
   const raw = asRecord(value);
   return {
     run_id: string(raw.run_id),
+    goal_id: string(raw.goal_id),
+    resumed: bool(raw.resumed),
     status: string(raw.status),
     goal: string(raw.goal),
     error: string(raw.error),
@@ -453,11 +485,13 @@ export function normalizePlannerConfig(value: unknown): PlannerConfigState {
 export function emptyState(): StudioState {
   return {
     autonomy: 'approve',
+    auto_focus: true,
     owner: 'player',
     target: null,
     session_id: null,
     preset: null,
     preview: null,
+    obs: null,
     telemetry: { keys: [], dx: 0, dy: 0, wheel: 0, accepted: false },
     sash: null,
     approval: null,
@@ -498,6 +532,7 @@ export function coerceState(value: unknown, previous?: StudioState): StudioState
           : null)
       : base.preset,
     preview: has('preview') ? normalizePreview(raw.preview) : base.preview,
+    obs: has('obs') ? normalizeObs(raw.obs) : base.obs,
     telemetry: has('telemetry') ? normalizeTelemetry(raw.telemetry) : base.telemetry,
     sash: has('sash') ? (isRecord(raw.sash) ? raw.sash : null) : base.sash,
     approval: has('approval') ? normalizeApproval(raw.approval) : base.approval,
@@ -505,6 +540,7 @@ export function coerceState(value: unknown, previous?: StudioState): StudioState
     timeline: timelineChanged ? normalizeTimeline(raw.timeline) : base.timeline,
     last_decision: has('last_decision') ? (isRecord(raw.last_decision) ? raw.last_decision : null) : base.last_decision,
     allow_external: has('allow_external') ? bool(raw.allow_external) : base.allow_external,
+    auto_focus: typeof raw.auto_focus === 'boolean' ? raw.auto_focus : base.auto_focus,
     planner: has('planner') ? normalizePlannerConfig(raw.planner) : base.planner,
     model_config: has('model_config') ? normalizeModelConfig(raw.model_config) : base.model_config,
     model_runtime: has('model_runtime') ? normalizeModelRuntime(raw.model_runtime) : base.model_runtime,
@@ -541,6 +577,9 @@ export function applyStateDelta(state: StudioState, patch: unknown): StudioState
       if (next.timeline === state.timeline) next.timeline = [...state.timeline];
       timelinePatched = true;
     }
+    if (segments[0] === 'obs' && segments.length > 1 && next.obs === state.obs && state.obs) {
+      next.obs = { ...state.obs };
+    }
     let target: Record<string, unknown> | unknown[] = next as unknown as Record<string, unknown>;
     for (let index = 0; index < segments.length - 1; index += 1) {
       const key = segments[index]!;
@@ -564,6 +603,7 @@ export function applyStateDelta(state: StudioState, patch: unknown): StudioState
   if (touched.has('telemetry')) next.telemetry = normalizeTelemetry(next.telemetry);
   if (touched.has('agent')) next.agent = normalizeAgent(next.agent);
   if (touched.has('preview')) next.preview = normalizePreview(next.preview);
+  if (touched.has('obs')) next.obs = normalizeObs(next.obs);
   if (touched.has('approval')) next.approval = normalizeApproval(next.approval);
   if (touched.has('target')) next.target = normalizeTarget(next.target);
   if (touched.has('owner')) next.owner = normalizeOwner(next.owner);
@@ -670,6 +710,13 @@ export function normalizeEvidence(value: unknown): Record<string, unknown> {
   return asRecord(value);
 }
 
+export interface ActionRow {
+  index: number;
+  label: string;
+  mouse: string;
+  keys: string;
+}
+
 export interface SliceRow {
   index: number;
   label: string;
@@ -678,29 +725,40 @@ export interface SliceRow {
   status: string;
 }
 
+export interface ActionSummary {
+  proposed: number;
+  receipts: number;
+  label: string;
+}
+
+function mouseLabel(dx: number, dy: number, wheel: number): string {
+  return `${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy}${wheel ? `, ${wheel}` : ''}`;
+}
+
+function keysLabel(keys: unknown): string {
+  return Array.isArray(keys) && keys.length ? keys.map(String).join(', ') : '—';
+}
+
+/** Model-proposed 33 ms slices, before any Windows receipt exists. */
+export function actionsOf(record: Record<string, unknown>): ActionRow[] {
+  const actions = record.actions;
+  if (!Array.isArray(actions)) return [];
+  return actions.map((entry, index) => {
+    const tuple = Array.isArray(entry) ? entry : [];
+    const mouse = Array.isArray(tuple[0]) ? tuple[0] : [];
+    return {
+      index: index + 1,
+      label: `T+${index * 33}ms`,
+      mouse: mouseLabel(finite(mouse[0]) ?? 0, finite(mouse[1]) ?? 0, finite(mouse[2]) ?? 0),
+      keys: keysLabel(tuple[1]),
+    };
+  });
+}
+
+/** Actual Windows receipts. Proposals without a receipt never appear here. */
 export function slicesOf(record: Record<string, unknown>): SliceRow[] {
   const raw = record.slices;
-  if (!Array.isArray(raw) || raw.length === 0) {
-    const actions = record.actions;
-    if (!Array.isArray(actions) || actions.length === 0) return [];
-    const defaultStatus = string(record.error)
-      ?? (bool(record.diagnostic) ? '诊断模式 · 未发送' : bool(record.input_sent) === true ? 'SendInput OK' : '未发送');
-    return actions.map((entry, index) => {
-      const tuple = Array.isArray(entry) ? entry : [];
-      const mouseTuple = Array.isArray(tuple[0]) ? tuple[0] : [0, 0, 0];
-      const keyList = Array.isArray(tuple[1]) ? tuple[1].map(String) : [];
-      const dx = finite(mouseTuple[0]) ?? 0;
-      const dy = finite(mouseTuple[1]) ?? 0;
-      const wheel = finite(mouseTuple[2]) ?? 0;
-      return {
-        index: index + 1,
-        label: `T+${index * 33}ms`,
-        mouse: `${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy}${wheel ? `, ${wheel}` : ''}`,
-        keys: keyList.length ? keyList.join(', ') : '—',
-        status: defaultStatus,
-      };
-    });
-  }
+  if (!Array.isArray(raw) || raw.length === 0) return [];
   return raw.map((slice, index) => {
     if (Array.isArray(slice)) {
       return {
@@ -712,19 +770,38 @@ export function slicesOf(record: Record<string, unknown>): SliceRow[] {
       };
     }
     const row = asRecord(slice);
-    const keys = Array.isArray(row.keys) ? row.keys.join(', ') : string(row.keys) ?? '—';
     const dx = finite(row.dx) ?? 0;
     const dy = finite(row.dy) ?? 0;
     const wheel = finite(row.wheel) ?? 0;
-    const status = row.error ? String(row.error) : row.sent === false || row.input_sent === false ? '未发送' : string(row.status) ?? (bool(row.sent) === true ? 'SendInput OK' : '');
+    const sent = bool(row.sent) ?? bool(row.input_sent);
+    const accepted = bool(row.accepted);
+    const status = row.error ? String(row.error)
+      : sent === false ? '未发送'
+      : sent === true ? (accepted === false ? '已发送 · 未接受' : 'SendInput OK')
+      : accepted === true ? '已接受'
+      : string(row.status) ?? '';
     return {
       index: index + 1,
       label: string(row.label) ?? string(row.t) ?? `T+${index * 33}ms`,
-      mouse: `${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy}${wheel ? `, ${wheel}` : ''}`,
-      keys,
+      mouse: mouseLabel(dx, dy, wheel),
+      keys: keysLabel(row.keys),
       status,
     };
   });
+}
+
+/** Short result indicator for a model step that proposed actions. */
+export function actionSummaryOf(record: Record<string, unknown>): ActionSummary | null {
+  const proposed = actionsOf(record).length;
+  if (!proposed) return null;
+  const raw = Array.isArray(record.slices) ? record.slices : [];
+  const diagnostic = bool(record.diagnostic) === true || string(record.stop_reason) === 'diagnostic';
+  const receipts = raw.length;
+  const label = diagnostic && receipts === 0 ? `Action ${proposed} · 诊断零输入`
+    : receipts === 0 ? `Action ${proposed} · 回执 0/${proposed}`
+    : receipts < proposed ? `Action ${proposed} · 部分执行 ${receipts}/${proposed}`
+    : `Action ${proposed} · 已执行 ${receipts}/${proposed}`;
+  return { proposed, receipts, label };
 }
 
 export interface WaterfallRow {

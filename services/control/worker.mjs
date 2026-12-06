@@ -5,6 +5,16 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 
+export function nativeBinary(root, name, override) {
+  const executable = `${name}.exe`;
+  return process.env[override] || [
+    join(root, 'runtime', executable),
+    join(root, executable),
+    join(root, 'app', 'src-tauri', 'target', 'release', executable),
+    join(root, 'app', 'src-tauri', 'target', 'debug', executable),
+  ].find(existsSync) || executable;
+}
+
 export class Worker extends EventEmitter {
   #child;
   #pending = new Map();
@@ -20,14 +30,14 @@ export class Worker extends EventEmitter {
   #start() {
     if (this.#closing) throw new Error('服务正在关闭');
     if (this.#child) return this.#child;
-    const python = this.kind === 'session';
-    const runtime = python ? 'python' : 'node';
-    const bundled = join(this.root, 'runtime', `${runtime}.exe`);
-    const executable = existsSync(bundled) ? bundled : python ? process.env.LUMINE_PYTHON || 'python' : process.execPath;
-    const script = join(this.root, 'services', this.kind, python ? 'main.py' : 'main.mjs');
-    const env = { ...process.env, LUMINE_STUDIO_DATA: this.data, PYTHONUTF8: '1', LUMINE_CONTROLLED: '1' };
+    const native = this.kind === 'actuator';
+    const bundled = join(this.root, 'runtime', 'node.exe');
+    const executable = native ? nativeBinary(this.root, 'lumine-win', 'LUMINE_WIN_BIN')
+      : existsSync(bundled) ? bundled : process.execPath;
+    const args = native ? [] : [join(this.root, 'services', this.kind, 'main.mjs')];
+    const env = { ...process.env, LUMINE_STUDIO_DATA: this.data };
     delete env.LUMINE_UI_TOKEN;
-    const child = spawn(executable, [script], { cwd: this.root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(executable, args, { cwd: this.root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.#child = child;
     // Child diagnostics can contain provider details. Only publish classified protocol results.
     child.stderr.resume();
@@ -80,15 +90,16 @@ export class Worker extends EventEmitter {
     });
   }
 
-  notify(op, fields) {
-    this.#start().stdin.write(`${JSON.stringify({ ...fields, op })}\n`);
+  notify(op, fields, { start = true } = {}) {
+    const child = start ? this.#start() : this.#child;
+    child?.stdin.write(`${JSON.stringify({ ...fields, op })}\n`);
   }
 
   async close() {
     this.#closing = true;
     const child = this.#child;
     if (!child) return;
-    const timer = setTimeout(() => child.kill(), this.kind === 'session' ? 20_000 : 5_000);
+    const timer = setTimeout(() => child.kill(), 5000);
     child.stdin.end();
     try { await once(child, 'close'); } finally { clearTimeout(timer); }
   }

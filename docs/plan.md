@@ -4,6 +4,8 @@
 
 标准 NSH Windows 包、Pi 视觉工具调用、Lumine 分片校验与单帧推理，以及《Samsara Room》实机观察、接管、短任务与原生回放已有证据。阶段状态以表内验收门槛为准。
 
+模块边界、外部 Agent 的目标委托与 SubBrain 直控、游戏适配及验收顺序见 [技术架构规划](architecture.md)。
+
 ## 发散候选
 
 | 方案 | 收益 | 对完成目标的限制 |
@@ -21,15 +23,16 @@
 
 | 组件 | 选型与职责 |
 |---|---|
-| 桌面外壳与无头调度内核 | **Tauri v2（Rust + Windows WebView2）** 与统一本地控制服务。负责独立打包、双形态窗口管理（完整工作台、透明贴边无焦点浮窗 `WS_EX_TOPMOST \| WS_EX_NOACTIVATE`、边缘极简胶囊）、监督 Planner 与 Session 本地子进程、全局热键兜底及统一本地 Control API |
+| 桌面外壳与无头调度内核 | **Tauri v2（Rust + Windows WebView2）** 与本机 Node Control。Tauri 管理工作台、贴边浮窗、胶囊和全局热键。Control 监督 Planner、`lumine-win` 和 `lumine-obs` 并开放本机 API。 |
 | Agent 交互与视觉界面 | **React + TypeScript + Tailwind CSS + shadcn/ui**。采用 **`@assistant-ui/react` + `@assistant-ui/react-ag-ui`**（基于 **`@ag-ui/core`**）承接流式对话、思考折叠、工具轨迹与 `requires-action` 审批门禁；融合 **AffectUI** 与 **Apple HIG × Liquid Glass** 视觉规范，支持双形态切换、侧栏内嵌实时输出流、硬件解码回放与 6×33ms 取证 Sheet |
-| CLI 与 MCP 工具层 | 与桌面 UI 平级的无头入口：**`lumine-cli`**（机器可读 `--json` 输出，适合脚本/子进程/Agent 编排）与 **MCP Server**（标准 Model Context Protocol，支持 `stdio` 与本地 Streamable HTTP），把工作台全部能力映射为标准 Tool / Resource，复用同一执行端安全边界 |
+| CLI 与 MCP 工具层 | `lumine-cli` 提供机器可读的 `--json` 输出，`lumine-mcp` 支持 stdio 与本机 Streamable HTTP。两者与桌面共用 Control 和执行端安全边界，全部工作台能力的覆盖差距见技术架构规划。 |
 | 游戏库与预设加载 | 管理游戏条目、启动或附加、按窗口匹配预设、验证并启用轻量扩展。为每局生成同一份确定的预设供 Pi、外部 CLI/MCP 调用方和 Windows 执行端使用 |
-| 游戏 Agent | 上游标准 Pi SDK `@earendil-works/pi-coding-agent`，由产品 Node.js 进程托管并外包薄层 **AG-UI 适配层**。理解意图、维护目标、选择能力、判断进展、重规划及请求交接 |
-| Windows 执行端 | Python 进程，复用官方 Lumine 2 客户端适用的采集、解析和输入代码。绑定窗口、采集录像、调用 Lumine、统一发送和撤销按键，推送 30Hz 遥测与 SASH 状态并报告客观结果 |
+| AgentBrain | 当前由 Pi SDK `@earendil-works/pi-coding-agent` 承载，由产品 Node.js 进程托管并通过 AG-UI 适配层输出事件。理解意图、维护目标与完整上下文、委托执行、判断进展、重规划及请求交接。 |
+| Windows 执行端 | `lumine-win` 校验绑定、Windows 完整性级别、前台、授权与输入租约，执行硬件切片、语义事务与本地急停。Node Control 解析预设、处理 SASH HTTP 与 Motor 推理调度。 |
+| Windows 观察与录像 | `lumine-obs` 采集物理客户区，输出回环 MJPEG 和内存快照，独立归档取证图与 MP4。 |
 | Lumine 2 | 官方推理服务，保留 WSL2 镜像网络。按当前画面和短时指令生成动作片段，维护推理历史 |
 
-产品使用 Tauri v2 的 Windows 构建与安装包路径（NSIS / MSI），Rust 宿主监督本地子进程并暴露统一本地控制接口：Tauri UI 通过 AG-UI / 本地 WebSocket 订阅事件与预览流，CLI 与 MCP Server 连接同一核心服务执行操作，stdout 仅传协议记录，诊断走 stderr；本地分段录像直接通过 WebView2 硬件解码回放。 [Tauri v2](https://v2.tauri.app/) · [assistant-ui](https://www.assistant-ui.com/) · [AG-UI](https://github.com/ag-ui-protocol/ag-ui) · [MCP Specification](https://modelcontextprotocol.io/) · [Pi SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md)
+产品使用 Tauri v2 的安装包路径（NSIS / MSI）。Tauri UI 通过 AG-UI / 本地 WebSocket 订阅操作事件，通过 OBS MJPEG 显示实时游戏画面。CLI 与 MCP Server 使用同一 Control API。历史录像与取证走 `/media`。 [Tauri v2](https://v2.tauri.app/) · [assistant-ui](https://www.assistant-ui.com/) · [AG-UI](https://github.com/ag-ui-protocol/ag-ui) · [MCP Specification](https://modelcontextprotocol.io/) · [Pi SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md)
 
 ## 2. 上层 Agent 管理能力
 
@@ -53,7 +56,7 @@ Windows 执行端只维护目标窗口身份、玩家给出的输入授权、当
 
 - 游戏原窗口接收前台键鼠。执行端在每个动作片段发送前检查窗口身份、前台焦点、输入授权和请求有效性。窗口绑定以 PID、进程启动时间和窗口句柄确认，窗口替换后重新绑定。
 - 全局热键、失焦、窗口退出、UI 断开和停止立即作废当前请求、清空待发动作、释放本程序持有的键鼠。释放路径不等待 HTTP、Pi 或 UI。玩家交还时重新核对授权、焦点及最新画面，迟到回复不再发送。
-- Windows 执行端统一调度 Lumine 的 `GET /health`、`POST /v1/chat/completions`、`POST /reset`。每次推理发送最终系统提示和当前帧。服务单会话且同一时刻只处理一个请求。遇到 409 记录忙，后续取新画面，避免积压旧帧。
+- Node Control 调度 Lumine 的 `GET /health`、`POST /v1/chat/completions`、`POST /reset`。每次推理发送最终系统提示和来自 OBS 的当前帧。同一时刻只处理一个推理请求，旧请求须通过原生代次与租约复核才能发送动作。
 - 系统提示改变会触发服务重置。交还后续玩、窗口更换或服务重启时，先作废旧请求，确认在途推理结束，再重置历史和采集新画面。Pi 对话保留长时上下文。记录重置原因和具体请求。
 - 复用官方动作解析，协议使用 5 Hz 观察，每次返回六个约 33 ms 动作片段。实际吞吐按本机测量。空动作、解析失败、超时、过期和拒绝发送分别记录。`SendInput` 的结果表示系统接受输入，是否推进任务由后续画面判断。
 - 正常退出、子进程崩溃和进程强制终止分别验证。硬终止时进程内清理不一定能执行，阶段 3 用真实 Windows 输入测试确认释放与必要的补偿做法。无法确认释放须报告故障。 [Lumine 服务 API](../Lumine2/server/docs/API.zh-CN.md) · [动作协议](../Lumine2/client/lumine2_client/model/action_protocol.py)
@@ -62,7 +65,7 @@ Windows 执行端只维护目标窗口身份、玩家给出的输入授权、当
 
 - **完整工作台 ↔ 贴边浮动侧栏 ↔ 边缘极简胶囊**：
   - **完整工作台（复盘 / 取证 / 配置）**：顶部常驻 Live Activity 控制权状态岛、工作台/贴边浮窗切换、Autonomy Dial（仅建议 / 审批执行 / 委托托管）与 `Ctrl+F12` 急停按钮。最左活动栏切换任务、游戏库与环境设置；左栏为 Pi 任务流与 Mission Stepper；右上为游戏画面与悬浮 Liquid Glass 遥测 HUD；右下为三轨任务与取证时间轴（可折叠、调高、点选唤起 6×33ms 取证 Sheet）。
-  - **贴边浮动侧栏（单屏实玩）**：一键隐藏右侧画布与时间轴，保留吸附在目标游戏原窗口左/右边缘的透明 Liquid Glass 浮窗，侧栏内嵌 **Lumine 2 实时输出流**（30Hz 迷你按键灯、鼠标位移、SASH 记忆水位与可点击取证的协议滚动流）。默认采用 Win32 `WS_EX_TOPMOST | WS_EX_NOACTIVATE` 不抢游戏焦点；玩家主动点击输入框或审批卡时自动按游戏失焦处理并释放键鼠，提交后归还游戏焦点。
+  - **贴边浮动侧栏（单屏实玩）**：保留吸附在游戏窗口左/右边缘的稳态面板，内嵌 Lumine 2 实时输出流。空闲侧栏使用 `WS_EX_TOPMOST | WS_EX_NOACTIVATE`。聚焦输入框或审批前暂停输入。面板内部焦点切换保持当前交互，明确交还或切到外部时结束交互。
   - **边缘极简胶囊（Boss 激战零遮挡）**：浮窗可一键收起为单条边缘 Liquid Glass 状态药丸，仅保留控制权灯、SASH 水位、`Ctrl+F12` 急停与展开入口。
 - 游戏库把已安装的游戏、可附加窗口和可用预设关联到游戏条目。支持 Playnite 启动及按进程、窗口附加，包括 WeGame 启动的游戏。多版本或多窗口同时匹配时，由玩家确认目标及预设。识别结果区分启动器、已找到游戏窗口与可操作场景。 [Playnite CLI](https://api.playnite.link/docs/manual/advanced/cmdlineArguments.html)
 - 模型设置对接官方客户端 `install.ps1`、服务端 `install.sh` 和 `start.sh`。显示下载、文件校验、环境检查、GPU 自检、加载、预热、健康和单帧测试的真实结果。固定权重来源与 hash 清单，在隔离副本上验证坏分片单独恢复。停止只作用于本产品管理的服务，外部已有服务允许附加查看。Pi provider/model 与 Lumine 执行模型分别配置。 [Lumine 服务端说明](../Lumine2/server/README.zh-CN.md)
@@ -108,7 +111,7 @@ Windows 端分配 `session_id` 和实际提交的 `frame_id`，用单调时钟�
 
 ## 6. CLI 与 MCP 外部 Agent 接口契约
 
-工作台的所有核心能力均围绕同一套本地无头服务实现，同步提供 **CLI（`lumine-cli`，所有命令支持 `--json` 机器可读输出）** 与 **MCP Server（`lumine-mcp`，支持 `stdio` 与本地 Streamable HTTP）**，使 Claude Code、Codex、Cursor 或任意第三方 Agent 能直接把 Lumine Play Studio 挂载为标准工具：
+CLI 和 MCP 共用本地无头服务。下表列出主要入口及约束。外部 Agent 操作的完整目标、当前差距与验收场景见 [技术架构规划](architecture.md)。
 
 | 能力域 | CLI 子命令示例 | MCP Tool / Resource | 安全边界与约束 |
 |---|---|---|---|
@@ -116,11 +119,12 @@ Windows 端分配 `session_id` 和实际提交的 `frame_id`，用单调时钟�
 | 预设与轻量扩展 | `lumine preset list/import/select` | `list_presets`、`import_extension`、`select_preset` | 与 UI 走同一校验器；切换预设自动作废旧授权与推理历史 |
 | Lumine 2 运维 | `lumine model health/verify/repair/start/stop/test-frame` | `model_health`、`verify_shards`、`repair_shard`、`control_server`、`test_single_frame` | 停止仅作用于本产品托管服务；返回真实分片哈希与耗时 |
 | 观察与执行控制 | `lumine observe`、`lumine execute`、`lumine stop`、`lumine handoff` | `observe_game`、`execute_subgoal`、`stop_execution`、`request_handoff` | **核心安全门禁**：外部 Agent 调用 `execute_subgoal` 必须持有玩家预先在可信 UI/本地显式授予的输入授权；无授权直接拒绝（零键鼠）；全局 `Ctrl+F12`、失焦或客户端断连立刻硬释放 |
-| 内置 Pi 规划委托 | `lumine agent prompt/status/abort` | `delegate_goal`、`get_goal_status`、`abort_goal` | 外部 Agent 提交目标、观察进度并可停止任务。内置 Pi 推进任务并委托内部 Runner 执行实际操作。 |
+| AgentBrain 目标委托 | `lumine agent prompt/status/abort` | `delegate_goal`、`get_goal_status`、`abort_goal` | 外部 Agent 提交玩家级目标、观察进度并停止任务。AgentBrain 推进目标并委托 SubBrain 执行。 |
+| SubBrain 连续执行直控 | 连续执行命令待补齐 | `start_motor`、`update_goal`、`pause_motor`、`stop_motor` | 外部 Agent 可直接驱动连续执行，受会话委托授权、外部开关、原生租约与焦点约束。 |
 | 会话录像与取证 | `lumine session list/show`、`lumine evidence inspect` | `list_sessions`、`get_decision_evidence`、`resource://session/{id}/frame/{fid}` | 只读返回单调时间、输入帧引用、原始协议、6×33ms 切片发送结果与耗时；自动脱敏不包含凭据 |
 
 - 外部调用默认仅绑定本机回环或本地 stdio 管道，不暴露公网端口；每次 CLI/MCP 调用同样写入会话审计日志并标明调用来源（`ui` / `pi` / `cli` / `mcp:<client>`）。
-- CI 应能操作工作台的全部能力，包括权限调整经由有相应授权的受信入口执行。三层架构及 CI 覆盖目标见 [长期设计方向](../.memerig/spec/attractor.md#design-qualities)。
+- CI 应能操作工作台的全部能力，权限调整经由有相应授权的受信入口执行。能力差距、两种 Agent 入口的验收和适配流程见 [技术架构规划](architecture.md)。
 
 ## 里程碑
 
@@ -136,7 +140,7 @@ Windows 端分配 `session_id` 和实际提交的 `frame_id`，用单调时钟�
 | 5 | 重启后回放、交接定位、决策输入及响应详情 | [回放](evidence/05-replay/report.md) | 3、4 | 原生加载和决策点选已验证，完整交接场景待验 |
 | 6 | 干净 Windows 安装、两款游戏联合验收与性能复测 | [本地交付](evidence/06-release/report.md) | 1–5 | 已在本机新目录安装并启动，独立用户环境、联合验收与全套指标待验 |
 
-目录拟采用 `app/`（Tauri v2 前端：React + Tailwind + `assistant-ui` + `AffectUI`）与 `app/src-tauri/`（Tauri v2 Rust 壳、子进程监督、Win32 贴边无焦点浮窗与安装包）、`services/planner/`（Node.js Pi SDK + AG-UI 适配层）、`services/session/`（Windows Python 执行端）、`services/mcp/`（CLI 与 MCP Server 统一无头入口）与 `tools/`（打包和验收）。使用 `tauri dev` 迭代、`tauri build` 生成 Windows 安装包。固定依赖版本和来源，产品包不依赖开发机工作区，运行数据留在用户目录。 [Tauri v2 Windows 打包](https://v2.tauri.app/distribute/windows-installer/)
+`app/` 提供工作台，`app/src-tauri/` 包含 Rust 宿主及两个原生进程。`services/control/` 管理会话、预设、SASH 和回放，`services/planner/` 与 `services/mcp/` 分别提供 Pi 和对外工具。`tools/` 提供打包与验收脚本。 [Tauri v2 Windows 打包](https://v2.tauri.app/distribute/windows-installer/)
 
 ## 7. 最终验收脚本
 

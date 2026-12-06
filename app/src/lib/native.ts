@@ -1,3 +1,5 @@
+import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import type { DockSide, LayoutMode, Owner } from './types';
 
 export function isTauri(): boolean {
@@ -5,22 +7,42 @@ export function isTauri(): boolean {
 }
 
 export async function invokeNative<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke } = await import('@tauri-apps/api/core');
   return invoke<T>(command, args);
 }
 
+let pendingWindowMode = Promise.resolve();
+
 export async function setWindowMode(mode: LayoutMode, side: DockSide, targetHwnd?: number): Promise<void> {
   if (!isTauri()) return;
-  await invokeNative('set_window_mode', {
+  const request = pendingWindowMode.catch(() => undefined).then(() => invokeNative<void>('set_window_mode', {
     mode,
     side,
     ...(targetHwnd ? { targetHwnd } : {}),
-  });
+  }));
+  pendingWindowMode = request;
+  await request;
 }
+
+let pendingFocus: Promise<void> | undefined;
 
 export async function overlayFocus(active: boolean): Promise<void> {
   if (!isTauri()) return;
-  await invokeNative('overlay_focus', { active });
+  if (!active) {
+    await pendingFocus?.catch(() => undefined);
+    await invokeNative('overlay_focus', { active });
+    return;
+  }
+  if (pendingFocus) return pendingFocus;
+  pendingFocus = invokeNative('overlay_focus', { active });
+  try {
+    await pendingFocus;
+  } finally {
+    pendingFocus = undefined;
+  }
+}
+
+export async function listenOverlayFocus(onFocus: (active: boolean) => void): Promise<() => void> {
+  return listen<{ active: boolean }>('lumine:overlay-focus', ({ payload }) => onFocus(payload.active));
 }
 
 export async function startWindowDrag(): Promise<void> {
