@@ -1712,7 +1712,7 @@ test('perform_action with stop_on_epoch_change completes when epoch changes afte
   pi.finish({ text: 'Done' });
 });
 
-test('strategic_brain start_motor motor_stalled skips tactical handoff so Pi recovers via watch_game', { timeout: 5000 }, async (t) => {
+test('strategic_brain start_motor motor_stalled and ui_mode_entered skip tactical handoff and preserve grant', { timeout: 5000 }, async (t) => {
   const { data, call, secret, service } = await setup(t);
   const session = await fakeSession(t, { data, service });
   const pi = fakePlanner(t, service);
@@ -1731,9 +1731,14 @@ test('strategic_brain start_motor motor_stalled skips tactical handoff so Pi rec
   const watch = await pi.tool('watch_game', { condition: 'task', task_id: motor.result.motor_id, seconds: 5 });
   assert.equal(typeof watch.result.task_id, 'string');
   session.event('motor_stalled', { reason: 'no_input' });
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(tacticalCalls, 0);
+  session.event('ui_mode_entered', { reason: 'interaction_mode_changed' });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(tacticalCalls, 0);
+  assert.ok(session.requests.some(({ op, motor_id }) => op === 'stop_motor' && motor_id === motor.result.motor_id));
   const status = (await call('goal_status', { goal_id: goal.goal_id }, ui)).body.result;
   assert.equal(status.status, 'active');
+  assert.equal((await call('task_status', { task_id: motor.result.motor_id }, ui)).body.result.status, 'completed');
   pi.finish({ text: 'Recovering calmly' });
 });

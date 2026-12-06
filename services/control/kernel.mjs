@@ -1348,8 +1348,16 @@ export class Kernel extends EventEmitter {
     if (!this.#motorCurrent(this.#motor)) return;
     if (event === 'world_epoch_changed' && reason === 'semantic_action_verified') return;
     const enteringUi = event === 'ui_mode_entered' || (event === 'cursor_visibility_changed' && interaction_mode === 'ui_cursor_free');
-    const strategicMotorStall = event === 'motor_stalled' && this.#motor?.source === 'strategic_brain';
-    if (strategicMotorStall || (!enteringUi && event !== 'motor_stalled')) {
+    if (this.#motor.source === 'strategic_brain') {
+      if (event === 'ui_mode_entered') {
+        const motor = this.#motor;
+        void this.#motorRequest('stop_motor', motor, { caller: motor.caller, source: motor.source, reason: '进入界面交互，交由大脑处理' })
+          .then(() => { if (this.#motor === motor) this.#clearMotor(motor, 'completed', { stop_reason: 'ui_mode_entered' }); })
+          .catch(() => {});
+      }
+      return;
+    }
+    if (!enteringUi && event !== 'motor_stalled') {
       if (interaction_mode === '3d_camera' && this.#tacticalEvent?.event !== 'motor_stalled') this.#tacticalEvent = undefined;
       return;
     }
