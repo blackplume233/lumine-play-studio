@@ -1109,7 +1109,7 @@ export class Kernel extends EventEmitter {
     if (tacticalMotor && !this.#motorCurrent(tacticalMotor)) throw denied('操作授权已作废');
     if (operation === 'start_motor' && this.#motor) throw new ControlError('busy', '连续执行已经启动', 409);
     const motor = operation === 'start_motor'
-      ? { id: trace.motor_id ?? randomUUID(), authority, session, caller, signal, trace, ready: false }
+      ? { id: trace.motor_id ?? randomUUID(), authority, session, caller, signal, trace, source, ready: false }
       : this.#motor;
     if (MOTOR_COMMANDS.has(operation) && !motor) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
     if (MOTOR_COMMANDS.has(operation) && motor.cancelling) throw new ControlError('busy', '连续执行正在取消', 409);
@@ -1191,6 +1191,13 @@ export class Kernel extends EventEmitter {
       if (operation === 'stop_motor') this.#clearMotor(motor);
       if (motor && EXTERNAL.has(caller) && (operation === 'update_goal' || (operation === 'pause_motor' && !fields.paused))) {
         motor.externallyDirected = true;
+      }
+      if (options.decomposedAction?.stop_on_epoch_change && result?.code === 'stale_world_epoch' && (result?.steps_executed ?? 0) > 0) {
+        delete result.code;
+        delete result.error;
+        delete result.reason;
+        result.stop_reason = 'world_epoch_changed';
+        result.stopped_early = true;
       }
       const semantic = SEMANTIC_TOOLS.has(operation) ? await this.#semanticEvidence(session, result) : result;
       this.#timeline('control', { type: operation, source: SEMANTIC_TOOLS.has(operation) ? 'semantic_ui' : 'strategic_goal',
@@ -1341,7 +1348,8 @@ export class Kernel extends EventEmitter {
     if (!this.#motorCurrent(this.#motor)) return;
     if (event === 'world_epoch_changed' && reason === 'semantic_action_verified') return;
     const enteringUi = event === 'ui_mode_entered' || (event === 'cursor_visibility_changed' && interaction_mode === 'ui_cursor_free');
-    if (!enteringUi && event !== 'motor_stalled') {
+    const strategicMotorStall = event === 'motor_stalled' && this.#motor?.source === 'strategic_brain';
+    if (strategicMotorStall || (!enteringUi && event !== 'motor_stalled')) {
       if (interaction_mode === '3d_camera' && this.#tacticalEvent?.event !== 'motor_stalled') this.#tacticalEvent = undefined;
       return;
     }
@@ -1980,7 +1988,10 @@ export class Kernel extends EventEmitter {
         await this.#tasks.cancelWhere((task) => task.goal_id === run.goalId, reason ?? '目标已请求结束');
         if (status === 'handoff') await this.stop(reason ?? '请求玩家接管', { caller: 'pi', cancelRun: false });
       }
-      return { ...goal, ...(status && { finishing: status }) };
+      return {
+        ...goal,
+        ...(status && { finishing: status, note: 'Goal 已进入结束状态，请立即输出最终总结并停止调用任何游戏工具。' }),
+      };
     }
     const watcher = name === 'watch_game';
     const condition = args.condition ?? (watcher ? 'state' : undefined);

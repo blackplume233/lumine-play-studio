@@ -297,6 +297,8 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   assert.ok(!executeTool.parameters.required.includes('thinking_mode'));
   const tools = new Map(slow.tools.map(({ function: tool }) => [tool.name, tool.parameters]));
   assert.ok(tools.has('perform_action'));
+  const checkpointFinish = tools.get('goal_checkpoint').properties.finish;
+  assert.deepEqual(checkpointFinish.enum ?? checkpointFinish.anyOf?.map(({ const: v }) => v), ['completed', 'failed', 'handoff']);
   assert.ok(tools.has('set_timer') && tools.has('watch_game'));
   assert.equal(tools.get('wait_and_observe').properties.stop_on_epoch_change.type, 'boolean');
   assert.equal(tools.get('wait_and_observe').properties.stop_on_state_change.type, 'boolean');

@@ -1678,3 +1678,62 @@ test('perform_action programmatically decomposes semantic actions and last_motor
   pi.finish('Completed semantic decomposition check');
 });
 
+
+test('perform_action with stop_on_epoch_change completes when epoch changes after step 1', { timeout: 5000 }, async (t) => {
+  const { data, call, secret, service } = await setup(t);
+  const session = await fakeSession(t, { data, service });
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  await mkdir(join(data, 'sessions', sessionId, 'frames'), { recursive: true });
+  await writeFile(join(data, 'sessions', sessionId, afterFrame), Buffer.from(afterImage, 'base64'));
+  session.profile = {
+    game_context: { semantic_bindings: { dialogue_advance_keys: ['space'], confirm_keys: ['enter'], cancel_keys: ['esc'] } },
+    semantic_actions: {
+      advance_dialogue: { description: '快进对白', kind: 'dialogue', key: 'space', repeat: 4, interval_ms: 100, stop_on_epoch_change: true, intent: 'advance_dialogue' },
+    },
+  };
+  session.sequence = () => {
+    session.worldEpoch = 8;
+    return {
+      input_sent: true, released: true, steps_executed: 1, elapsed_ms: 150,
+      stop_reason: 'stale_world_epoch', code: 'stale_world_epoch', error: '游戏状态已变化，请重新观察',
+      after_frame_id: 3, after_frame: afterFrame, world_epoch: 8,
+    };
+  };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  await call('delegate_goal', { text: 'Advance NPC dialogue' }, ui);
+  await pi.prompted;
+  const receipt = await pi.tool('perform_action', { action: 'advance_dialogue', expected_epoch: 7 });
+  assert.equal(receipt.result.error, undefined);
+  assert.equal(receipt.result.stop_reason, 'world_epoch_changed');
+  assert.equal(receipt.result.stopped_early, true);
+  assert.equal(receipt.result.action, 'advance_dialogue');
+  pi.finish({ text: 'Done' });
+});
+
+test('strategic_brain start_motor motor_stalled skips tactical handoff so Pi recovers via watch_game', { timeout: 5000 }, async (t) => {
+  const { data, call, secret, service } = await setup(t);
+  const session = await fakeSession(t, { data, service });
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  let tacticalCalls = 0;
+  pi.fixture.tactical = () => {
+    tacticalCalls += 1;
+    return { operation: 'request_handoff', args: { reason: 'should not run' } };
+  };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  const goal = (await call('delegate_goal', { text: 'Walk to crafting bench' }, ui)).body.result;
+  await pi.prompted;
+  const motor = await pi.tool('start_motor', { instruction: '走向制作台', expected_epoch: 7 });
+  assert.equal(motor.result.motor_id !== undefined, true);
+  const watch = await pi.tool('watch_game', { condition: 'task', task_id: motor.result.motor_id, seconds: 5 });
+  assert.equal(typeof watch.result.task_id, 'string');
+  session.event('motor_stalled', { reason: 'no_input' });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(tacticalCalls, 0);
+  const status = (await call('goal_status', { goal_id: goal.goal_id }, ui)).body.result;
+  assert.equal(status.status, 'active');
+  pi.finish({ text: 'Recovering calmly' });
+});
