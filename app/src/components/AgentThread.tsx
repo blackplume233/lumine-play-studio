@@ -30,10 +30,10 @@ function AssistantReasoning({ text, status }: ReasoningMessagePartProps) {
     <details className="thinking-box">
       <summary>
         <span className={`dot ${running ? 'pulse' : ''}`} style={{ color: running ? 'var(--blue)' : 'var(--muted)' }} />
-        <span>思考过程{running ? ' · 流式输出中' : characters ? ` · ${characters} 字` : ''}</span>
+        <span>{running ? '思考中…' : characters ? `思考 · ${characters} 字` : '思考过程'}</span>
         <span className="chev">▾</span>
       </summary>
-      <div className="thinking-body">{text || '正在等待模型的思考增量…'}</div>
+      <div className="thinking-body">{text}</div>
     </details>
   );
 }
@@ -98,7 +98,7 @@ function AssistantMessage() {
       <MessagePrimitive.Error>
         <div className="message-error" role="alert">
           <Icon name="alert" size={14} />
-          <span>Pi 请求失败。请检查 Provider、模型和本机凭据，或先停止当前目标。</span>
+          <span>Pi 请求失败，请检查规划模型配置。</span>
         </div>
       </MessagePrimitive.Error>
     </MessagePrimitive.Root>
@@ -121,12 +121,10 @@ export function AgentThread({ approval }: { approval: Approval | null }) {
           <div className="thread-empty">
             <span className="pi-orb" aria-hidden="true">π</span>
             <h2>把目标交给 Pi</h2>
-            <p>先绑定游戏窗口，再用自然语言描述目标。Pi 会先观察画面；仅建议挡位永远不发送键鼠，审批执行会在此处弹出审批门禁。</p>
-            <p className="mono muted">观察画面 → 预设授权 → 推进任务 → Boss 交接</p>
           </div>
         </AuiIf>
         <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
-        {approval && !approvalRendered ? <ApprovalGate approval={approval} /> : null}
+        {approval && !approvalRendered ? <ApprovalGate key={approval.id} approval={approval} /> : null}
       </ThreadPrimitive.Viewport>
     </ThreadPrimitive.Root>
   );

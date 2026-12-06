@@ -1,5 +1,5 @@
 import type { TimelineItem } from '../lib/types';
-import { formatTime, sashInfo } from '../lib/normalize';
+import { callerLabel, formatTime, sashInfo } from '../lib/normalize';
 import { useActivity, useStudioState } from '../lib/use-control';
 import { Icon } from '../lib/icons';
 
@@ -61,19 +61,28 @@ export function LiveStream({ onEvidence }: { onEvidence: (item: TimelineItem) =>
             {telemetry.slice !== undefined ? `${telemetry.slice + 1}/6` : telemetry.accepted ? '已接受' : '—'}
           </span>
         </div>
-        <div className="stream-feed" role="list" aria-label="模型决策输出流，点击查看取证">
+        <div className="stream-feed" aria-label="模型决策输出流">
           {activity.slice(-4).reverse().map((entry) => (
             <button
               key={entry.id}
               type="button"
               className="stream-line"
-              role="listitem"
               title={entry.text}
-              onClick={() => undefined}
+              onClick={() => onEvidence({
+                id: entry.id,
+                lane: entry.kind === 'approval' ? 'control' : 'plan',
+                kind: String(entry.raw.type),
+                title: entry.kind === 'approval' ? '执行审批' : '外部消息',
+                summary: entry.text,
+                caller: entry.caller,
+                elapsed: entry.elapsed,
+                span: 0,
+                raw: entry.raw,
+              })}
             >
               <span className="mono muted">{new Date(entry.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
               <span className="stream-tag external">{entry.kind === 'approval' ? 'GATE' : 'EXT'}</span>
-              <span className="stream-txt">{entry.caller ? `${entry.caller} · ` : ''}{entry.text}</span>
+              <span className="stream-txt">{[callerLabel(entry.caller), entry.text].filter(Boolean).join(' · ')}</span>
               <span className="mono muted"><Icon name="external" size={11} /></span>
             </button>
           ))}
@@ -84,19 +93,18 @@ export function LiveStream({ onEvidence }: { onEvidence: (item: TimelineItem) =>
                 key={item.id}
                 type="button"
                 className="stream-line"
-                role="listitem"
                 title={`${formatTime(item.elapsed)} · ${item.title}${item.summary ? ` · ${item.summary}` : ''}`}
                 onClick={() => onEvidence(item)}
               >
                 <span className="mono muted">{formatTime(item.elapsed)}</span>
                 <span className={`stream-tag ${tag.className}`}>{tag.label}</span>
-                <span className="stream-txt">{item.title}{item.summary ? ` · ${item.summary}` : ''}</span>
+                <span className="stream-txt">{[callerLabel(item.caller), item.title, item.summary].filter(Boolean).join(' · ')}</span>
                 <span className="mono muted">{item.latency_ms !== null && item.latency_ms !== undefined ? `${Math.round(item.latency_ms)}ms` : ''}</span>
               </button>
             );
           })}
           {!recent.length && !activity.length ? (
-            <div className="stream-empty">等待 Lumine 2 输出。开始目标后会在此显示决策、审批与交接。</div>
+            <div className="stream-empty">等待输出</div>
           ) : null}
         </div>
       </div>

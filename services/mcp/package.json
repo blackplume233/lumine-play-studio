@@ -16,7 +16,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node --input-type=module -e \"import { copyFileSync } from 'node:fs'; copyFileSync('../control/game-tools.mjs', 'dist/game-tools.mjs')\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "pretest": "npm run build",
     "start:mcp": "node dist/mcp.js",

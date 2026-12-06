@@ -2,6 +2,7 @@ import type {
   AgentState,
   Approval,
   Extension,
+  InferenceApiProfile,
   Lane,
   ModelConfigState,
   ModelLaunchOptions,
@@ -87,97 +88,137 @@ export function agentStatusLabel(status: string | undefined): string {
   return table[status] ?? status;
 }
 
+export function callerLabel(caller: string | undefined): string {
+  if (caller === 'ui' || caller === 'browser') return 'UI';
+  if (caller === 'cli') return 'CLI';
+  if (caller === 'mcp') return 'MCP';
+  if (caller?.startsWith('mcp:')) return `MCP · ${caller.slice(4)}`;
+  if (caller === 'pi') return 'Pi';
+  if (caller === 'system') return '系统';
+  return caller ?? '';
+}
+
 function normalizeOwner(value: unknown): Owner {
   return value === 'advise' || value === 'agent' || value === 'boss' ? value : 'player';
 }
 
 function normalizeLane(value: unknown, kind: string): Lane {
   if (value === 'plan' || value === 'model' || value === 'control') return value;
-  if (/owner|handoff|stop|attached|approval|focus|pause|resume/.test(kind)) return 'control';
-  if (/goal|tool|plan|requires-action|thought/.test(kind)) return 'plan';
+  if (['goal', 'tool', 'tool_result', 'requires-action', 'assistant_turn'].includes(kind)) return 'plan';
+  if (/owner|handoff|stop|attached|approval|focus|pause|resume|autonomy|external|grant|^call$/.test(kind)) return 'control';
+  if (/plan|thought/.test(kind)) return 'plan';
   return 'model';
 }
 
+const TOOL_LABELS: Record<string, string> = {
+  observe_game: '观察画面',
+  wait_and_observe: '等待后观察',
+  execute_subgoal: '执行子目标',
+  stop_execution: '停止执行',
+  request_handoff: '请求接管',
+  focus_game: '聚焦游戏',
+  get_studio_context: '读取工作台状态',
+  inspect_recent_decisions: '读取近期决策',
+};
+
 function titleFor(kind: string, raw: Record<string, unknown>): string {
-  const explicit = string(raw.title) ?? string(raw.label);
-  if (explicit) return explicit;
   switch (kind) {
-    case 'goal': return 'Pi 接收目标';
-    case 'tool': {
+    case 'goal': return '收到目标';
+    case 'tool':
+    case 'tool_result': {
       const name = string(raw.name);
-      const labels: Record<string, string> = {
-        observe_game: '观察画面',
-        execute_subgoal: '执行短时子目标',
-        stop_execution: '停止执行',
-        request_handoff: '请求玩家接管',
-      };
-      return name ? labels[name] ?? `工具 ${name}` : 'Pi 工具调用';
+      const tool = name ? TOOL_LABELS[name] ?? name : '工具';
+      return kind === 'tool' ? tool : `${tool} · 结果`;
     }
-    case 'requires-action': return '审批门禁 · 申请键鼠执行权';
-    case 'decision': return 'Lumine 2 返回动作切片';
-    case 'stop': return '执行已停止并释放输入';
-    case 'handoff': return raw.granted ? '执行权已交还玩家' : '控制权发生交接';
-    case 'attached': return '目标窗口已绑定';
-    case 'approval': return raw.approved ? '玩家已放行执行' : '玩家拒绝了执行';
-    case 'call': return '外部调用审计';
+    case 'requires-action': return '请求审批';
+    case 'assistant_turn': return 'Pi 回复';
+    case 'decision': return raw.phase === 'step' && finite(raw.step) !== undefined ? `模型决策 · 第 ${raw.step} 步` : '模型决策';
+    case 'stop': return '停止执行';
+    case 'handoff': return raw.granted === true ? '助手获得控制权' : raw.granted === false ? '玩家接管' : '控制权交接';
+    case 'attached': return '已附加窗口';
+    case 'approval': return raw.approved === true ? '已批准执行' : raw.approved === false ? '执行未获批准' : '执行审批';
+    case 'autonomy': return '自主模式变更';
+    case 'external_access': return raw.allow_external === true ? '启用外部访问' : raw.allow_external === false ? '停用外部访问' : '外部访问变更';
+    case 'external_op':
+    case 'call': return `调用审计${string(raw.operation) ? ` · ${raw.operation}` : ''}`;
+    case 'grant': return '键鼠授权';
     case 'owner': return '控制权变化';
-    default: return kind === 'event' ? '任务事件' : kind;
+    default: return string(raw.title) ?? string(raw.label) ?? (kind === 'event' ? '任务事件' : kind);
   }
 }
 
-function summaryFor(raw: Record<string, unknown>): string {
+function summaryFor(kind: string, raw: Record<string, unknown>): string {
+  const args = asRecord(raw.args);
   const explicit = string(raw.summary) ?? string(raw.detail);
   if (explicit) return explicit;
-  const parts: string[] = [];
-  for (const key of ['text', 'instruction', 'reason', 'error', 'message', 'name', 'status', 'caller']) {
-    const value = string(raw[key]);
-    if (value) parts.push(value);
-  }
-  if (parts.length) return parts.join(' · ');
-  const keys = Object.keys(raw).filter((key) => !['elapsed', 'lane', 'type', 'kind', 'title', 'summary'].includes(key));
-  if (!keys.length) return '';
-  try {
-    return JSON.stringify(Object.fromEntries(keys.map((key) => [key, raw[key]]))).slice(0, 240);
-  } catch {
-    return '';
-  }
+  if (kind === 'attached') return string(raw.title) ?? '';
+  if (kind === 'autonomy' && (raw.mode === 'advise' || raw.mode === 'approve' || raw.mode === 'delegate')) return autonomyLabel(raw.mode);
+  if (kind === 'external_op' || kind === 'call') return string(raw.error) ?? string(raw.message) ?? string(raw.status) ?? '';
+  return string(raw.text) ?? string(raw.instruction) ?? string(args.instruction) ?? string(raw.reason)
+    ?? string(raw.error) ?? string(raw.message) ?? string(raw.thinking_summary) ?? string(raw.stop_reason)
+    ?? string(raw.state) ?? string(raw.status) ?? '';
+}
+
+function eventOwner(kind: string, raw: Record<string, unknown>): Owner | undefined {
+  if (raw.owner === 'player' || raw.owner === 'agent' || raw.owner === 'advise' || raw.owner === 'boss') return raw.owner;
+  if (kind === 'handoff' && typeof raw.granted === 'boolean') return raw.granted ? 'agent' : 'player';
+  if (kind === 'grant' && raw.state === 'active') return 'agent';
+  if (kind === 'grant' && ['suspended', 'revoked', 'consumed', 'expired'].includes(String(raw.state))) return 'player';
+  return undefined;
 }
 
 export function normalizeTimeline(value: unknown): TimelineItem[] {
   const rows = asArray(value).filter(isRecord);
+  // Stored responses supplement the control trace, whose elapsed time is the completion time.
+  const responses = new Map<string, Record<string, unknown>>();
+  const traced = new Set<string>();
+  for (const raw of rows) {
+    const request = string(raw.request_id);
+    if (!request) continue;
+    if (!raw.type && !raw.kind && (raw.phase === 'response' || (!raw.phase && (raw.submission_session_id || raw.raw || raw.slices)))) responses.set(request, raw);
+    if ((raw.kind ?? raw.type) === 'decision' && raw.phase === 'response') traced.add(request);
+  }
   const used = new Set<string>();
-  const items = rows.map((raw, index) => {
-    const kind = string(raw.kind) ?? string(raw.type) ?? string(raw.name) ?? 'event';
+  const items = rows.flatMap((row, index) => {
+    const request = string(row.request_id);
+    const response = request ? responses.get(request) : undefined;
+    if (request && row === response && traced.has(request)) return [];
+    const raw = (row.kind ?? row.type) === 'decision' && row.phase === 'response' && response
+      ? { ...response, ...row }
+      : row;
+    const kind = string(raw.kind) ?? string(raw.type)
+      ?? (request && (raw.phase || raw.frame_id !== undefined || raw.submission_session_id) ? 'decision' : string(raw.name) ?? 'event');
     const lane = normalizeLane(raw.lane, kind);
     const elapsedRaw = finite(raw.elapsed) ?? finite(raw.at) ?? finite(raw.time) ?? 0;
-    const elapsed = elapsedRaw > 1e9 ? elapsedRaw / 1000 : elapsedRaw;
-    const spanRaw = finite(raw.span) ?? finite(raw.duration) ?? 1.6;
-    const span = Math.max(0.4, spanRaw);
+    const elapsed = Math.max(0, elapsedRaw > 1e9 ? elapsedRaw / 1000 : elapsedRaw);
+    const span = Math.max(0.4, finite(raw.span) ?? finite(raw.duration) ?? 0.4);
     const explicitId = string(raw.id) ?? string(raw.event_id) ?? string(raw.request_id) ?? string(raw.tool_call_id) ?? string(raw.run_id);
     let id = explicitId ?? `${lane}-${kind}-${index}-${Math.round(elapsed * 10)}`;
     while (used.has(id)) id = `${id}-${index}`;
     used.add(id);
     const latency = finite(raw.latency_ms) ?? finite(raw.latencyMs) ?? finite(raw.latency);
-    return {
+    return [{
       id,
       lane,
       elapsed,
       span,
       kind,
       title: titleFor(kind, raw),
-      summary: summaryFor(raw),
+      summary: summaryFor(kind, raw),
       raw,
-      request_id: string(raw.request_id),
-      frame_id: (raw.frame_id as string | number | undefined) ?? undefined,
-      frame_url: typeof raw.frame_url === 'string' ? raw.frame_url : null,
+      request_id: request,
+      frame_id: string(raw.frame_id) ?? finite(raw.frame_id),
+      frame_url: string(raw.frame_url) ?? null,
+      after_frame_id: string(raw.after_frame_id) ?? finite(raw.after_frame_id),
+      after_frame_url: string(raw.after_frame_url) ?? null,
       tool_call_id: string(raw.tool_call_id),
       input_sent: bool(raw.input_sent),
       latency_ms: latency ?? null,
-      owner: raw.owner === undefined ? undefined : normalizeOwner(raw.owner),
-      caller: string(raw.caller),
+      owner: eventOwner(kind, raw),
+      caller: string(raw.caller) ?? (['tool', 'tool_result', 'requires-action', 'assistant_turn'].includes(kind) ? 'pi' : undefined),
       from: finite(raw.from),
       to: finite(raw.to),
-    } satisfies TimelineItem;
+    } satisfies TimelineItem];
   });
   return items.sort((a, b) => a.elapsed - b.elapsed);
 }
@@ -310,6 +351,22 @@ export function normalizeSshConfig(value: unknown): SshTunnelConfig {
   };
 }
 
+function normalizeInferenceApi(value: unknown): InferenceApiProfile | undefined {
+  const raw = asRecord(value);
+  const id = string(raw.id);
+  const base_url = string(raw.base_url);
+  if (!id || !base_url) return undefined;
+  return {
+    id,
+    base_url,
+    label: string(raw.label) ?? id,
+    protocol: raw.protocol === 'openai_compat' ? 'openai_compat' : 'lumine_sash',
+    thinking_mode: raw.thinking_mode === 'instant' ? 'instant' : 'adaptive',
+    model: string(raw.model) ?? '',
+    has_api_token: Boolean(raw.has_api_token),
+  };
+}
+
 export function normalizeModelConfig(value: unknown): ModelConfigState {
   const raw = asRecord(value);
   const launch = normalizeLaunchOptions(raw.launch_options);
@@ -344,6 +401,9 @@ export function normalizeModelConfig(value: unknown): ModelConfigState {
     ssh_config: ssh,
     endpoint: string(raw.endpoint) ?? `http://127.0.0.1:${launch.port}`,
     has_api_token: Boolean(raw.has_api_token),
+    inference_api: normalizeInferenceApi(raw.inference_api),
+    api_profiles: asArray(raw.api_profiles).map(normalizeInferenceApi).filter((item) => item !== undefined),
+    active_api_profile: string(raw.active_api_profile),
   };
 }
 
@@ -414,6 +474,7 @@ export function emptyState(): StudioState {
       ssh_config: { ...DEFAULT_SSH_CONFIG },
       endpoint: `http://127.0.0.1:${DEFAULT_LAUNCH_OPTIONS.port}`,
       has_api_token: false,
+      api_profiles: [],
     },
     model_runtime: { state: 'idle' },
     tunnel_runtime: { state: 'idle' },
@@ -536,6 +597,7 @@ export function normalizeExtensions(value: unknown): { extensions: Extension[]; 
       label: string(profile.label) ?? string(profile.profile_id) ?? '默认预设',
       executable: string(profile.executable),
       steam_app_id: string(profile.steam_app_id),
+      playnite_id: string(profile.playnite_id),
       window_title: string(profile.window_title),
       controls: string(profile.controls),
       pi_prompt: string(profile.pi_prompt),

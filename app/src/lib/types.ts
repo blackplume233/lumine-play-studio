@@ -104,6 +104,16 @@ export interface SavedModelEntry {
   path: string;
 }
 
+export interface InferenceApiProfile {
+  id: string;
+  label: string;
+  base_url: string;
+  protocol: 'lumine_sash' | 'openai_compat';
+  thinking_mode: 'adaptive' | 'instant';
+  model: string;
+  has_api_token: boolean;
+}
+
 export interface ModelConfigState {
   backend: ModelBackend;
   active_model_dir: string;
@@ -113,6 +123,9 @@ export interface ModelConfigState {
   ssh_config: SshTunnelConfig;
   endpoint: string;
   has_api_token: boolean;
+  inference_api?: InferenceApiProfile;
+  api_profiles: InferenceApiProfile[];
+  active_api_profile?: string;
 }
 
 export interface ModelRuntimeState {
@@ -199,6 +212,8 @@ export interface TimelineItem {
   request_id?: string;
   frame_id?: string | number;
   frame_url?: string | null;
+  after_frame_id?: string | number;
+  after_frame_url?: string | null;
   tool_call_id?: string;
   input_sent?: boolean;
   latency_ms?: number | null;
@@ -234,6 +249,7 @@ export interface Profile {
   executable?: string;
   steam_app_id?: string;
   window_title?: string;
+  playnite_id?: string;
   controls?: string;
   pi_prompt?: string;
   lumine_prompt?: string;

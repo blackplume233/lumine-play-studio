@@ -123,30 +123,35 @@ def stage_binaries(runtime: Path, node: Path, ffmpeg: Path) -> None:
         if not source.is_file():
             raise SystemExit(f"找不到运行时文件：{source}")
         shutil.copy2(source, runtime / name)
+    subprocess.run(
+        ["cargo", "build", "--release", "--bin", "lumine-win", "--manifest-path", str(SRC_TAURI / "Cargo.toml")],
+        check=True,
+    )
+    lumine_win = SRC_TAURI / "target" / "release" / "lumine-win.exe"
+    if not lumine_win.is_file():
+        raise SystemExit(f"找不到原生执行器：{lumine_win}")
+    shutil.copy2(lumine_win, runtime / "lumine-win.exe")
 
 
 def stage_vendor(lumine: Path, vendor: Path) -> None:
     if not lumine.is_dir():
-        raise SystemExit(f"找不到 Lumine2 检出：{lumine}（使用 --lumine 指定）")
-    client = vendor / "client"
-    shutil.copytree(
-        lumine / "client" / "lumine2_client",
-        client / "lumine2_client",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-    shutil.copy2(lumine / "LICENSE", vendor / "LICENSE")
+        return
+    vendor.mkdir(parents=True, exist_ok=True)
+    if (lumine / "LICENSE").is_file():
+        shutil.copy2(lumine / "LICENSE", vendor / "LICENSE")
     server = vendor / "server"
-    shutil.copytree(
-        lumine / "server",
-        server,
-        ignore=shutil.ignore_patterns(
-            ".venv", ".install-cache", "__pycache__", "*.pyc", "tests", "docs", "*.so", "*.safetensors"
-        ),
-    )
-    for script in server.rglob("*.sh"):
-        source = script.read_bytes()
-        if b"\r\n" in source:
-            script.write_bytes(source.replace(b"\r\n", b"\n"))
+    if (lumine / "server").is_dir():
+        shutil.copytree(
+            lumine / "server",
+            server,
+            ignore=shutil.ignore_patterns(
+                ".venv", ".install-cache", "__pycache__", "*.pyc", "tests", "docs", "*.so", "*.safetensors"
+            ),
+        )
+        for script in server.rglob("*.sh"):
+            source = script.read_bytes()
+            if b"\r\n" in source:
+                script.write_bytes(source.replace(b"\r\n", b"\n"))
 
 
 def stage_resources(args: argparse.Namespace) -> Path:
@@ -212,7 +217,6 @@ def check_session(resources: Path) -> None:
         environment = {
             **os.environ,
             "LUMINE_STUDIO_DATA": data,
-            "LUMINE_CLIENT_ROOT": str(resources / "vendor" / "Lumine2" / "client"),
             "PYTHONUTF8": "1",
         }
         completed = subprocess.run(

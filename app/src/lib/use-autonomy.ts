@@ -7,7 +7,6 @@ export function useAutonomySwitch(): { change: (mode: Autonomy) => Promise<void>
   const notify = useNotify();
   const autonomy = useStudioState((state) => state.autonomy);
   const owner = useStudioState((state) => state.owner);
-  const allowExternal = useStudioState((state) => state.allow_external ?? false);
   const [changing, setChanging] = useState<Autonomy | null>(null);
 
   const change = async (mode: Autonomy) => {
@@ -17,7 +16,7 @@ export function useAutonomySwitch(): { change: (mode: Autonomy) => Promise<void>
     if (mode === autonomy && !(mode === 'delegate' && owner !== 'agent')) return;
     setChanging(mode);
     try {
-      await client.rpc('set_autonomy', { mode, allow_external: allowExternal }, { timeoutMs: 45_000 });
+      await client.rpc('set_autonomy', { mode }, { timeoutMs: 45_000 });
     } catch (error) {
       notify(error instanceof Error ? error.message : '切换自主权失败', 'error');
     } finally {

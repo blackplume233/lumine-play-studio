@@ -34,7 +34,7 @@ function prettyJson(value: unknown): string {
   }
 }
 
-export function LogsPane() {
+export function LogsPane({ onClose }: { onClose: () => void }) {
   const client = useControlClient();
   const notify = useNotify();
   const connection = useConnection();
@@ -124,13 +124,15 @@ export function LogsPane() {
   };
 
   return (
-    <section id="pane-logs" className="pane" aria-label="运行日志">
+    <section id="pane-logs" className="pane logs-drawer panel-card" aria-labelledby="logs-title" onKeyDown={(event) => {
+      if (event.key === 'Escape') onClose();
+    }}>
       <div className="pane-head">
-        <div>
-          <h2>运行日志</h2>
-          <p className="muted">脱敏持久化到本机日志文件 · 支持按级别、模块与关键词检索</p>
+        <h2 id="logs-title">运行日志</h2>
+        <div className="btn-row">
+          <span className="pill-tag grey">{total} 条</span>
+          <button type="button" className="btn-xs" onClick={onClose}>关闭日志</button>
         </div>
-        <span className="pill-tag blue">{total} 条</span>
       </div>
 
       <div className="pane-body stack">
@@ -186,7 +188,7 @@ export function LogsPane() {
                 type="search"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
-                placeholder="筛选关键词（例如：model_health / tunnel / planner / 失败）…"
+                placeholder="筛选关键词…"
                 aria-label="筛选日志关键词"
               />
               <button
@@ -218,13 +220,12 @@ export function LogsPane() {
         <article className="box">
           <div className="box-pad">
             <div className="box-head">
-              <h3>事件记录（最新在上）</h3>
-              <span className="muted" style={{ fontSize: 11 }}>已自动脱敏 API Key / Bearer Token</span>
+              <h3 title="最新在上">事件记录</h3>
             </div>
 
             {orderedEntries.length === 0 ? (
               <div className="empty-hint" style={{ padding: '18px 8px' }}>
-                {connected ? '当前筛选条件下没有日志记录。' : '控制内核离线，连接后将自动加载 studio.log。'}
+                {connected ? '没有匹配的日志' : '控制内核离线'}
               </div>
             ) : (
               <div className="log-list" role="log" aria-live="polite">

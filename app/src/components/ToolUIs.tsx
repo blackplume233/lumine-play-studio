@@ -148,7 +148,7 @@ function ExecuteCard(props: AnyProps) {
           {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
         </div>
       </ToolShell>
-      {pending ? <ApprovalGate approval={approval!} /> : null}
+      {pending ? <ApprovalGate key={approval.id} approval={approval} /> : null}
       {!pending && props.status?.type === 'requires-action' && !approval ? (
         <div className="notice warn" style={{ marginTop: 6 }}>
           <Icon name="clock" size={14} /> 等待可信工作台处理这次审批。

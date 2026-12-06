@@ -6,10 +6,9 @@ import { Icon } from '../lib/icons';
 
 interface ApprovalGateProps {
   approval: Approval;
-  compact?: boolean;
 }
 
-export function ApprovalGate({ approval, compact = false }: ApprovalGateProps) {
+export function ApprovalGate({ approval }: ApprovalGateProps) {
   const client = useControlClient();
   const notify = useNotify();
   const [busy, setBusy] = useState<'approve' | 'deny' | null>(null);
@@ -52,21 +51,16 @@ export function ApprovalGate({ approval, compact = false }: ApprovalGateProps) {
       <div className="approval-head">
         <span className="approval-title">
           <Icon name="shield" size={14} />
-          审批门禁 · 申请键鼠执行权
+          执行审批
         </span>
         <span className={`pill-tag ${resolved === 'approved' ? 'green' : resolved === 'declined' ? 'grey' : 'amber'}`}>
           {resolved === 'approved' ? '✓ 已授权' : resolved === 'declined' ? '已拒绝' : busy ? '提交中…' : '待确认'}
         </span>
       </div>
-      {!compact ? (
-        <p className="agent-text" style={{ fontSize: 12, color: 'var(--ink-2)' }}>
-          进场后 Pi 将调用 <span className="mono">execute_subgoal</span> 交由 Lumine 2 执行下面这一项短时目标。授权仅限本次请求，执行完成或出现失焦、停止、<kbd className="kbd">Ctrl+F12</kbd> 时立即释放键鼠。
-        </p>
-      ) : null}
       <div className="scope-row">
-        <span className="scope-tag">前台 SendInput (30 Hz)</span>
-        <span className="scope-tag">单次上限 15s</span>
-        <span className="scope-tag">失焦 / Ctrl+F12 释放</span>
+        <span className="scope-tag">前台键鼠</span>
+        <span className="scope-tag">仅本次请求</span>
+        <span className="scope-tag">Ctrl+F12 接管</span>
       </div>
       <div className="notice info" style={{ fontSize: 12 }}>
         <Icon name="crosshair" size={14} />
@@ -82,7 +76,7 @@ export function ApprovalGate({ approval, compact = false }: ApprovalGateProps) {
             onClick={() => void decide(true)}
             data-testid="approval-approve"
           >
-            {busy === 'approve' ? '提交中…' : '已进场 · 授权执行'}
+            {busy === 'approve' ? '提交中…' : '授权执行'}
           </button>
           <button
             type="button"
@@ -94,11 +88,7 @@ export function ApprovalGate({ approval, compact = false }: ApprovalGateProps) {
             {busy === 'deny' ? '提交中…' : '仅给建议'}
           </button>
         </div>
-      ) : (
-        <p className="muted" style={{ fontSize: 11.5 }}>
-          {resolved === 'approved' ? '已放行本次执行，等待 Lumine 2 回报动作切片。' : '本次执行已取消，键鼠保持释放。'}
-        </p>
-      )}
+      ) : null}
     </section>
   );
 }

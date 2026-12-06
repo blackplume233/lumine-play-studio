@@ -56,7 +56,7 @@ export function MissionStepper() {
       {labels.map((label, index) => (
         <div key={label} className="step-node" data-status={values[index]}>
           <div className="step-bar" />
-          <span className="step-label">{index + 1}. {label}</span>
+          <span className="step-label">{label}</span>
         </div>
       ))}
     </div>

@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react';
-import { useAui } from '@assistant-ui/react';
+import { useState } from 'react';
+import { useAui, useAuiState } from '@assistant-ui/react';
 import { useControlClient, useNotify, useStudioState } from '../lib/use-control';
 import type { LayoutMode, TimelineItem } from '../lib/types';
-import { agentStatusLabel, autonomyLabel } from '../lib/normalize';
 import { Icon } from '../lib/icons';
 import { MissionStepper } from './MissionStepper';
 import { LiveStream } from './LiveStream';
@@ -15,119 +14,79 @@ interface MissionPanelProps {
   onDraft: (text: string) => void;
   onEvidence: (item: TimelineItem) => void;
   onFocusChange: (active: boolean) => void;
-  onOpenLibrary: () => void;
 }
 
-export function MissionPanel({ layout, draft, onDraft, onEvidence, onFocusChange, onOpenLibrary }: MissionPanelProps) {
+export function MissionPanel({ layout, draft, onDraft, onEvidence, onFocusChange }: MissionPanelProps) {
   const client = useControlClient();
   const notify = useNotify();
   const aui = useAui();
-  const target = useStudioState((state) => state.target);
-  const session = useStudioState((state) => state.session_id);
-  const preset = useStudioState((state) => state.preset);
   const approval = useStudioState((state) => state.approval);
   const agent = useStudioState((state) => state.agent);
-  const autonomy = useStudioState((state) => state.autonomy);
-  const owner = useStudioState((state) => state.owner);
-  const [streamOpen, setStreamOpen] = useState(true);
-  const [stepperOpen, setStepperOpen] = useState(true);
-
-  useEffect(() => {
-    if (layout === 'overlay') setStreamOpen(true);
-  }, [layout]);
-
-  const running = agent.status === 'running' || owner === 'agent';
-  const statusClass =
-    agent.status === 'error'
-      ? 'pill-tag red'
-      : approval
-        ? 'pill-tag amber'
-        : running
-          ? 'pill-tag blue'
-          : agent.status === 'completed'
-            ? 'pill-tag green'
-            : 'pill-tag grey';
-  const statusText = approval ? '等待审批' : agentStatusLabel(agent.status);
+  const localRunning = useAuiState((state) => state.thread.isRunning);
+  const [streamPreference, setStreamPreference] = useState(() => {
+    try {
+      const saved = localStorage.getItem(`lumine.streamOpen.${layout}`);
+      return saved === null ? layout === 'overlay' : saved === 'true';
+    } catch {
+      return layout === 'overlay';
+    }
+  });
+  const [stopping, setStopping] = useState(false);
+  const running = localRunning || agent.status === 'running' || Boolean(approval);
+  const canShowProgress = running || agent.status === 'error';
+  const showHeader = canShowProgress || Boolean(agent.error);
+  const toggleStream = () => {
+    const next = !streamPreference;
+    setStreamPreference(next);
+    try {
+      localStorage.setItem(`lumine.streamOpen.${layout}`, String(next));
+    } catch {
+      /* Preference still applies to the current view. */
+    }
+  };
 
   const stopGoal = async () => {
+    setStopping(true);
     try {
-      aui.thread.cancelRun();
-      if (agent.run_id) await client.rpc('abort_goal', { run_id: agent.run_id }, { timeoutMs: 15_000 });
-      notify('已请求中止当前 Pi 目标并释放执行。', 'success');
+      if (agent.status === 'running' || approval) {
+        await client.rpc('abort_goal', { run_id: agent.run_id ?? approval?.run_id }, { timeoutMs: 15_000 });
+      } else {
+        aui.thread.cancelRun();
+      }
+      notify('已中止目标', 'success');
     } catch (error) {
       notify(error instanceof Error ? error.message : '中止 Pi 目标失败', 'error');
+    } finally {
+      setStopping(false);
     }
   };
 
   return (
-    <section className="pane" aria-label="Pi 任务协同面板">
-      <header className="mission-header">
-        <div className="mission-top">
-          <div className="mission-id">
-            <span className="pi-orb" aria-hidden="true">π</span>
-            <div className="mission-text">
-              <h2>{target ? (agent.goal || '等待目标') : '未绑定游戏窗口'}</h2>
-              <div className="mission-meta">
-                <span>Pi 规划器</span>
-                <span className={statusClass}>{statusText}</span>
-                {session ? <span className="mono">#{session.slice(0, 8)}</span> : null}
-                {preset ? (
-                  <span className="mono" title={`${preset.extension_id}/${preset.profile_id}`}>
-                    {preset.extension_id}/{preset.profile_id}
-                  </span>
-                ) : target ? (
-                  <span>未选择预设</span>
-                ) : null}
-              </div>
+    <section className="pane" aria-label="任务对话">
+      {showHeader ? (
+        <header className="mission-header">
+          {running && agent.goal ? <div className="mission-goal" title={agent.goal}>{agent.goal}</div> : null}
+          {canShowProgress ? <MissionStepper /> : null}
+          {agent.error ? (
+            <div className="notice error" role="alert" style={{ marginTop: canShowProgress ? 8 : 0 }}>
+              <Icon name="alert" size={14} />
+              <span>{agent.error}</span>
             </div>
-          </div>
-          <div className="mission-actions">
-            {running ? (
-              <button type="button" className="btn-xs danger" onClick={() => void stopGoal()} title="中止 Pi 目标并释放执行">
-                <Icon name="stop" size={12} /> 中止
-              </button>
-            ) : null}
-            {!session && target ? (
-              <button type="button" className="btn-xs" onClick={onOpenLibrary} title="选择预设并附加窗口">
-                附加
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="btn-xs"
-              aria-pressed={streamOpen}
-              onClick={() => setStreamOpen((open) => !open)}
-              title="展开或收起来自 Lumine 2 的实时输出流"
-            >
-              输出流
-            </button>
-            <button
-              type="button"
-              className="btn-xs"
-              aria-expanded={stepperOpen}
-              onClick={() => setStepperOpen((open) => !open)}
-              title="显示或收起任务工作流步骤"
-            >
-              进度 {stepperOpen ? '▴' : '▾'}
-            </button>
-          </div>
-        </div>
-        {stepperOpen ? <MissionStepper /> : null}
-        <div className="mission-meta" style={{ marginTop: 7 }}>
-          <span>自主权：{autonomyLabel(autonomy)}</span>
-          <span>· {owner === 'agent' ? '30Hz 执行' : '零键鼠发送'}</span>
-          {approval ? <span>· 审批门禁待处理</span> : null}
-        </div>
-        {agent.error ? (
-          <div className="notice error" role="alert" style={{ marginTop: 8 }}>
-            <Icon name="alert" size={14} />
-            <span>{agent.error}</span>
-          </div>
-        ) : null}
-      </header>
-      {streamOpen ? <LiveStream onEvidence={onEvidence} /> : null}
+          ) : null}
+        </header>
+      ) : null}
+      {streamPreference ? <LiveStream onEvidence={onEvidence} /> : null}
       <AgentThread approval={approval} />
-      <Composer draft={draft} onDraft={onDraft} onFocusChange={onFocusChange} />
+      <Composer
+        draft={draft}
+        onDraft={onDraft}
+        onFocusChange={onFocusChange}
+        running={running}
+        stopping={stopping}
+        onStop={() => void stopGoal()}
+        streamOpen={streamPreference}
+        onToggleStream={toggleStream}
+      />
     </section>
   );
 }

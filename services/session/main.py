@@ -7,11 +7,13 @@ Third-party integrations:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import base64
 import ctypes
 from ctypes import wintypes
 import io
 import ipaddress
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -25,14 +27,56 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from PIL import Image, ImageDraw, ImageGrab
+from PIL import Image, ImageGrab
 import psutil
 import win32gui
 import win32process
+import win32ui
 
+from action_protocol import parse_output
+from game_context import RuntimeGameContext, StaticGameContext
+from input_arbiter import InputArbiter
+from input_driver import SendInputDriver, enable_dpi_awareness
+from local_events import LocalEventDetector, center_signature
+from motor_runner import MotorRunner
+from native_win import NativeWinClient
+from semantic_actions import SemanticActionExecutor
 from profiles import Library
 from model_assets import inspect_assets
 from model_runtime import ModelRuntime, SshTunnel
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class InferenceStopped(Exception):
+    def __init__(self, reason, message=None):
+        super().__init__(message or reason)
+        self.reason = reason
+        self.message = message
+
+
+class GameOperationError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+SEMANTIC_OPS = {"ui_click", "ui_type_text", "ui_tap_key", "ui_scroll"}
+MOTOR_OPS = {"start_motor", "update_goal", "pause_motor", "stop_motor"}
+
+
+def bounded_option(command, field, default, low, high, *, integer=False):
+    value = command.get(field, default)
+    if type(value) not in ((int,) if integer else (int, float)) or not low <= value <= high:
+        raise ValueError(f"{field} 必须在 {low} 到 {high} 之间")
+    return value
+
+
+def chat_prefix(endpoint):
+    return "" if urllib.parse.urlsplit(endpoint).path.endswith("/v1") else "/v1"
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("LUMINE_STUDIO_DATA", Path(os.environ["LOCALAPPDATA"]) / "LuminePlayStudio"))
@@ -40,11 +84,12 @@ _DEFAULT_CLIENT = ROOT / "vendor" / "Lumine2" / "client"
 if not _DEFAULT_CLIENT.is_dir() and (ROOT.parent / "Lumine2" / "client").is_dir():
     _DEFAULT_CLIENT = ROOT.parent / "Lumine2" / "client"
 CLIENT = Path(os.environ.get("LUMINE_CLIENT_ROOT", _DEFAULT_CLIENT))
-DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+REMOTE = urllib.request.build_opener(NoRedirect())
 EMIT_LOCK = threading.Lock()
 FRAME_INTERVAL = 0.2
 SEGMENT_FRAMES = 150
-GRANT_ARM_SECONDS = 10
+GRANT_ARM_SECONDS = 30
 GRANT_MAX_MS = 3_600_000
 CONTROLLED = (os.environ.get("LUMINE_SESSION_MODE", "").casefold() == "controlled"
               or os.environ.get("LUMINE_CONTROLLED", "").casefold() in {"1", "true", "yes", "on"})
@@ -145,10 +190,168 @@ def ffmpeg_command():
     return str(bundled) if bundled.is_file() else "ffmpeg"
 
 
+
+def crop_client_frame(frame, client, window_bounds):
+    left, top, right, bottom = client
+    for x0, y0, x1, y1 in window_bounds:
+        if (frame.size == (x1 - x0, y1 - y0)
+                and x0 <= left < right <= x1 and y0 <= top < bottom <= y1):
+            return frame.crop((left - x0, top - y0, right - x0, bottom - y0))
+    return None
+
+
+def print_window(hwnd):
+    """Fallback DWM window capture using PrintWindow(PW_RENDERFULLCONTENT=2)."""
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    width, height = right - left, bottom - top
+    if width <= 0 or height <= 0:
+        return None
+    hwnd_dc = win32gui.GetWindowDC(hwnd)
+    if not hwnd_dc:
+        return None
+    mfc_dc = save_dc = bmp = None
+    try:
+        mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+        save_dc = mfc_dc.CreateCompatibleDC()
+        bmp = win32ui.CreateBitmap()
+        bmp.CreateCompatibleBitmap(mfc_dc, width, height)
+        save_dc.SelectObject(bmp)
+        if not ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2):
+            return None
+        info = bmp.GetInfo()
+        raw = bmp.GetBitmapBits(True)
+        image = Image.frombuffer("RGB", (info["bmWidth"], info["bmHeight"]), raw, "raw", "BGRX", 0, 1)
+        return image if image.getbbox() is not None else None
+    except (OSError, win32gui.error, win32ui.error, ValueError):
+        return None
+    finally:
+        if bmp is not None:
+            try:
+                win32gui.DeleteObject(bmp.GetHandle())
+            except win32gui.error:
+                pass
+        if save_dc is not None:
+            try:
+                save_dc.DeleteDC()
+            except win32ui.error:
+                pass
+        if mfc_dc is not None:
+            try:
+                mfc_dc.DeleteDC()
+            except win32ui.error:
+                pass
+        try:
+            win32gui.ReleaseDC(hwnd, hwnd_dc)
+        except win32gui.error:
+            pass
+
+
+class WindowCaptureStream:
+    """Capture live DX11/DX12/Vulkan window frames via Windows Graphics Capture."""
+
+    def __init__(self, hwnd):
+        self.hwnd = hwnd
+        self._lock = threading.Lock()
+        self._buffer = None
+        self._captured_at = 0.0
+        self._control = None
+        self._closed = False
+        self._start()
+
+    def _start(self):
+        from windows_capture import WindowsCapture
+        for draw_border in (False, None):
+            try:
+                capture = WindowsCapture(cursor_capture=False, draw_border=draw_border, window_hwnd=self.hwnd)
+                break
+            except Exception:
+                if draw_border is None:
+                    raise
+
+        @capture.event
+        def on_frame_arrived(frame, control):
+            buf = frame.frame_buffer
+            if buf is None or getattr(buf, "ndim", 0) != 3 or buf.shape[0] <= 0 or buf.shape[1] <= 0 or buf.shape[2] < 3:
+                return
+            snapshot = buf.copy()
+            now = time.monotonic()
+            with self._lock:
+                if self._closed:
+                    control.stop()
+                    return
+                self._buffer = snapshot
+                self._captured_at = now
+
+        @capture.event
+        def on_closed():
+            with self._lock:
+                self._closed = True
+
+        self._control = capture.start_free_threaded()
+
+    def is_closed(self):
+        with self._lock:
+            return self._closed
+
+    def latest_image(self, max_age=None):
+        with self._lock:
+            if self._closed or self._buffer is None:
+                return None
+            if max_age is not None and time.monotonic() - self._captured_at > max_age:
+                return None
+            buf = self._buffer
+        if buf.ndim == 3 and buf.shape[2] >= 3:
+            rgb = buf[:, :, [2, 1, 0]]
+            return Image.fromarray(rgb, mode="RGB")
+        return None
+
+    def stop(self):
+        with self._lock:
+            self._closed = True
+            control = self._control
+            self._control = None
+        if control is not None:
+            try:
+                control.stop()
+            except Exception:
+                pass
+
+
+class NativeCaptureStream:
+    """Capture live window frames via native Rust lumine-win.exe (WGC + fallbacks)."""
+
+    def __init__(self, client: NativeWinClient, hwnd: int):
+        self.client = client
+        self.hwnd = hwnd
+        self._closed = False
+        self.client.attach(hwnd)
+
+    def is_closed(self):
+        return self._closed
+
+    def capture_jpeg(self, client_bbox):
+        return None if self._closed else self.client.capture_jpeg(self.hwnd, client_bbox=client_bbox)
+
+    def stop(self):
+        self._closed = True
+        self.client.detach()
+
+
 class Studio:
-    def __init__(self):
+    def __init__(self, input_backends=None):
         self.library = Library(ROOT / "extensions", DATA / "extensions")
         self.lock = threading.RLock()
+        self.native_win = NativeWinClient(ROOT)
+        self.input_backends = {"sendinput": SendInputDriver, **(input_backends or {})}
+        self.driver = self.input_backends["sendinput"]()
+        self.arbiter = InputArbiter(lambda: self.driver.release_all())
+        self.motor = MotorRunner(self.lock)
+        self.game = RuntimeGameContext()
+        self.detector = LocalEventDetector()
+        self.last_motion = 0.0
+        self.semantic_frame = threading.Condition(self.lock)
+        self.static_game = StaticGameContext.parse(None)
+        self.events = queue.SimpleQueue()
         self.target = None
         self.profile = None
         self.directory = None
@@ -157,16 +360,20 @@ class Studio:
         self.generation = 0
         self.epoch = 0
         self.execution = None
-        self.held = set()
         self.inflight = False
         self.model_generation = None
         self.grant_until = 0
         self.grant_expires = 0
         self.grant = None
+        self.suspended_grant = None
         self.closed = threading.Event()
         self.endpoint = "http://127.0.0.1:8000"
         self.endpoint_kind = "loopback"
         self.api_token = ""
+        self.api_protocol = "lumine_sash"
+        self.api_model = ""
+        self.thinking_mode = "adaptive"
+        self.resolved_api_model = None
         self.latest = None
         self.duration = 0
         self.frame_count = 0
@@ -180,23 +387,37 @@ class Studio:
         self.sash_signature = None
         self.runtime = ModelRuntime(DATA / "model-jobs", CLIENT.parent)
         self.tunnel = SshTunnel(DATA / "model-jobs")
+        self.event_writer = threading.Thread(target=self.event_loop, daemon=True)
+        self.event_writer.start()
         threading.Thread(target=self.monitor, daemon=True).start()
         threading.Thread(target=self.sash_loop, daemon=True).start()
 
     def elapsed(self):
         return round(time.monotonic() - self.origin, 4) if self.origin else 0
 
+    @property
+    def held(self):
+        return self.driver.held
+
     def event(self, kind, **data):
         item = {"type": kind, "elapsed": self.elapsed()}
         if self.directory:
             item["session_id"] = self.directory.name
         item.update(data)
-        if self.directory:
-            try:
-                jsonl(self.directory / "events.jsonl", item)
-            except OSError as error:
-                emit(type="error", error=f"事件记录写入失败：{error}")
-        emit(**item)
+        self.events.put((self.directory, item))
+
+    def event_loop(self):
+        while True:
+            work = self.events.get()
+            if work is None:
+                return
+            directory, item = work
+            if directory:
+                try:
+                    jsonl(directory / "events.jsonl", item)
+                except OSError as error:
+                    emit(type="error", error=f"事件记录写入失败：{error}")
+            emit(**item)
 
     def live(self, kind, **data):
         item = {"type": kind, "elapsed": self.elapsed()}
@@ -212,47 +433,23 @@ class Studio:
         hwnd = target["hwnd"]
         try:
             return (win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)
-                    and win32gui.GetForegroundWindow() == hwnd and not win32gui.IsIconic(hwnd)
+                    and not win32gui.IsIconic(hwnd) and self.driver.input_ready(hwnd)
                     and win32process.GetWindowThreadProcessId(hwnd)[1] == target["pid"]
                     and psutil.Process(target["pid"]).create_time() == target["started"])
-        except (psutil.Error, OSError):
+        except (psutil.Error, OSError, win32gui.error):
             return False
 
     def send_state(self, desired):
-        from lumine2_client.env import windows_input
-        def apply(key, value):
-            if key in windows_input.MOUSE_BUTTON_FLAGS:
-                return windows_input.set_mouse_button(key, value)
-            mouse = {"LMB": "left", "RMB": "right", "MMB": "middle"}.get(key)
-            if mouse:
-                return windows_input.set_mouse_button(mouse, value)
-            return windows_input.set_key(key, value)
-        accepted = 0
-        changes = 0
-        failed = []
-        for key in sorted(self.held - desired):
-            changes += 1
-            if apply(key, False):
-                self.held.remove(key)
-                accepted += 1
-            else:
-                failed.append(key)
-        for key in sorted(desired - self.held):
-            changes += 1
-            if apply(key, True):
-                self.held.add(key)
-                accepted += 1
-            else:
-                failed.append(key)
-        return {"ok": not failed, "sent": accepted > 0, "accepted": accepted,
-                "changes": changes, "failed": failed}
+        return self.driver.send_state(desired, self.foreground)
 
-    def revoke(self, why, *, expired=False, consumed=False, emit_handoff=True):
+    def revoke(self, why, *, expired=False, consumed=False, focus_lost=False, emit_handoff=True):
         with self.lock:
             was_granted = self.granted
             execution_id = self.execution
-            grant = self.grant
+            grant = self.grant or self.suspended_grant
             grant_id = grant["id"] if grant else None
+            suspended = focus_lost and grant is not None and grant["mode"] == "delegate"
+            self.suspended_grant = ({**grant, "expires_at": self.grant_expires} if suspended else None)
             self.granted = False
             self.grant_until = 0
             self.grant_expires = 0
@@ -260,49 +457,57 @@ class Studio:
             self.epoch += 1
             self.execution = None
             self.grant = None
-            released = self.send_state(set())["ok"]
-        if grant:
-            self.event("grant",
-                       state="consumed" if consumed else ("expired" if expired else "revoked"),
-                       grant_id=grant_id, mode=grant.get("mode"), session_id=grant.get("session_id"),
-                       expired=expired, consumed=consumed, reason=why)
+            self.semantic_frame.notify_all()
+            motor_id = self.motor.identifier
+            self.motor.stop(why)
+            released = self.arbiter.revoke()
+            if motor_id:
+                self.event("motor", motor_id=motor_id, **self.motor.snapshot())
+            if focus_lost:
+                self.game.interaction_mode = "unknown"
+                self.game.cursor_state = {"visible": False, "pos_fraction": None}
+                self.detector = LocalEventDetector()
+                self.world_event("world_epoch_changed", "focus_lost")
+            if grant:
+                state = ("suspended" if suspended else "consumed" if consumed
+                         else "expired" if expired else "revoked")
+                self.event("grant", state=state, grant_id=grant_id, mode=grant["mode"],
+                           session_id=grant["session_id"], expired=expired, consumed=consumed, reason=why)
         if emit_handoff and (was_granted or not released):
             self.event("handoff", granted=False, reason=why, released=released,
                        grant_id=grant_id, mode=grant.get("mode") if grant else None,
                        expired=expired, consumed=consumed)
         if was_granted or grant or execution_id:
-            self.live("telemetry", state="idle", request_id=execution_id, keys=[], held=[],
-                      dx=0, dy=0, wheel=0, accepted=False, input_sent=False, sash=self.sash_snapshot())
+            self.event("telemetry", state="idle", request_id=execution_id, keys=[], held=[],
+                       dx=0, dy=0, wheel=0, accepted=False, input_sent=False, sash=self.sash_snapshot())
         return released
 
     def monitor(self):
-        user = ctypes.windll.user32
         was_pressed = False
         while not self.closed.wait(0.02):
             with self.lock:
-                pressed = bool(user.GetAsyncKeyState(0x11) & user.GetAsyncKeyState(0x7B) & 0x8000)
-                if pressed and not was_pressed and (self.granted or self.grant):
+                pressed = self.driver.physical_hotkey_pressed(0x11, 0x7B)
+                if pressed and not was_pressed and (self.grant or self.suspended_grant):
                     self.revoke("玩家按 Ctrl+F12 接管")
-                elif self.granted and not self.foreground():
-                    self.revoke("游戏窗口失去前台焦点")
                 elif self.granted and self.grant_expires and time.monotonic() >= self.grant_expires:
                     self.revoke("授权已过期（时限已到）", expired=True)
+                elif self.granted and not self.foreground():
+                    self.revoke("游戏窗口失去前台焦点", focus_lost=True)
+                elif (self.suspended_grant and self.suspended_grant["expires_at"]
+                      and time.monotonic() >= self.suspended_grant["expires_at"]):
+                    self.revoke("授权已过期（时限已到）", expired=True)
                 elif self.grant and self.grant.get("state") == "pending":
-                    if time.monotonic() >= self.grant_until:
-                        grant = self.grant
-                        self.grant = None
-                        self.grant_until = 0
-                        self.event("grant", state="expired", grant_id=grant["id"],
-                                   mode=grant.get("mode"), session_id=grant.get("session_id"),
-                                   expired=True, consumed=False, reason="授权等待时间已到")
+                    if time.monotonic() >= self.grant_until or (
+                            self.grant_expires and time.monotonic() >= self.grant_expires):
+                        self.revoke("授权等待时间已到", expired=True)
                     elif not self.held and self.foreground():
                         grant = self.grant
                         now = time.monotonic()
                         self.granted = True
                         grant["state"] = "active"
                         grant["activated_at"] = self.elapsed()
-                        self.grant_expires = (now + grant["duration_ms"] / 1000
-                                              if grant.get("duration_ms") else 0)
+                        if not self.grant_expires and grant.get("duration_ms"):
+                            self.grant_expires = now + grant["duration_ms"] / 1000
                         self.event("grant", state="active", grant_id=grant["id"],
                                    mode=grant.get("mode"), session_id=grant.get("session_id"),
                                    duration_ms=grant.get("duration_ms"), expired=False, consumed=False)
@@ -310,19 +515,19 @@ class Studio:
                                    grant_id=grant["id"], mode=grant.get("mode"),
                                    duration_ms=grant.get("duration_ms"))
                 elif self.held and not self.granted:
-                    self.send_state(set())
+                    self.driver.release_all()
                 was_pressed = pressed
 
     def sash_snapshot(self):
         return dict(self.sash) if self.sash else None
 
-    def refresh_sash(self, endpoint):
+    def refresh_sash(self, connection):
         try:
-            health = self.api("/health", timeout=2)
+            health = self.api("/health", timeout=2, connection=connection)
         except Exception:
             health = None
         with self.lock:
-            if endpoint != self.endpoint:
+            if connection != self.connection() or self.api_protocol != "lumine_sash":
                 return
             snapshot = self.normalise_sash(health) if self.target else None
             signature = tuple(snapshot.get(key) for key in SASH_KEYS) if snapshot else None
@@ -360,54 +565,72 @@ class Studio:
     def sash_loop(self):
         while not self.closed.wait(1.5):
             with self.lock:
-                endpoint = self.endpoint
-                active = self.target is not None
-            if not active:
-                continue
-            self.refresh_sash(endpoint)
+                connection = self.connection()
+                active = self.target is not None and self.api_protocol == "lumine_sash"
+            if active:
+                self.refresh_sash(connection)
 
-    def api(self, path, payload=None, timeout=75):
+    def connection(self):
+        with self.lock:
+            return self.endpoint, self.endpoint_kind, self.api_token
+
+    def api(self, path, payload=None, timeout=75, *, connection=None):
+        endpoint, kind, token = connection if connection is not None else self.connection()
         headers = {"Content-Type": "application/json"}
-        if self.api_token:
-            headers["Authorization"] = f"Bearer {self.api_token}"
-        request = urllib.request.Request(
-            self.endpoint + path,
-            data=None if payload is None else json.dumps(payload).encode(),
-            headers=headers,
-        )
-        opener = DIRECT if self.endpoint_kind in {"loopback", "lan"} else urllib.request.build_opener()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(endpoint + path,
+                                         data=None if payload is None else json.dumps(payload).encode(),
+                                         headers=headers)
+        opener = DIRECT if kind in {"loopback", "lan"} else REMOTE
         with opener.open(request, timeout=timeout) as response:
             return json.load(response)
 
-    def apply_endpoint(self, raw_endpoint, api_token=None):
-        next_endpoint, next_kind = validate_endpoint(raw_endpoint)
+    def apply_endpoint(self, record):
         with self.lock:
-            changed = next_endpoint != self.endpoint or (api_token is not None and api_token != self.api_token)
+            endpoint, kind = validate_endpoint(record.get("endpoint", self.endpoint))
+            token = record.get("api_token")
+            if token is None:
+                token = self.api_token if endpoint == self.endpoint else ""
+            protocol = record.get("protocol", self.api_protocol)
+            model = record.get("model", self.api_model)
+            thinking = record.get("thinking_mode", self.thinking_mode)
+            if protocol not in ("lumine_sash", "openai_compat") or thinking not in ("adaptive", "instant"):
+                raise ValueError("推理 API 协议或思考模式无效")
+            changed = (endpoint, token, protocol, model) != (self.endpoint, self.api_token, self.api_protocol, self.api_model)
             if changed:
-                if self.inflight:
-                    raise ValueError("请等待在途推理完成")
-                if next_endpoint != self.endpoint:
-                    self.revoke("更换模型服务")
-                    self.model_generation = None
-                    self.sash = None
-                    self.sash_signature = None
-                self.endpoint = next_endpoint
-                self.endpoint_kind = next_kind
-                if api_token is not None:
-                    self.api_token = str(api_token)
-        return next_endpoint, next_kind
+                self.revoke("更换模型服务")
+                self.model_generation = None
+                self.sash = None
+                self.sash_signature = None
+                self.resolved_api_model = None
+                self.endpoint, self.endpoint_kind, self.api_token = endpoint, kind, token
+                self.api_protocol, self.api_model = protocol, model
+            self.thinking_mode = thinking
+        return {"endpoint": endpoint, "endpoint_kind": kind, "protocol": protocol, "thinking_mode": thinking}
 
     def attach(self, extension, profile, hwnd):
         target = next((item for item in windows(profile) if item["hwnd"] == hwnd), None)
         if not target:
             raise ValueError("窗口不再匹配当前预设")
-        self.revoke("切换会话")
+        static_game = StaticGameContext.parse(profile.get("game_context"))
+        factory = self.input_backends.get(static_game.snapshot()["input_backend"])
+        if factory is None:
+            raise ValueError("当前工作台未注册所选输入后端")
+        driver = factory()
+        if not self.revoke("切换会话"):
+            raise ValueError("系统没有释放全部输入，不能切换会话")
         self.stop_recording()
         target = {**target, "extension_id": extension["extension_id"],
                   "profile_id": profile["profile_id"], "executable": profile["executable"]}
         with self.lock:
             self.target = target
             self.profile = profile
+            self.driver = driver
+            self.static_game = static_game
+            self.game = RuntimeGameContext(world_epoch=self.game.world_epoch)
+            self.detector = LocalEventDetector()
+            self.last_motion = 0.0
             self.origin = time.monotonic()
             self.directory = DATA / "sessions" / uuid.uuid4().hex
             self.directory.mkdir(parents=True)
@@ -444,28 +667,311 @@ class Studio:
             self.event("attached", title=target["title"], session_id=self.directory.name,
                        hwnd=target["hwnd"], pid=target["pid"],
                        extension_id=extension["extension_id"], profile_id=profile["profile_id"])
+            self.world_event("world_epoch_changed", "window_attached")
         return {"target": target, "session_id": self.directory.name,
                 "extension_id": extension["extension_id"], "profile_id": profile["profile_id"],
                 "manifest": manifest}
 
-    def capture(self, target):
+    def update_observation(self, metadata, frame_id):
+        geometry = metadata["geometry"]
+        previous_geometry = self.game.window_geometry
+        self.game.window_geometry = geometry
+        cursor = metadata["cursor"]
+        visible = None
+        if cursor:
+            visible = cursor["visible"]
+            fraction = None
+            if visible and cursor["position"] is not None:
+                x, y = cursor["position"]
+                left, top = geometry["client_screen_origin"]
+                width, height = geometry["client_size"]
+                x, y = x - left, y - top
+                if 0 <= x < width and 0 <= y < height:
+                    fraction = [x / width, y / height]
+            self.game.cursor_state = {"visible": visible, "pos_fraction": fraction}
+        events = self.detector.observe(metadata["signature"], visible,
+                                       self.motor.identifier is not None and not self.motor.pauses
+                                       and time.monotonic() - self.last_motion < 0.6)
+        if previous_geometry and geometry != previous_geometry:
+            self.world_event("world_epoch_changed", "window_geometry_changed", frame_id=frame_id)
+        if self.arbiter.semantic:
+            return
+        if visible is not None:
+            mode = self.game.interaction_mode
+            new_mode = mode if visible and mode in {"modal_dialogue", "text_input"} else (
+                "ui_cursor_free" if visible else "3d_camera")
+            if new_mode != mode:
+                self.game.interaction_mode = new_mode
+                name = "ui_mode_entered" if visible else "world_epoch_changed"
+                self.world_event(name, "interaction_mode_changed", frame_id=frame_id)
+        for event, reason in events:
+            self.world_event(event, reason, frame_id=frame_id)
+
+    def world_event(self, event, reason, **fields):
+        self.game.world_epoch += 1
+        self.event("game_event", event=event, reason=reason, world_epoch=self.game.world_epoch,
+                   interaction_mode=self.game.interaction_mode, motor=self.motor.snapshot(), **fields)
+
+    def game_context(self, record):
+        with self.lock:
+            self.check_game_session(record)
+            self.game.input_lease = self.arbiter.snapshot()
+            return {"session_id": self.directory.name, "static": self.static_game.snapshot(),
+                    "runtime": self.game.snapshot(), "capabilities": dict(self.driver.capabilities),
+                    "motor": self.motor.snapshot()}
+
+    def check_game_session(self, record):
+        if not self.directory or record.get("session_id", self.directory.name) != self.directory.name:
+            raise GameOperationError("stale_session", "当前会话与请求不符")
+
+    def check_game_grant(self, record, *, delegate=False):
+        self.check_game_session(record)
+        if (self.closed.is_set() or record.get("_epoch", self.epoch) != self.epoch
+                or not self.granted or not self.grant or record.get("grant_id") != self.grant["id"]
+                or (delegate and self.grant["mode"] != "delegate")
+                or (self.grant_expires and time.monotonic() >= self.grant_expires)
+                or not self.foreground()):
+            raise GameOperationError("input_not_authorized", "游戏必须在输入安全区内且玩家已授权")
+
+    def check_world_epoch(self, record):
+        expected = record.get("expected_epoch")
+        if expected is None and record["op"] != "update_goal":
+            return
+        if type(expected) is not int or expected < 0:
+            raise GameOperationError("invalid_argument", "expected_epoch 必须是非负整数")
+        if expected != self.game.world_epoch:
+            self.event("strategic_goal" if record["op"] in MOTOR_OPS else "semantic_ui",
+                       operation=record["op"], world_epoch=self.game.world_epoch,
+                       expected_epoch=expected, code="stale_world_epoch", input_sent=False)
+            raise GameOperationError("stale_world_epoch", "游戏状态已变化，请重新观察")
+
+    def check_motor_reference(self, record):
+        if "motor_id" in record and record["motor_id"] != self.motor.identifier:
+            raise GameOperationError("stale_motor", "连续执行已停止或切换")
+
+    def motor_operation(self, record):
+        operation = record["op"]
+        with self.lock:
+            self.check_game_grant(record, delegate=True)
+            self.check_world_epoch(record)
+            motor_id = self.motor.identifier
+            if operation != "start_motor" and (not motor_id or record.get("motor_id", motor_id) != motor_id):
+                raise GameOperationError("stale_motor", "连续执行已停止或切换")
+            if operation in {"start_motor", "update_goal"}:
+                goal = self.motor.goal(self.game.goal_register, record.get("instruction"), record.get("source", "user"))
+                if operation == "start_motor":
+                    thinking = record.get("thinking_mode", self.thinking_mode)
+                    if thinking not in {"adaptive", "instant"}:
+                        raise GameOperationError("invalid_argument", "thinking_mode 无效")
+                    motor_id = record.get("motor_id", record.get("id")) or uuid.uuid4().hex
+                    if self.inflight or not self.arbiter.begin_motor(motor_id):
+                        raise GameOperationError("busy", "另一个执行请求仍在处理")
+                    self.detector = LocalEventDetector()
+                    self.last_motion = 0.0
+                    self.motor.start(motor_id)
+                    self.execution = motor_id
+                    self.inflight = True
+                    threading.Thread(target=self.infer, args=(motor_id, self.generation, self.directory,
+                                     self.profile.copy(), goal["instruction"], False, self.grant["id"],
+                                     "delegate", self.sash_snapshot(), 0, 25, thinking, False),
+                                     kwargs={"continuous": True}, daemon=True).start()
+                    self.event("motor", motor_id=motor_id, **self.motor.snapshot())
+                    if self.game.interaction_mode in {"ui_cursor_free", "modal_dialogue", "text_input"}:
+                        self.world_event("ui_mode_entered", "motor_started_in_ui")
+                self.game.goal_register = goal
+                self.event("strategic_goal", operation=operation, world_epoch=self.game.world_epoch,
+                           request_id=motor_id, input_sent=False, **goal)
+            elif operation == "pause_motor":
+                paused, tactical = record.get("paused", True), record.get("tactical", False)
+                if type(paused) is not bool or type(tactical) is not bool:
+                    raise GameOperationError("invalid_argument", "暂停标志必须为布尔值")
+                self.motor.pause("tactical" if tactical else "manual", paused)
+                if not self.arbiter.park_motor(bool(self.motor.pauses)):
+                    self.revoke("系统没有释放全部输入")
+                    raise GameOperationError("input_rejected", "系统没有释放全部输入")
+                self.event("motor", motor_id=motor_id, **self.motor.snapshot())
+            else:
+                self.stop_motor(motor_id, record.get("reason") or "stop_motor")
+            return {"input_sent": False, "world_epoch": self.game.world_epoch,
+                    "goal_register": dict(self.game.goal_register), **self.motor.snapshot()}
+
+    def stop_motor(self, motor_id, reason):
+        if self.motor.identifier != motor_id:
+            return
+        self.motor.stop(reason)
+        self.execution = None
+        if not self.arbiter.end_motor(motor_id):
+            self.revoke("系统没有释放全部输入")
+        self.event("motor", motor_id=motor_id, **self.motor.snapshot())
+
+    def semantic_operation(self, record):
+        operation = record["op"]
+        with self.lock:
+            self.check_game_grant(record)
+            self.check_motor_reference(record)
+            self.check_world_epoch(record)
+            static, driver = self.static_game, self.driver
+            runtime = self.game.snapshot()
+            geometry = runtime["window_geometry"]
+            folder = self.directory
+        lease = None
+        grant = None
+        accepted_primitives = 0
+
+        def check_geometry():
+            if (not geometry or geometry != self.game.window_geometry
+                    or geometry != driver.get_client_geometry(self.target["hwnd"])):
+                raise GameOperationError("stale_world_epoch", "客户区已变化，请重新观察")
+
+        @contextmanager
+        def transaction():
+            nonlocal lease, grant
+            with self.lock:
+                self.check_game_grant(record)
+                self.check_motor_reference(record)
+                self.check_world_epoch(record)
+                check_geometry()
+                grant = self.grant
+                if grant["mode"] == "once" and grant.get("admitted"):
+                    raise GameOperationError("input_not_authorized", "一次性授权已使用")
+                try:
+                    lease = self.arbiter.begin_semantic()
+                except RuntimeError as error:
+                    self.revoke(str(error))
+                    raise GameOperationError("input_rejected", str(error)) from error
+                if not lease:
+                    raise GameOperationError("busy", "另一个 UI 动作仍在执行")
+                if grant["mode"] == "once":
+                    grant["admitted"] = True
+            yield lease
+            with self.lock:
+                self.check_game_grant(record)
+                self.check_motor_reference(record)
+                check_geometry()
+
+        def guarded_call(lease, action, *args, **kwargs):
+            nonlocal accepted_primitives
+            if action == driver.paste_text_via_clipboard and "guard" not in kwargs:
+                return action(*args, guard=lambda inject: guarded_call(lease, inject), **kwargs)
+            with self.lock:
+                self.check_game_grant(record)
+                self.check_motor_reference(record)
+                if self.arbiter.semantic != lease:
+                    raise GameOperationError("input_not_authorized", "UI 输入租约已撤销")
+                check_geometry()
+                accepted = action(*args, **kwargs)
+                accepted_primitives += int(bool(accepted))
+                return accepted
+
+        def snapshot_frame():
+            with self.lock:
+                return self.latest if self.directory == folder else None
+
+        def wait_frame(frame_id, timeout):
+            with self.semantic_frame:
+                self.semantic_frame.wait_for(lambda: self.directory != folder or self.closed.is_set()
+                                             or self.arbiter.semantic != lease
+                                             or (self.latest and self.latest["frame_id"] > frame_id), timeout)
+                frame = snapshot_frame()
+                return frame if frame and frame["frame_id"] > frame_id else None
+
+        executor = SemanticActionExecutor(driver, transaction=transaction, guarded_call=guarded_call,
+                                          snapshot_frame=snapshot_frame, wait_frame=wait_frame)
+        try:
+            result = executor.execute(operation, record, static, runtime)
+            with self.lock:
+                if self.directory == folder:
+                    self.event("semantic_ui", operation=operation, world_epoch=self.game.world_epoch,
+                               action=result.get("action"), intent=record.get("intent"), input_sent=result["input_sent"],
+                               accepted_primitives=accepted_primitives,
+                               reason=result.get("reason"), frame_id=result.get("after_frame_id"))
+                    if result.get("handoff") and self.grant and self.grant["id"] == record["grant_id"]:
+                        self.check_motor_reference(record)
+                        self.revoke(result.get("reason") or "需要玩家接管")
+                    elif result["input_sent"] and result.get("verification", {}).get("changed"):
+                        if operation == "ui_type_text" and not record.get("submit"):
+                            self.game.interaction_mode = "text_input"
+                        elif self.game.interaction_mode in {"modal_dialogue", "text_input"}:
+                            self.game.interaction_mode = ("ui_cursor_free" if self.game.cursor_state["visible"] else "3d_camera")
+                        self.world_event("world_epoch_changed", "semantic_action_verified")
+            return result
+        finally:
+            if lease:
+                with self.lock:
+                    if not self.arbiter.end_semantic(lease):
+                        self.revoke("系统没有释放全部输入")
+                        raise GameOperationError("input_rejected", "系统没有释放全部输入")
+                    if grant["mode"] == "once" and self.grant is grant:
+                        self.revoke("一次性授权已用尽", consumed=True, emit_handoff=False)
+                    self.motor.changed.notify_all()
+
+    def game_operation(self, record):
+        try:
+            if record["op"] == "get_game_context":
+                return self.game_context(record)
+            if record["op"] in MOTOR_OPS:
+                return self.motor_operation(record)
+            return self.semantic_operation(record)
+        except GameOperationError as error:
+            return {"code": error.code, "error": str(error), "input_sent": False}
+        except (ValueError, TypeError) as error:
+            return {"code": "invalid_argument", "error": str(error), "input_sent": False}
+        except Exception as error:
+            return {"code": "input_rejected", "error": str(error) or type(error).__name__, "input_sent": False}
+
+    def capture(self, target, wgc_stream=None, *, metadata=None):
         hwnd = target["hwnd"]
         if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != target["pid"] or psutil.Process(target["pid"]).create_time() != target["started"]:
             raise ValueError("目标窗口已关闭或最小化")
-        frame = ImageGrab.grab(window=hwnd).convert("RGB")
+        geometry = self.driver.get_client_geometry(hwnd)
+        if not geometry:
+            raise ValueError("没有可用的物理客户区")
+        x, y = geometry["client_screen_origin"]
+        width, height = geometry["client_size"]
+        bbox = (x, y, x + width, y + height)
+        if isinstance(wgc_stream, NativeCaptureStream):
+            try:
+                captured = wgc_stream.capture_jpeg(bbox)
+            except (ValueError, OSError, RuntimeError):
+                captured = None
+            if captured is not None:
+                jpeg, out_w, out_h = captured
+                if metadata is not None:
+                    with Image.open(io.BytesIO(jpeg)) as decoded:
+                        metadata.update(geometry=geometry, signature=center_signature(decoded),
+                                        cursor=self.driver.get_cursor_info() if self.foreground() else None)
+                return jpeg, out_w, out_h
+            frame = None
+        else:
+            frame = wgc_stream.latest_image() if wgc_stream is not None else None
+        if frame is not None and frame.size != (width, height):
+            bounds = wintypes.RECT()
+            try:
+                native = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                    wintypes.HWND(hwnd), 9, ctypes.byref(bounds), ctypes.sizeof(bounds))
+            except (AttributeError, OSError):
+                native = -1
+            candidates = [(bounds.left, bounds.top, bounds.right, bounds.bottom)] if native == 0 else []
+            candidates.append(win32gui.GetWindowRect(hwnd))
+            frame = crop_client_frame(frame, bbox, candidates)
+        host_foreground = win32gui.GetForegroundWindow() == hwnd
+        if frame is None:
+            if host_foreground:
+                frame = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+            else:
+                frame = print_window(hwnd)
+                if frame is None:
+                    frame = ImageGrab.grab(window=hwnd).convert("RGB")
+                if frame.size != (width, height):
+                    frame = crop_client_frame(frame, bbox, [win32gui.GetWindowRect(hwnd)])
+                if frame is None:
+                    raise ValueError("无法将窗口画面映射到物理客户区")
         frame.thumbnail((1280, 720))
         if frame.getbbox() is None:
             raise ValueError("目标窗口捕获到空画面")
-        if win32gui.GetForegroundWindow() == hwnd:
-            flags, _, position = win32gui.GetCursorInfo()
-            if flags & 1:
-                x, y = win32gui.ScreenToClient(hwnd, position)
-                _, _, width, height = win32gui.GetClientRect(hwnd)
-                if 0 <= x < width and 0 <= y < height:
-                    x = x * frame.width // width
-                    y = y * frame.height // height
-                    marker = [(x, y), (x + 4, y + 13), (x + 7, y + 8), (x + 13, y + 8)]
-                    ImageDraw.Draw(frame).polygon(marker, fill="white", outline="black")
+        if metadata is not None:
+            metadata.update(geometry=geometry, signature=center_signature(frame),
+                            cursor=self.driver.get_cursor_info() if self.foreground() else None)
         stream = io.BytesIO()
         frame.save(stream, format="JPEG", quality=85)
         return stream.getvalue(), frame.width, frame.height
@@ -481,55 +987,101 @@ class Studio:
             self.revoke("录像目录创建失败")
             emit(type="error", error=str(error))
             return
+        wgc_stream = None
+        wgc_retry_at = 0.0
+        wgc_warned = False
+        capture_failures = 0
+        last_capture_error = None
+        last_error_at = 0.0
         frame_id = 0
         segment_number = 0
         segment_rows = []
 
-        def flush_segment():
+        def ensure_wgc(now):
+            nonlocal wgc_stream, wgc_retry_at, wgc_warned
+            if wgc_stream is not None and not wgc_stream.is_closed():
+                return
+            if now < wgc_retry_at:
+                return
+            if wgc_stream is not None:
+                wgc_stream.stop()
+                wgc_stream = None
+            try:
+                if self.native_win.available():
+                    wgc_stream = NativeCaptureStream(self.native_win, target["hwnd"])
+                else:
+                    wgc_stream = WindowCaptureStream(target["hwnd"])
+                wgc_warned = False
+            except Exception as error:
+                wgc_stream = None
+                wgc_retry_at = now + 1.5
+                if not wgc_warned:
+                    wgc_warned = True
+                    emit(type="error", error=f"WGC 窗口捕获初始化失败，将回退兼容取帧：{error}")
+
+        def flush_segment(end_elapsed=None):
             nonlocal segment_number, segment_rows
             if not segment_rows:
                 return
             segment_number += 1
-            end = segment_rows[-1]["elapsed"] + FRAME_INTERVAL
+            end = end_elapsed if end_elapsed is not None else segment_rows[-1]["elapsed"] + FRAME_INTERVAL
             encoder_queue.put({"number": segment_number, "rows": list(segment_rows),
                                "start": segment_rows[0]["elapsed"], "end": end})
             segment_rows = []
 
-        while not stop.is_set():
-            started = time.monotonic()
-            try:
-                image, width, height = self.capture(target)
-            except (ValueError, OSError, psutil.Error):
-                stop.wait(0.25)
-                continue
-            frame_id += 1
-            relative = f"frames/{frame_id:08}.jpg"
-            try:
-                (folder / relative).write_bytes(image)
-            except OSError as error:
-                self.revoke("录像写入失败")
-                emit(type="error", error=str(error))
-                break
-            elapsed = round(time.monotonic() - self.origin, 4)
-            row = {"file": relative, "elapsed": elapsed, "frame_id": frame_id,
-                   "width": width, "height": height, "bytes": len(image),
-                   "captured_at": round(time.time(), 3)}
-            try:
-                with self.lock:
+        try:
+            while not stop.is_set():
+                started = time.monotonic()
+                ensure_wgc(started)
+                try:
+                    metadata = {}
+                    image, width, height = self.capture(target, wgc_stream, metadata=metadata)
+                    capture_failures = 0
+                    last_capture_error = None
+                except (ValueError, OSError, psutil.Error, win32gui.error) as error:
+                    capture_failures += 1
+                    message = str(error)
+                    if capture_failures >= 4 and (message != last_capture_error or started - last_error_at >= 10):
+                        last_capture_error = message
+                        last_error_at = started
+                        emit(type="error", error=f"目标窗口取帧失败：{message}")
+                    stop.wait(0.25)
+                    continue
+                frame_id += 1
+                relative = f"frames/{frame_id:08}.jpg"
+                try:
+                    (folder / relative).write_bytes(image)
+                except OSError as error:
+                    self.revoke("录像写入失败")
+                    emit(type="error", error=str(error))
+                    break
+                elapsed = round(time.monotonic() - self.origin, 4)
+                row = {"file": relative, "elapsed": elapsed, "frame_id": frame_id,
+                       "width": width, "height": height, "bytes": len(image),
+                       "captured_at": round(time.time(), 3)}
+                try:
                     jsonl(folder / "frames.jsonl", row)
-                    self.duration = elapsed
-                    self.frame_count = frame_id
-                    self.latest = {**row, "image": image}
-            except OSError as error:
-                self.revoke("录像写入失败")
-                emit(type="error", error=str(error))
-                break
-            segment_rows.append(row)
-            if len(segment_rows) >= SEGMENT_FRAMES:
-                flush_segment()
-            self.live("frame", elapsed=elapsed, session_id=folder.name, frame_id=frame_id,
-                      file=relative, width=row["width"], height=row["height"], bytes=len(image))
-            stop.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
+                    with self.lock:
+                        if self.directory != folder or stop.is_set():
+                            break
+                        self.duration = elapsed
+                        self.frame_count = frame_id
+                        self.latest = {**row, "image": image}
+                        self.update_observation(metadata, frame_id)
+                        self.semantic_frame.notify_all()
+                except OSError as error:
+                    self.revoke("录像写入失败")
+                    emit(type="error", error=str(error))
+                    break
+                if len(segment_rows) >= SEGMENT_FRAMES:
+                    flush_segment(end_elapsed=elapsed)
+                segment_rows.append(row)
+                self.live("frame", elapsed=elapsed, session_id=folder.name, frame_id=frame_id,
+                          file=relative, width=row["width"], height=row["height"], bytes=len(image))
+                stop.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
+        finally:
+            if wgc_stream is not None:
+                wgc_stream.stop()
         flush_segment()
 
     def encode_segment(self, folder, job):
@@ -653,13 +1205,19 @@ class Studio:
             return None
         return {key: value for key, value in self.latest.items() if key != "image"}
 
-    def observe(self):
+    def observe(self, session_id=None):
         with self.lock:
+            if session_id and (not self.directory or session_id != self.directory.name):
+                raise ValueError("观察请求已过期")
             if self.latest is None or time.monotonic() - self.origin - self.latest["elapsed"] > 2:
                 raise ValueError("没有新鲜的目标窗口画面")
             latest = self.latest
             target = self.target
             directory = self.directory
+        return self.observation_payload(latest, target, directory)
+
+    @staticmethod
+    def observation_payload(latest, target, directory):
         return {"image": base64.b64encode(latest["image"]).decode(),
                 "elapsed": latest["elapsed"], "file": latest["file"], "title": target["title"],
                 "session_id": directory.name, "frame_id": latest["frame_id"],
@@ -677,6 +1235,9 @@ class Studio:
                 raise ValueError("请附加目标游戏，执行请求可能已过期")
             grant = self.grant
             if not diagnostic:
+                if command.get("_epoch", self.epoch) != self.epoch or (
+                        command.get("grant_id") and (not grant or command["grant_id"] != grant["id"])):
+                    raise ValueError("授权请求已过期")
                 if self.grant_expires and time.monotonic() >= self.grant_expires:
                     raise ValueError("授权已过期")
                 if grant is None:
@@ -686,7 +1247,15 @@ class Studio:
             instruction = "Observe only. Do not send input." if diagnostic else command["instruction"]
             if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 2000:
                 raise ValueError("短时指令长度无效")
+            max_steps = 1 if diagnostic else bounded_option(command, "max_steps", 12, 1, 40, integer=True)
+            max_seconds = 75 if diagnostic else bounded_option(command, "max_seconds", 8, 1, 25)
+            thinking = "instant" if diagnostic else command.get("thinking_mode", self.thinking_mode)
+            reset = command.get("reset", False)
+            if thinking not in ("adaptive", "instant") or type(reset) is not bool:
+                raise ValueError("thinking_mode 或 reset 无效")
             if not diagnostic:
+                if not self.arbiter.begin_motor(identifier):
+                    raise ValueError("另一个输入事务仍在执行")
                 grant["admitted"] = True
                 grant["admitted_at"] = self.elapsed()
                 grant["admitted_request"] = identifier
@@ -699,7 +1268,8 @@ class Studio:
             grant_mode = grant.get("mode") if grant else None
             sash = self.sash_snapshot()
         threading.Thread(target=self.infer,
-                         args=(identifier, generation, folder, profile, instruction, diagnostic, grant_id, grant_mode, sash),
+                         args=(identifier, generation, folder, profile, instruction, diagnostic, grant_id,
+                               grant_mode, sash, max_steps, max_seconds, thinking, reset),
                          daemon=True).start()
 
     def valid(self, identifier, generation):
@@ -707,110 +1277,277 @@ class Studio:
                 and (not self.grant_expires or time.monotonic() < self.grant_expires)
                 and self.foreground())
 
-    def infer(self, identifier, generation, folder, profile, instruction, diagnostic, grant_id, grant_mode, sash):
+    def check_inference(self, identifier, generation, diagnostic):
+        if self.closed.is_set() or self.execution != identifier or self.generation != generation:
+            reason = "focus_lost" if self.suspended_grant else "revoked"
+            raise InferenceStopped(reason, "执行请求已取消，迟到动作未发送")
+        if not diagnostic and not self.valid(identifier, generation):
+            if self.granted and not self.foreground():
+                self.revoke("游戏窗口失去前台焦点", focus_lost=True)
+                raise InferenceStopped("focus_lost", "游戏窗口失去前台焦点")
+            raise InferenceStopped("revoked", "执行请求已取消，迟到动作未发送")
+
+    def inference_frame(self, deadline, *, newer_than=0, after_elapsed=0, check):
+        while True:
+            with self.lock:
+                check()
+                frame = self.latest
+                if (frame and frame["frame_id"] > newer_than and frame["elapsed"] >= after_elapsed
+                        and time.monotonic() - self.origin - frame["elapsed"] <= 2):
+                    args = (frame, self.target, self.directory)
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise InferenceStopped("observation_unavailable", "没有新鲜的目标窗口画面")
+            self.closed.wait(min(0.02, remaining))
+        return self.observation_payload(*args)
+
+    def apply_slices(self, actions, step, *, check, remaining):
+        for index, ((dx, dy, wheel), keys) in enumerate(actions):
+            started = time.monotonic()
+            remaining()
+            with self.lock:
+                check()
+                hardware = self.driver.execute_scan_slices([((dx, dy, wheel), keys)], can_press=self.foreground)[0]
+                sent, accepted = hardware["sent"], hardware["ok"]
+                if accepted and (dx or dy or any(key.lower() in {"w", "a", "s", "d", "up", "down", "left", "right"}
+                                                for key in keys)):
+                    self.last_motion = time.monotonic()
+                row = {"elapsed": self.elapsed(), "keys": keys, "held": sorted(self.held),
+                       "dx": dx, "dy": dy, "wheel": wheel, "accepted": accepted, "sent": sent, "input_sent": sent,
+                       "key_accepted": hardware["accepted"], "key_changes": hardware["changes"],
+                       "failed": hardware["failed"]}
+                step["slices"].append(row)
+                step["input_sent"] |= sent
+                frame_id = self.latest["frame_id"] if self.latest else None
+                sash = self.sash_snapshot()
+            self.live("telemetry", state="slice", request_id=step["request_id"], step=step["step"],
+                      slice=index, frame_id=frame_id, sash=sash, session_id=step["submission_session_id"], **row)
+            if not accepted:
+                with self.lock:
+                    check()
+                raise InferenceStopped("input_rejected", "系统没有接受完整动作")
+            self.closed.wait(max(0, min(remaining(), 1 / 30 - (time.monotonic() - started))))
+
+    def infer(self, identifier, generation, folder, profile, instruction, diagnostic, grant_id,
+              grant_mode, sash, max_steps, max_seconds, thinking, reset, *, continuous=False):
         started = time.monotonic()
+        deadline = started + max_seconds
         result = {"request_id": identifier, "submission_session_id": folder.name, "instruction": instruction,
                   "submitted": False, "input_sent": False, "slices": [], "diagnostic": diagnostic,
-                  "grant_id": grant_id, "grant_mode": grant_mode, "sash": sash}
+                  "grant_id": grant_id, "grant_mode": grant_mode, "sash": sash, "steps_executed": 0,
+                  "thoughts": [], "stop_reason": "diagnostic" if diagnostic else "max_steps"}
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise InferenceStopped("max_seconds")
+            return seconds
+
+        def check():
+            self.check_inference(identifier, generation, diagnostic)
+
+        def turn_revision():
+            return self.arbiter.revision, self.game.goal_register["goal_epoch"], self.game.world_epoch
+
+        def check_writable():
+            check()
+            if not self.arbiter.motor_writable(identifier) or (continuous and revision != turn_revision()):
+                raise InferenceStopped("step_superseded" if continuous else "input_preempted")
+
+        last_frame = 0
+        last_action_elapsed = self.elapsed()
+        idle_steps = 0
         try:
-            if not self.lock.acquire(timeout=1):
-                raise ValueError("无法开始推理")
-            try:
-                if not diagnostic and not self.valid(identifier, generation):
-                    raise ValueError("执行请求已取消")
-                if diagnostic or self.model_generation != generation:
-                    reset_required = True
-                else:
-                    reset_required = False
-                before = self.observe()
-            finally:
-                self.lock.release()
-            if reset_required:
-                self.api("/reset", {})
+            with self.lock:
+                check()
+                protocol, model = self.api_protocol, self.api_model or self.resolved_api_model
+                connection = self.connection()
+                prefix = chat_prefix(connection[0])
+                reset_required = diagnostic or reset or self.model_generation != generation
+            if protocol == "lumine_sash" and reset_required:
+                self.api("/reset", {}, timeout=remaining(), connection=connection)
                 with self.lock:
-                    if self.generation != generation or (not diagnostic and not self.valid(identifier, generation)):
-                        raise ValueError("重置后执行请求已取消")
+                    check()
                     self.model_generation = None if diagnostic else generation
-                    before = self.observe()
-            base = CLIENT.parent / "server" / "sash" / "assets" / "default_prompt.txt"
-            prompt = base.read_text(encoding="utf-8").replace("<thinking_mode>", "Instant").replace("<instruction>", f'{profile["lumine_prompt"]}\n{instruction}')
-            result.update(frame=before["file"], frame_id=before["frame_id"], elapsed=before["elapsed"], prompt=prompt, action_only=True)
-            jsonl(folder / "decisions.jsonl", {**result, "phase": "request"})
-            response = self.api("/v1/chat/completions", {"messages": [{"role": "system", "content": prompt}, {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + before["image"]}}]}], "action_only": True, "max_tokens": 512})
-            text = response["choices"][0]["message"]["content"]
-            result.update(raw=text, submitted=True, finish_reason=response["choices"][0].get("finish_reason"),
-                          usage=response.get("usage"), server_latency_ms=response.get("_latency_ms"))
-            from lumine2_client.model.action_protocol import parse_output
-            from lumine2_client.env import windows_input
-            _, actions = parse_output(text)
-            result["actions"] = actions
-            if diagnostic:
-                return
-            for index, ((dx, dy, wheel), keys) in enumerate(actions):
-                slice_started = time.monotonic()
+            if protocol == "openai_compat" and not model:
+                models = self.api(prefix + "/models", timeout=remaining(), connection=connection)
+                model = next((entry.get("id") for entry in models.get("data", []) if entry.get("id")), None)
+                if not model:
+                    raise ValueError("推理 API 未提供可用模型，请在 API 配置中指定 model")
                 with self.lock:
-                    if not self.valid(identifier, generation):
-                        raise ValueError("已作废，迟到动作未发送")
-                    desired = set(keys)
-                    key_result = self.send_state(desired)
-                    changes_keys = key_result["changes"] > 0
-                    slice_sent = key_result["sent"] and changes_keys
-                    accepted = key_result["ok"]
-                    if dx or dy:
-                        moved = windows_input.move_mouse(dx, dy)
-                        slice_sent |= moved
-                        accepted = accepted and moved
-                    if wheel:
-                        scrolled = windows_input.scroll(wheel)
-                        slice_sent |= scrolled
-                        accepted = accepted and scrolled
-                    result["input_sent"] |= slice_sent
-                    latest = self.latest
-                    slice_record = {"elapsed": round(time.monotonic() - self.origin, 4),
-                                    "accepted": accepted, "sent": slice_sent, "input_sent": slice_sent,
-                                    "keys": keys, "held": sorted(self.held),
-                                    "dx": dx, "dy": dy, "wheel": wheel,
-                                    "key_accepted": key_result["accepted"],
-                                    "key_changes": key_result["changes"],
-                                    "failed": key_result["failed"]}
-                    result["slices"].append(slice_record)
-                    frame_id = latest["frame_id"] if latest else None
-                    held = sorted(self.held)
-                    telemetry_sash = self.sash_snapshot()
-                self.live("telemetry", state="slice", request_id=identifier, slice=index,
-                          frame_id=frame_id, keys=list(keys), held=held,
-                          dx=dx, dy=dy, wheel=wheel, accepted=accepted,
-                          input_sent=slice_sent, sash=telemetry_sash)
-                if not accepted:
-                    raise ValueError("系统没有接受完整动作")
-                time.sleep(max(0, 1 / 30 - (time.monotonic() - slice_started)))
-        except (OSError, ValueError, KeyError, IndexError, ImportError) as error:
-            result["error"] = str(error)
+                    check()
+                    self.resolved_api_model = model
+
+            base = ROOT / "services" / "session" / "default_prompt.txt"
+            if not base.is_file():
+                base = CLIENT.parent / "server" / "sash" / "assets" / "default_prompt.txt"
+            # SASH resets upstream history whenever the system prefix changes.
+            prompt = base.read_text(encoding="utf-8").replace("<thinking_mode>", "Instant" if diagnostic else "Adaptive Thinking")
+            prompt = prompt.replace("<instruction>", profile["lumine_prompt"] + "\nFollow the current subgoal in the latest user turn.")
+            action_only = thinking == "instant"
+            for number in count(1) if continuous else range(1, max_steps + 1):
+                if continuous:
+                    with self.motor.changed:
+                        check()
+                        while not self.arbiter.motor_writable(identifier):
+                            self.motor.changed.wait(0.02)
+                            check()
+                        instruction = self.game.goal_register["instruction"]
+                        revision = turn_revision()
+                        deadline = time.monotonic() + max_seconds
+                remaining()
+                turn_instruction = instruction if not action_only else f"{instruction}\nOutput actions only (Instant mode)."
+                step_started = time.monotonic()
+                try:
+                    before = self.inference_frame(min(deadline, step_started + 2), newer_than=last_frame,
+                                                  after_elapsed=last_action_elapsed,
+                                                  check=check_writable if continuous else check)
+                except InferenceStopped as error:
+                    if continuous and error.reason == "step_superseded":
+                        continue
+                    if error.reason == "observation_unavailable":
+                        remaining()
+                    raise
+                last_frame = before["frame_id"]
+                frame = {"frame": before["file"], "frame_id": last_frame, "elapsed": before["elapsed"]}
+                if number == 1:
+                    result.update(frame, prompt=prompt, action_only=action_only)
+                step = {"request_id": identifier, "submission_session_id": folder.name, "instruction": instruction,
+                        "step": number, **frame, "input_sent": False, "slices": [], "thoughts": []}
+                if continuous:
+                    step.update(request_id=f"{identifier}:{number}", motor_id=identifier,
+                                source="motor_slice", goal_epoch=revision[1], world_epoch=revision[2])
+                try:
+                    payload = {"messages": [{"role": "system", "content": prompt},
+                                            {"role": "user", "content": [
+                                                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + before["image"]}},
+                                                {"type": "text", "text": turn_instruction}]}], "max_tokens": 512}
+                    if protocol == "lumine_sash":
+                        payload["action_only"] = action_only
+                    else:
+                        payload["model"] = model
+                    response = self.api(prefix + "/chat/completions", payload, timeout=remaining(), connection=connection)
+                    choice = response["choices"][0]
+                    raw = choice["message"]["content"]
+                    result.update(raw=raw, submitted=True, finish_reason=choice.get("finish_reason"),
+                                  usage=response.get("usage"), server_latency_ms=response.get("_latency_ms"))
+                    step["raw"] = raw
+                    try:
+                        thought, actions = parse_output(raw)
+                    except ValueError as error:
+                        raise InferenceStopped("parse_error", str(error)) from error
+                    step["actions"] = result["actions"] = actions
+                    if thought and not action_only:
+                        step["thoughts"].append(thought)
+                    if not diagnostic:
+                        self.apply_slices(actions, step, check=check_writable, remaining=remaining)
+                        with self.lock:
+                            if self.arbiter.motor_writable(identifier):
+                                result["released"] = self.driver.release_all()
+                                if not result["released"]:
+                                    self.revoke("系统没有释放全部输入")
+                                    raise InferenceStopped("input_rejected", "系统没有释放全部按键")
+                        last_action_elapsed = self.elapsed()
+                    result["steps_executed"] += 1
+                    idle = not step["input_sent"] and not any(keys or any(motion) for motion, keys in actions)
+                    idle_steps = idle_steps + 1 if idle else 0
+                    if continuous:
+                        with self.lock:
+                            event = self.detector.motor_step(idle)
+                            if event and self.motor.identifier == identifier:
+                                if self.game.cursor_state["visible"] and self.game.interaction_mode == "ui_cursor_free":
+                                    self.game.interaction_mode = "modal_dialogue"
+                                    self.world_event("ui_mode_entered", "visible_cursor_and_no_input", frame_id=last_frame)
+                                else:
+                                    self.world_event(*event, frame_id=last_frame)
+                except InferenceStopped as error:
+                    if not continuous or error.reason != "step_superseded":
+                        step["error"] = str(error)
+                        if step["slices"]:
+                            result["steps_executed"] += 1
+                        raise
+                    step["stop_reason"] = error.reason
+                    with self.lock:
+                        if self.arbiter.motor_writable(identifier) and not self.driver.release_all():
+                            self.revoke("系统没有释放全部输入")
+                    last_action_elapsed = self.elapsed()
+                except Exception as error:
+                    step["error"] = str(error)
+                    if step["slices"]:
+                        result["steps_executed"] += 1
+                    raise
+                finally:
+                    result["input_sent"] |= step["input_sent"]
+                    if not continuous:
+                        result["slices"].extend(step["slices"])
+                        result["thoughts"].extend(step["thoughts"])
+                    step["duration"] = round(time.monotonic() - step_started, 3)
+                    try:
+                        jsonl(folder / "decisions.jsonl", {**step, "phase": "step"})
+                    except OSError:
+                        if self.directory == folder:
+                            self.revoke("决策记录写入失败")
+                        raise
+                    self.live("decision", session_id=folder.name, **{key: step[key] for key in
+                              ("request_id", "step", "instruction", "frame", "frame_id", "elapsed",
+                               "thoughts", "input_sent", "duration", "error", "source", "motor_id", "goal_epoch",
+                               "world_epoch", "stop_reason") if key in step})
+                if not continuous and idle_steps >= 2:
+                    result["stop_reason"] = "no_input"
+                    break
+        except InferenceStopped as error:
+            result["stop_reason"] = error.reason
+            if error.message:
+                result["error"] = error.message
+        except Exception as error:
+            timeout = isinstance(getattr(error, "reason", error), TimeoutError)
+            result["stop_reason"] = "max_seconds" if timeout and not diagnostic else "inference_error"
+            result["error"] = str(error) or type(error).__name__
         finally:
             with self.lock:
-                self.inflight = False
-                if self.held:
-                    result["released"] = self.send_state(set())["ok"]
+                if not diagnostic and self.arbiter.motor == identifier:
+                    if continuous:
+                        self.stop_motor(identifier, result["stop_reason"])
+                    else:
+                        result["released"] = self.arbiter.end_motor(identifier)
+                        if not result["released"]:
+                            self.revoke("系统没有释放全部输入")
+                after_elapsed = self.elapsed()
+
+            def check_session():
+                if self.closed.is_set() or self.directory != folder:
+                    raise InferenceStopped("revoked")
+
+            if last_frame and not continuous:
+                try:
+                    after = self.inference_frame(time.monotonic() + FRAME_INTERVAL * 2, newer_than=last_frame,
+                                                 after_elapsed=after_elapsed, check=check_session)
+                    result.update(after_frame=after["file"], after_frame_id=after["frame_id"],
+                                  after_elapsed=after["elapsed"], after_image=after["image"])
+                except InferenceStopped:
+                    pass
+            with self.lock:
                 if self.execution == identifier:
                     self.execution = None
                 result["duration"] = round(time.monotonic() - started, 3)
                 result["sash"] = self.sash_snapshot()
-                held = sorted(self.held)
-                telemetry_sash = self.sash_snapshot()
-                current_grant = self.grant
-                consume = (not diagnostic and grant_mode == "once" and grant_id
-                           and current_grant is not None and current_grant.get("id") == grant_id)
+                if grant_mode == "once" and self.grant and self.grant["id"] == grant_id:
+                    self.revoke("一次性授权已用尽", consumed=True, emit_handoff=False)
             try:
-                jsonl(folder / "decisions.jsonl", {**result, "phase": "response"})
+                evidence = {key: value for key, value in result.items() if key != "after_image"}
+                jsonl(folder / "decisions.jsonl", {**evidence, "phase": "response"})
             except OSError as error:
                 result["error"] = str(error)
-                self.revoke("决策记录写入失败")
-            emit(type="result", id=identifier, result=result)
-            if not diagnostic:
-                self.live("telemetry", state="idle", request_id=identifier, keys=[], held=held,
-                          dx=0, dy=0, wheel=0, accepted=False, input_sent=False, sash=telemetry_sash)
-            if consume:
-                self.revoke("一次性授权已用尽", consumed=True, emit_handoff=False)
+                if self.directory == folder:
+                    self.revoke("决策记录写入失败")
+            with self.lock:
+                self.inflight = False
+                if not diagnostic and self.directory == folder and not self.arbiter.semantic:
+                    self.event("telemetry", state="idle", request_id=identifier, keys=[], held=sorted(self.held),
+                               dx=0, dy=0, wheel=0, accepted=False, input_sent=False, sash=result["sash"])
+            if not continuous:
+                emit(type="result", id=identifier, result=result)
 
     def arm_grant(self, record):
         with self.lock:
@@ -833,13 +1570,27 @@ class Studio:
                 duration_ms = int(duration_ms)
                 if not 100 <= duration_ms <= GRANT_MAX_MS:
                     raise ValueError(f"授权时限必须在 100 到 {GRANT_MAX_MS} 毫秒之间")
-            self.revoke("重新授权")
-            grant = {"id": uuid.uuid4().hex, "session_id": self.directory.name, "mode": mode,
+            resume_id = record.get("resume_grant_id")
+            if resume_id is not None:
+                previous = self.suspended_grant
+                if (mode != "delegate" or not previous or previous["id"] != resume_id
+                        or previous["session_id"] != session_id
+                        or (previous["expires_at"] and time.monotonic() >= previous["expires_at"])):
+                    raise ValueError("前台授权已作废，请在工作台重新授权")
+                grant_id = previous["id"]
+                duration_ms = previous["duration_ms"]
+                expires_at = previous["expires_at"]
+                self.suspended_grant = None
+            else:
+                self.revoke("重新授权")
+                grant_id = uuid.UUID(record["grant_id"]).hex if record.get("grant_id") else uuid.uuid4().hex
+                expires_at = 0
+            grant = {"id": grant_id, "session_id": self.directory.name, "mode": mode,
                      "duration_ms": duration_ms, "state": "pending",
                      "armed_at": self.elapsed(), "activated_at": None}
             self.grant = grant
             self.grant_until = time.monotonic() + GRANT_ARM_SECONDS
-            self.grant_expires = 0
+            self.grant_expires = expires_at
             self.event("grant", state="pending", grant_id=grant["id"], mode=mode,
                        session_id=grant["session_id"], duration_ms=duration_ms,
                        expired=False, consumed=False)
@@ -866,10 +1617,12 @@ class Studio:
                     "granted": self.granted,
                     "focused": self.foreground(),
                     "grant_pending": pending,
+                    "suspended_grant_id": self.suspended_grant["id"] if self.suspended_grant else None,
                     "grant": grant,
                     "latest": self.latest_public(),
                     "duration": self.duration,
                     "inflight": self.inflight,
+                    "motor": self.motor.snapshot(),
                     "execution": ({"request_id": self.execution, "generation": self.generation}
                                   if self.execution else None),
                     "held": sorted(self.held),
@@ -892,13 +1645,24 @@ class Studio:
                 "status": True, "controlled": CONTROLLED}
 
     def stop(self, record):
-        if record.get("session_id") and (not self.directory or record["session_id"] != self.directory.name):
-            raise ValueError("停止请求已过期")
-        released = self.revoke(str(record.get("reason", "玩家收回授权")))
+        with self.lock:
+            if "motor_id" in record or "expected_epoch" in record:
+                try:
+                    self.check_game_grant(record, delegate=True)
+                    self.check_motor_reference(record)
+                    self.check_world_epoch({**record, "op": "stop"})
+                except GameOperationError as error:
+                    return {"code": error.code, "error": str(error), "input_sent": False}
+            elif record.get("session_id") and (not self.directory or record["session_id"] != self.directory.name):
+                raise ValueError("停止请求已过期")
+            released = self.revoke(str(record.get("reason", "玩家收回授权")))
         return {"granted": False, "released": released, "grant_pending": False}
 
-    def focus(self):
+    def focus(self, record):
         with self.lock:
+            if record.get("session_id") and (not self.directory or record["session_id"] != self.directory.name
+                                             or record.get("_epoch", self.epoch) != self.epoch):
+                raise ValueError("聚焦请求已过期")
             target = dict(self.target) if self.target else None
         if not target:
             raise ValueError("请先附加游戏窗口")
@@ -1046,6 +1810,8 @@ class Studio:
 
     def command(self, record):
         operation = record["op"]
+        if operation in SEMANTIC_OPS or operation in MOTOR_OPS or operation == "get_game_context":
+            return self.game_operation(record)
         if operation == "library":
             return self.library.scan()
         if operation == "import":
@@ -1078,9 +1844,7 @@ class Studio:
                         "file": latest["file"], "frame_id": latest["frame_id"],
                         "width": latest["width"], "height": latest["height"]}
         if operation == "observe":
-            if record.get("session_id") and (not self.directory or record["session_id"] != self.directory.name):
-                raise ValueError("观察请求已过期")
-            return self.observe()
+            return self.observe(record.get("session_id"))
         if operation in {"model_verify", "model_repair"}:
             manifest = record.get("manifest") or ROOT / "models/lumine2-checksums.sha256.json"
             return inspect_assets(record["model_dir"], manifest, repair=operation == "model_repair",
@@ -1091,15 +1855,8 @@ class Studio:
                 record["model_dir"],
                 record.get("launch_options"),
             )
-            if operation == "model_start" and status.get("endpoint"):
-                next_endpoint = status["endpoint"]
-                if next_endpoint != self.endpoint:
-                    with self.lock:
-                        if not self.inflight:
-                            self.endpoint = next_endpoint
-                            self.model_generation = None
-                            self.sash = None
-                            self.sash_signature = None
+            if not CONTROLLED and operation == "model_start" and status.get("endpoint"):
+                self.apply_endpoint({"endpoint": status["endpoint"], "protocol": "lumine_sash"})
             return status
         if operation == "model_status":
             return self.runtime.status()
@@ -1108,8 +1865,8 @@ class Studio:
             return self.runtime.stop()
         if operation == "tunnel_start":
             status = self.tunnel.start(record.get("ssh") or {})
-            if status.get("endpoint"):
-                self.apply_endpoint(status["endpoint"], record.get("api_token"))
+            if not CONTROLLED and status.get("endpoint"):
+                self.apply_endpoint({**record, "endpoint": status["endpoint"]})
             return status
         if operation == "tunnel_stop":
             self.revoke("断开远端 SSH 隧道")
@@ -1117,17 +1874,17 @@ class Studio:
         if operation == "tunnel_status":
             return self.tunnel.status()
         if operation == "set_endpoint":
-            next_endpoint, next_kind = self.apply_endpoint(record.get("endpoint", self.endpoint), record.get("api_token"))
-            return {"endpoint": next_endpoint, "endpoint_kind": next_kind}
+            return self.apply_endpoint(record)
         if operation == "health":
-            target_ep = record.get("endpoint", self.endpoint)
-            next_endpoint, next_kind = self.apply_endpoint(target_ep, record.get("api_token"))
+            endpoint, kind = validate_endpoint(record.get("endpoint", self.endpoint))
+            protocol = record.get("protocol", self.api_protocol)
+            token = record.get("api_token", self.api_token if endpoint == self.endpoint else "")
             t0 = time.monotonic()
-            data = self.api("/health", timeout=10)
+            path = "/health" if protocol == "lumine_sash" else chat_prefix(endpoint) + "/models"
+            data = self.api(path, timeout=10, connection=(endpoint, kind, token))
             rtt_ms = round((time.monotonic() - t0) * 1000, 1)
-            if isinstance(data, dict):
-                return {**data, "endpoint": next_endpoint, "endpoint_kind": next_kind, "rtt_ms": rtt_ms}
-            return {"health": data, "endpoint": next_endpoint, "endpoint_kind": next_kind, "rtt_ms": rtt_ms}
+            return {**(data if isinstance(data, dict) else {"health": data}),
+                    "endpoint": endpoint, "endpoint_kind": kind, "protocol": protocol, "rtt_ms": rtt_ms}
         if operation == "grant":
             return self.arm_grant(record)
         if operation == "stop":
@@ -1135,7 +1892,7 @@ class Studio:
         if operation == "status":
             return self.status()
         if operation == "focus":
-            return self.focus()
+            return self.focus(record)
         if operation == "finish":
             self.revoke("结束会话")
             self.stop_recording()
@@ -1150,7 +1907,6 @@ class Studio:
                 self.directory = None
                 self.latest = None
                 self.duration = 0
-                self.held = set()
                 self.sash = None
                 self.sash_signature = None
                 self.finalized = True
@@ -1167,15 +1923,14 @@ class Studio:
 
 
 def main():
-    if CLIENT.is_dir():
-        sys.path.insert(0, str(CLIENT))
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    ctypes.windll.user32.SetProcessDPIAware()
+    enable_dpi_awareness()
     studio = Studio()
     jobs = queue.Queue()
+    semantic_jobs = queue.Queue()
 
-    def worker():
+    def worker(jobs):
         while True:
             record = jobs.get()
             try:
@@ -1194,7 +1949,8 @@ def main():
             finally:
                 jobs.task_done()
 
-    threading.Thread(target=worker, daemon=True).start()
+    for queue_for_worker in (jobs, semantic_jobs):
+        threading.Thread(target=worker, args=(queue_for_worker,), daemon=True).start()
     try:
         for line in sys.stdin:
             record = {}
@@ -1203,7 +1959,7 @@ def main():
                 if not isinstance(record, dict):
                     raise ValueError("无效请求")
                 operation = record.get("op")
-                if operation in {"status", "stop", "preview"}:
+                if operation in MOTOR_OPS or operation in {"status", "stop", "preview", "get_game_context", "observe"}:
                     try:
                         result = (studio.status() if operation == "status"
                                   else studio.stop(record) if operation == "stop"
@@ -1214,7 +1970,7 @@ def main():
                 else:
                     with studio.lock:
                         record["_epoch"] = studio.epoch
-                    jobs.put(record)
+                    (semantic_jobs if operation in SEMANTIC_OPS else jobs).put(record)
             except (ValueError, TypeError) as error:
                 emit(type="error", id=record.get("id") if isinstance(record, dict) else None,
                      error=str(error) if str(error) else "无效请求")
@@ -1227,7 +1983,9 @@ def main():
         except Exception as error:
             print(f"关闭工作台模型进程失败：{error}", file=sys.stderr)
         jobs.put(None)
+        semantic_jobs.put(None)
         jobs.join()
+        semantic_jobs.join()
         studio.revoke("工作台连接已关闭")
         try:
             studio.runtime.shutdown()
@@ -1235,6 +1993,9 @@ def main():
         except Exception as error:
             print(f"关闭工作台模型进程失败：{error}", file=sys.stderr)
         studio.stop_recording()
+        studio.native_win.close()
+        studio.events.put(None)
+        studio.event_writer.join(timeout=1)
 
 
 if __name__ == "__main__":

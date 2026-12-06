@@ -27,9 +27,6 @@ export class Worker extends EventEmitter {
     const script = join(this.root, 'services', this.kind, python ? 'main.py' : 'main.mjs');
     const env = { ...process.env, LUMINE_STUDIO_DATA: this.data, PYTHONUTF8: '1', LUMINE_CONTROLLED: '1' };
     delete env.LUMINE_UI_TOKEN;
-    if (!env.LUMINE_CLIENT_ROOT && existsSync(join(this.root, '..', 'Lumine2', 'client', 'lumine2_client'))) {
-      env.LUMINE_CLIENT_ROOT = join(this.root, '..', 'Lumine2', 'client');
-    }
     const child = spawn(executable, [script], { cwd: this.root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.#child = child;
     // Child diagnostics can contain provider details. Only publish classified protocol results.

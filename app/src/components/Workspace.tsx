@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
-import type { Replay, TimelineItem, Telemetry } from '../lib/types';
+import type { Replay, ReplaySegment, TimelineItem, Telemetry } from '../lib/types';
 import { formatTime, sashInfo } from '../lib/normalize';
 import { useControlClient, useNotify, useStudioState } from '../lib/use-control';
 import { readNumber, storeNumber } from '../lib/theme';
@@ -20,6 +20,58 @@ interface WorkspaceProps {
   stageMode: 'live' | 'replay';
   onLoadReplay: () => void;
   onGoLive: () => void;
+}
+
+interface Review {
+  session: string | null;
+  replay: Replay | null;
+  time: number;
+  url: string;
+  item: TimelineItem | null;
+}
+
+interface Playback {
+  replay: Replay;
+  index: number;
+  time: number;
+  playing: boolean;
+}
+
+interface VideoSeek {
+  replay: Replay;
+  index: number;
+  time: number;
+  resume: boolean;
+}
+
+function closestSegment(segments: ReplaySegment[], seconds: number): number {
+  let nearest = 0;
+  let distance = Infinity;
+  for (const [index, segment] of segments.entries()) {
+    const end = segment.end ?? (segment.duration === undefined ? segments[index + 1]?.start ?? Infinity : segment.start + segment.duration);
+    if (seconds >= segment.start && seconds < end) return index;
+    const delta = seconds < segment.start ? segment.start - seconds : seconds - end;
+    if (delta <= distance) {
+      nearest = index;
+      distance = delta;
+    }
+  }
+  return nearest;
+}
+
+function frameAt(items: TimelineItem[], seconds: number, selected?: TimelineItem) {
+  let best: { time: number; item: TimelineItem; url?: string | null; id?: string | number } | null = null;
+  for (const item of selected ? [selected] : items) {
+    const inputTime = typeof item.raw.frame_elapsed === 'number' ? item.raw.frame_elapsed : item.elapsed;
+    const afterTime = typeof item.raw.after_elapsed === 'number' ? item.raw.after_elapsed : item.elapsed;
+    if ((item.frame_url || item.frame_id !== undefined) && (selected || inputTime <= seconds) && (!best || inputTime >= best.time)) {
+      best = { time: inputTime, url: item.frame_url, id: item.frame_id, item };
+    }
+    if ((item.after_frame_url || item.after_frame_id !== undefined) && (selected || afterTime <= seconds) && (!best || afterTime >= best.time || selected)) {
+      best = { time: afterTime, url: item.after_frame_url, id: item.after_frame_id, item };
+    }
+  }
+  return best;
 }
 
 function telemetryOf(item: TimelineItem | null): Telemetry | null {
@@ -93,107 +145,153 @@ export function Workspace(props: WorkspaceProps) {
   const [hud, setHud] = useState(true);
   const [folded, setFolded] = useState(false);
   const [timelineHeight, setTimelineHeight] = useState(() => readNumber('lumine.timelineHeight', 292));
-  const [position, setPosition] = useState(0);
-  const [playing, setPlaying] = useState(false);
-  const [segmentIndex, setSegmentIndex] = useState(0);
-  const [videoError, setVideoError] = useState<string | null>(null);
+  const [playback, setPlayback] = useState<Playback | null>(null);
+  const [review, setReview] = useState<Review | null>(null);
+  const [failedVideo, setFailedVideo] = useState<{ replay: Replay; index: number } | null>(null);
   const [failedPreview, setFailedPreview] = useState<string | null>(null);
   const [observing, setObserving] = useState(false);
   const workspace = useRef<HTMLElement>(null);
   const video = useRef<HTMLVideoElement>(null);
-  const pendingSeek = useRef<number | null>(null);
-  const autoPlay = useRef(false);
+  const pendingSeek = useRef<VideoSeek | null>(null);
+  const scrubbing = useRef<{ replay: Replay; resume: boolean } | null>(null);
+  const reviewRequest = useRef(0);
   const divider = useRef<HTMLDivElement>(null);
 
-  const replay = props.replay;
+  const live = props.stageMode === 'live';
+  const replay = live ? null : props.replay;
+  const activeReview = review && (live ? !review.replay && review.session === session : replay && review.replay === replay) ? review : null;
+  const activePlayback = playback?.replay === replay ? playback : null;
+  const position = activePlayback?.time ?? (replay?.video ? replay.start : replay?.segments[0]?.start ?? replay?.start) ?? 0;
+  const playing = activePlayback?.playing ?? false;
+  const segmentIndex = activePlayback?.index ?? 0;
   const segments = replay?.segments ?? [];
-  const activeSegment = !replay?.video && segments.length ? segments[Math.min(segmentIndex, segments.length - 1)] : null;
-  const source = replay ? replay.video ?? activeSegment?.url ?? '' : '';
-  const base = replay ? (replay.video ? replay.start : activeSegment?.start ?? 0) : 0;
+  const activeSegment = !replay?.video ? segments[segmentIndex] : null;
+  const source = replay?.video ?? activeSegment?.url ?? '';
+  const base = replay?.video ? replay.start : activeSegment?.start ?? 0;
+  const videoError = Boolean(replay && failedVideo?.replay === replay && failedVideo.index === segmentIndex);
+  const previewUrl = preview?.url && preview.url !== failedPreview ? client.mediaUrl(preview.url, preview.elapsed) : '';
 
-  useEffect(() => {
-    setVideoError(null);
-    setPlaying(false);
-    setSegmentIndex(0);
-    if (replay) setPosition(replay.start);
-  }, [replay]);
-
-  useEffect(() => {
-    if (props.stageMode !== 'replay') {
-      setPosition(preview?.elapsed ?? 0);
-    }
-  }, [preview?.elapsed, props.stageMode]);
-
-  const seekTo = (absolute: number) => {
-    const clamped = Math.max(0, Math.min(props.total, absolute));
-    setPosition(clamped);
-    const node = video.current;
-    if (!replay || !node) return;
-    if (replay.video) {
-      if (node.readyState === 0) {
-        pendingSeek.current = clamped;
-        autoPlay.current = playing;
-        return;
+  const playVideo = (node: HTMLVideoElement) => {
+    void node.play().catch((error: unknown) => {
+      if (video.current === node && (!(error instanceof DOMException) || error.name !== 'AbortError')) {
+        notify(error instanceof Error ? error.message : '无法播放录像', 'error');
       }
-      node.currentTime = Math.max(0, Math.min(node.duration || Infinity, clamped - replay.start));
-      return;
-    }
-    const index = segments.findIndex((segment) => clamped >= segment.start && clamped <= (segment.end ?? segment.start + (segment.duration ?? 0)));
-    if (index >= 0) {
-      if (index !== segmentIndex) {
-        pendingSeek.current = clamped;
-        autoPlay.current = playing;
-        setSegmentIndex(index);
-      } else {
-        node.currentTime = Math.max(0, clamped - (segments[index]?.start ?? 0));
-      }
-    }
+    });
   };
 
-  useEffect(() => {
-    if (props.stageMode === 'replay' && props.selected) seekTo(props.selected.elapsed);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.selected?.id, props.stageMode, replay]);
-
-  useEffect(() => {
-    const node = video.current;
-    if (!node || !source) return;
-    const onLoaded = () => {
-      if (pendingSeek.current !== null) {
-        node.currentTime = Math.max(0, pendingSeek.current - base);
-        pendingSeek.current = null;
-        if (autoPlay.current) {
-          void node.play().catch(() => undefined);
-          autoPlay.current = false;
-        }
-      }
-    };
-    node.addEventListener('loadedmetadata', onLoaded);
-    return () => node.removeEventListener('loadedmetadata', onLoaded);
-  }, [source, base]);
+  const applySeek = (node: HTMLVideoElement, seek: VideoSeek, start: number) => {
+    const duration = Number.isFinite(node.duration) ? node.duration : Infinity;
+    node.currentTime = Math.max(0, Math.min(duration, seek.time - start));
+    if (seek.resume) playVideo(node);
+  };
 
   const togglePlay = () => {
     const node = video.current;
-    if (!node) return;
-    if (node.paused) {
-      void node.play().then(() => setPlaying(true)).catch((error: unknown) => {
-        notify(error instanceof Error ? error.message : '无法播放录像', 'error');
-      });
-    } else {
-      node.pause();
-      setPlaying(false);
+    if (!node || !replay) return;
+    const pending = pendingSeek.current;
+    if (pending?.replay === replay && pending.index === segmentIndex) {
+      pending.resume = !pending.resume;
+      return;
     }
+    if (node.paused) playVideo(node);
+    else node.pause();
+  };
+
+  const seekReplay = (seconds: number, resume: boolean, index = replay?.video ? 0 : closestSegment(segments, seconds)) => {
+    if (!replay) return;
+    const time = Math.max(0, Math.min(props.total, seconds));
+    const seek = { replay, index, time, resume };
+    const node = video.current;
+    const ready = node && index === segmentIndex && node.readyState > 0;
+    setPlayback({ replay, index, time, playing: Boolean(ready && resume && !node.paused) });
+    if (ready) {
+      pendingSeek.current = null;
+      if (!resume) node.pause();
+      applySeek(node, seek, base);
+    } else {
+      pendingSeek.current = seek;
+      node?.pause();
+    }
+  };
+
+  const updatePlayback = (node: HTMLVideoElement, update: Partial<Pick<Playback, 'time' | 'playing'>>) => {
+    if (!replay || node !== video.current) return;
+    setPlayback((current) => {
+      if (node !== video.current || (current?.replay === replay && current.index !== segmentIndex)) return current;
+      return { replay, index: segmentIndex, time: position, playing, ...(current?.replay === replay ? current : {}), ...update };
+    });
+  };
+
+  const moveCursor = (time: number) => {
+    ++reviewRequest.current;
+    if (live || (replay && !source)) {
+      const fallbackUrl = live ? previewUrl : replay?.poster ? client.mediaUrl(replay.poster) : '';
+      setReview((current) => current && current.session === session && current.replay === replay
+        ? { ...current, time }
+        : { session, replay, time, url: fallbackUrl, item: null });
+    } else if (replay) {
+      const node = video.current;
+      if (scrubbing.current?.replay !== replay) {
+        const pending = pendingSeek.current;
+        scrubbing.current = { replay, resume: pending?.replay === replay ? pending.resume : Boolean(node && !node.paused) };
+        pendingSeek.current = null;
+        node?.pause();
+      }
+      setPlayback({ replay, index: segmentIndex, time, playing: false });
+    }
+  };
+
+  const commitReview = (time: number, selected?: TimelineItem) => {
+    const request = ++reviewRequest.current;
+    const frame = (selected ? frameAt(props.items, time, selected) : null) ?? frameAt(props.items, time);
+    const url = frame?.url ? client.mediaUrl(frame.url) : '';
+    const recordedSession = frame?.item.raw.session_id ?? frame?.item.raw.submission_session_id;
+    const frameSession = typeof recordedSession === 'string' ? recordedSession : live ? session : null;
+    const next = { session, replay, time, url, item: frame?.item ?? null };
+    setReview(next);
+    if (url || frame?.id === undefined || !frameSession) return;
+    void client.rpc<{ blob?: string; url?: string; mimeType?: string }>('session_frame', { session_id: frameSession, frame_id: String(frame.id) }, { timeoutMs: 20_000 })
+      .then((image) => {
+        if (request !== reviewRequest.current) return;
+        const resolved = image.url ? client.mediaUrl(image.url) : image.blob ? `data:${image.mimeType ?? 'image/jpeg'};base64,${image.blob}` : '';
+        setReview((current) => current === next ? { ...current, url: resolved } : current);
+      }).catch(() => undefined);
+  };
+
+  const commitCursor = (time: number) => {
+    const resume = scrubbing.current?.replay === replay ? scrubbing.current?.resume : false;
+    scrubbing.current = null;
+    if (live || (replay && !source)) commitReview(time);
+    else seekReplay(time, Boolean(resume));
+  };
+
+  const clearReview = () => {
+    ++reviewRequest.current;
+    setReview(null);
+    setPlayback(null);
+    pendingSeek.current = null;
+    scrubbing.current = null;
+  };
+
+  const loadReplay = () => {
+    clearReview();
+    props.onLoadReplay();
+  };
+
+  const goLive = () => {
+    clearReview();
+    props.onGoLive();
   };
 
   const observe = async () => {
     if (!session) {
-      notify('请先附加游戏窗口。', 'error');
+      notify('请先附加游戏窗口', 'error');
       return;
     }
     setObserving(true);
     try {
       await client.rpc('observe_game', { session_id: session }, { timeoutMs: 15_000 });
-      notify('已请求一次画面观察，零键鼠发送。', 'success');
+      notify('已请求观察', 'success');
     } catch (error) {
       notify(error instanceof Error ? error.message : '观察失败', 'error');
     } finally {
@@ -229,17 +327,14 @@ export function Workspace(props: WorkspaceProps) {
     handle.addEventListener('lostpointercapture', end);
   };
 
-  const item = props.selected;
+  const item = activeReview?.item ?? (live ? null : props.selected);
   const eventTelemetry = telemetryOf(item);
-  const shownTelemetry = props.stageMode === 'replay' && eventTelemetry ? eventTelemetry : telemetry;
+  const shownTelemetry = eventTelemetry ?? telemetry;
   const evLatency = item ? (item.latency_ms !== null && item.latency_ms !== undefined ? `${Math.round(item.latency_ms)} ms` : Number(item.raw.duration) > 0 ? `${Math.round(Number(item.raw.duration) * 1000)} ms` : null) : null;
-  const info = sashInfo(props.stageMode === 'replay' && item && item.raw.sash && typeof item.raw.sash === 'object' ? item.raw.sash as Record<string, unknown> : sash);
-  const previewUrl = preview?.url && preview.url !== failedPreview ? client.mediaUrl(preview.url, preview.elapsed) : '';
+  const info = sashInfo(item?.raw.sash && typeof item.raw.sash === 'object' ? item.raw.sash as Record<string, unknown> : sash);
   const posterUrl = replay?.poster ? client.mediaUrl(replay.poster) : '';
-  const live = props.stageMode === 'live';
-  const emptyLive = live && !previewUrl;
+  const emptyLive = live && !activeReview && !previewUrl;
   const emptyReplay = !live && !replay;
-  const videoPoster = posterUrl || undefined;
 
   return (
     <section
@@ -250,46 +345,60 @@ export function Workspace(props: WorkspaceProps) {
       aria-label="游戏画面与任务取证时间轴"
     >
       <article className="stage-card" id="stage-card" aria-label="游戏实况与回放视口">
-        {live && previewUrl ? (
+        {activeReview?.url ? <img key={activeReview.url} src={activeReview.url} alt="历史取证画面" onError={() => {
+          setReview((current) => current === activeReview ? { ...current, url: '' } : current);
+        }} /> : null}
+        {activeReview && !activeReview.url ? <div className="stage-empty"><h3>无取证画面</h3></div> : null}
+        {live && !activeReview && previewUrl ? (
           <img src={previewUrl} alt="游戏实时画面" onError={() => setFailedPreview(preview?.url ?? null)} />
         ) : null}
         {!live && source ? (
           <video
+            key={`${source}:${segmentIndex}`}
             ref={video}
             src={client.mediaUrl(source)}
-            poster={videoPoster}
+            poster={posterUrl || undefined}
             playsInline
             preload="metadata"
             onClick={togglePlay}
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onEnded={() => {
-              setPlaying(false);
-              if (!replay?.video && segmentIndex + 1 < segments.length) {
-                pendingSeek.current = segments[segmentIndex + 1]!.start;
-                autoPlay.current = true;
-                setSegmentIndex(segmentIndex + 1);
+            onLoadedMetadata={(event) => {
+              const node = event.currentTarget;
+              const seek = pendingSeek.current;
+              if (node === video.current && seek && seek.replay === replay && seek.index === segmentIndex) {
+                pendingSeek.current = null;
+                applySeek(node, seek, base);
               }
             }}
-            onTimeUpdate={(event) => setPosition(base + event.currentTarget.currentTime)}
-            onError={() => setVideoError('录像无法加载或尚未完成编码。')}
+            onPlay={(event) => {
+              if (!event.currentTarget.paused) updatePlayback(event.currentTarget, { playing: true });
+            }}
+            onPause={(event) => {
+              if (event.currentTarget.paused) updatePlayback(event.currentTarget, { playing: false });
+            }}
+            onEnded={(event) => {
+              const node = event.currentTarget;
+              if (node !== video.current || !node.ended || scrubbing.current?.replay === replay || pendingSeek.current?.replay === replay) return;
+              const nextSegment = !replay?.video ? segments[segmentIndex + 1] : null;
+              if (nextSegment) seekReplay(nextSegment.start, true, segmentIndex + 1);
+              else updatePlayback(node, { playing: false, time: base + node.currentTime });
+            }}
+            onTimeUpdate={(event) => {
+              const node = event.currentTarget;
+              if (!node.paused && !node.seeking && scrubbing.current?.replay !== replay) updatePlayback(node, { time: base + node.currentTime });
+            }}
+            onError={(event) => {
+              if (replay && event.currentTarget === video.current) setFailedVideo({ replay, index: segmentIndex });
+            }}
             aria-label="历史会话录像"
           />
         ) : null}
-        {!live && !source && posterUrl ? <img src={posterUrl} alt="回放海报帧" /> : null}
+        {!live && !activeReview && !source && posterUrl ? <img src={posterUrl} alt="回放海报帧" /> : null}
 
         {live && emptyLive ? (
           <div className="stage-empty">
             <div className="stage-empty-inner">
               <span className="stage-empty-icon"><Icon name="monitor" size={26} /></span>
-              <h3>{!target ? '未绑定游戏窗口' : !session ? '窗口已找到，尚未附加' : '正在等待新鲜画面'}</h3>
-              <p>
-                {!target
-                  ? '打开游戏库扫描窗口并选用预设，附加后这里会显示真实游戏画面。'
-                  : !session
-                    ? '在游戏库中选用预设并附加窗口，Pi 才能观察画面。'
-                    : '执行端每 200ms 提供最新帧；若画面超时，可手动请求一次观察。'}
-              </p>
+              <h3>{!target ? '未绑定游戏窗口' : !session ? '窗口尚未附加' : '等待游戏画面'}</h3>
               <div className="btn-row" style={{ justifyContent: 'center' }}>
                 {!target || !session ? (
                   <button type="button" className="btn primary" onClick={props.onOpenLibrary}>
@@ -301,7 +410,7 @@ export function Workspace(props: WorkspaceProps) {
                   </button>
                 )}
                 {session ? (
-                  <button type="button" className="btn" onClick={props.onLoadReplay} data-testid="stage-load-replay">
+                  <button type="button" className="btn" onClick={loadReplay} disabled={props.replayLoading} data-testid="stage-load-replay">
                     <Icon name="play" size={14} /> 加载回放
                   </button>
                 ) : null}
@@ -314,19 +423,19 @@ export function Workspace(props: WorkspaceProps) {
           <div className="stage-empty">
             <div className="stage-empty-inner">
               <span className="stage-empty-icon"><Icon name="play" size={26} /></span>
-              <h3>{props.replayLoading ? '正在加载会话录像…' : '尚未加载回放'}</h3>
-              <p>{props.replayError ?? (session ? '从当前会话加载录像、事件与决策证据，或回到实时画面。' : '先附加游戏窗口开始会话，之后可从游戏库或时间轴加载历史回放。')}</p>
+              <h3>{props.replayLoading ? '正在加载录像…' : '未加载回放'}</h3>
+              {props.replayError ? <p>{props.replayError}</p> : null}
               <div className="btn-row" style={{ justifyContent: 'center' }}>
                 {session ? (
-                  <button type="button" className="btn primary" onClick={props.onLoadReplay} disabled={props.replayLoading}>
-                    <Icon name="download" size={14} /> {props.replayLoading ? '加载中…' : '加载当前会话回放'}
+                  <button type="button" className="btn primary" onClick={loadReplay} disabled={props.replayLoading}>
+                    <Icon name="download" size={14} /> 加载回放
                   </button>
                 ) : (
                   <button type="button" className="btn primary" onClick={props.onOpenLibrary}>
                     <Icon name="grid" size={14} /> 打开游戏库
                   </button>
                 )}
-                <button type="button" className="btn" onClick={props.onGoLive} data-testid="stage-go-live">
+                <button type="button" className="btn" onClick={goLive} data-testid="stage-go-live">
                   <Icon name="monitor" size={14} /> 回到实时
                 </button>
               </div>
@@ -336,27 +445,24 @@ export function Workspace(props: WorkspaceProps) {
 
         {!live && source && videoError ? (
           <div className="notice error" style={{ position: 'absolute', bottom: 70, left: 14, right: 14, zIndex: 4 }}>
-            <Icon name="alert" size={14} /> {videoError}
+            <Icon name="alert" size={14} /> 录像无法加载
           </div>
         ) : null}
 
-        {!live && replay && !source && !posterUrl && !props.replayLoading ? (
+        {!live && replay && !activeReview && !source && !posterUrl && !props.replayLoading ? (
           <div className="stage-empty">
             <div className="stage-empty-inner">
               <span className="stage-empty-icon"><Icon name="image" size={26} /></span>
               <h3>录像尚未编码</h3>
-              <p>事件与决策已经保留；可先在时间轴查看取证，录像完成后再播放。</p>
-              <button type="button" className="btn" onClick={props.onGoLive}>回到实时</button>
+              <button type="button" className="btn" onClick={goLive}>回到实时</button>
             </div>
           </div>
         ) : null}
 
         <div className="stage-float-top">
-          <span className={`float-pill ${live ? 'live' : 'replay'}`}>
-            <span className={`dot ${live && previewUrl ? 'pulse' : ''}`} />
-            {live
-              ? previewUrl ? '实时画面 · LIVE 5 Hz' : '实时画面 · 等待中'
-              : `历史回放 · ${formatTime(position)} · 只读`}
+          <span className={`float-pill ${live && !activeReview ? 'live' : 'replay'}`}>
+            <span className={`dot ${live && !activeReview && previewUrl ? 'pulse' : ''}`} />
+            {activeReview ? `取证 · ${formatTime(activeReview.time)}` : live ? (previewUrl ? '实时' : '等待画面') : `回放 · ${formatTime(position)}`}
           </span>
           <div className="float-group">
             <div className="sash-capsule" title="Lumine 2 SASH 双时间尺度记忆水位">
@@ -367,17 +473,17 @@ export function Workspace(props: WorkspaceProps) {
               {info.percent !== null ? <span className="meter-track" aria-hidden="true"><span style={{ width: `${Math.min(100, Math.max(0, info.percent))}%` }} /></span> : null}
             </div>
             <button type="button" className="float-btn" aria-pressed={hud} onClick={() => setHud((value) => !value)}>遥测 HUD</button>
-            {live ? (
+            {live && !activeReview ? (
               <>
                 <button type="button" className="float-btn" onClick={() => void observe()} disabled={!session || observing}>
                   {observing ? '观察中…' : '观察一次'}
                 </button>
-                <button type="button" className="float-btn" onClick={props.onLoadReplay} disabled={!session} data-testid="stage-load-replay-float">
+                <button type="button" className="float-btn" onClick={loadReplay} disabled={!session || props.replayLoading} data-testid="stage-load-replay-float">
                   回放
                 </button>
               </>
             ) : (
-              <button type="button" className="float-btn" onClick={props.onGoLive} data-testid="stage-go-live-float">回到实时 ↗</button>
+              <button type="button" className="float-btn" onClick={goLive} data-testid="stage-go-live-float">回到实时</button>
             )}
           </div>
         </div>
@@ -392,11 +498,7 @@ export function Workspace(props: WorkspaceProps) {
                 type="button"
                 className="btn-xs"
                 aria-pressed={segmentIndex === index}
-                onClick={() => {
-                  pendingSeek.current = segment.start;
-                  setSegmentIndex(index);
-                  setPosition(segment.start);
-                }}
+                onClick={() => seekReplay(segment.start, playing, index)}
                 title={`${formatTime(segment.start)}${segment.duration ? ` · ${segment.duration.toFixed(1)}s` : ''}`}
               >
                 分段 {index + 1}
@@ -444,29 +546,25 @@ export function Workspace(props: WorkspaceProps) {
       <TimelinePanel
         items={props.items}
         total={props.total}
-        currentTime={props.stageMode === 'replay' ? position : preview?.elapsed ?? position}
+        currentTime={activeReview?.time ?? (live ? preview?.elapsed ?? 0 : position)}
         selected={props.selected}
         owner={owner}
         replayMode={!live}
         playing={playing}
         folded={folded}
+        canPlay={live ? Boolean(session) && !props.replayLoading : Boolean(source) && !videoError}
+        canReturnLive={!live || Boolean(activeReview)}
         onFold={setFolded}
         onSelect={(next) => {
           props.onSelect(next);
-          seekTo(next.elapsed);
+          if (live || (replay && !source)) commitReview(next.elapsed, next);
+          else seekReplay(next.elapsed, playing);
         }}
-        onSeek={(seconds) => {
-          const near = [...props.items].reverse().find((entry) => entry.elapsed <= seconds) ?? null;
-          if (near) props.onSelect(near);
-          if (props.stageMode === 'live') {
-            props.onLoadReplay();
-            setPosition(seconds);
-          } else {
-            seekTo(seconds);
-          }
-        }}
+        onSeek={moveCursor}
+        onSeekCommit={commitCursor}
         onPlay={togglePlay}
-        onLoadReplay={props.onLoadReplay}
+        onLoadReplay={loadReplay}
+        onGoLive={goLive}
         onOpenInspector={props.onEvidence}
       />
     </section>

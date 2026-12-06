@@ -69,6 +69,11 @@ function parseFloatOpt(value: string | undefined, name: string): number | undefi
   return parsed;
 }
 
+function parseThinkingMode(value: string): "adaptive" | "instant" {
+  if (value === "adaptive" || value === "instant") return value;
+  throw new UsageError("--thinking-mode 只能是 adaptive 或 instant");
+}
+
 const SSH_OPTIONS: OptionSpec[] = [
   { name: "host", placeholder: "<主机>", description: "远端 SSH 主机名或 IP" },
   { name: "ssh-port", placeholder: "<端口>", description: "SSH 端口（默认 22）" },
@@ -274,6 +279,9 @@ function formatExecution(result: unknown): string {
     `输入发送：${result.input_sent === true ? "是" : "否（零键鼠）"}`,
   ];
   if (Array.isArray(result.slices)) lines.push(`动作切片：${result.slices.length}`);
+  if (typeof result.steps_executed === "number") lines.push(`执行步数：${result.steps_executed}`);
+  if (result.stop_reason) lines.push(`结束原因：${String(result.stop_reason)}`);
+  if (result.after_frame_url) lines.push(`执行后画面：${String(result.after_frame_url)}`);
   if (typeof result.duration === "number") lines.push(`耗时：${result.duration} 秒`);
   if (result.error) lines.push(`错误：${String(result.error)}`);
   if (result.released === true) lines.push("已释放按键");
@@ -526,12 +534,18 @@ export const COMMANDS: CommandSpec[] = [
   {
     key: "model config",
     tokens: ["model", "config"],
-    summary: "读取或保存 Lumine 2 启动参数、默认模型与远端 GPU 配置",
-    usage: "lumine-cli model config [--backend local|remote] [--model-dir <目录>] [--endpoint <url>] [--mode reasoning|instant] [--max-len <tokens>]",
+    summary: "读取或保存推理 API 档案和部署参数",
+    usage: "lumine-cli model config [--api-profile <id>] [--endpoint <url>] [--protocol lumine_sash|openai_compat] [--thinking-mode adaptive|instant]",
     options: [
       { name: "backend", placeholder: "<local|remote>", description: "运行模式（local / remote）" },
       { name: "model-dir", placeholder: "<目录>", description: "设为默认本地模型目录" },
       { name: "endpoint", placeholder: "<url>", description: "本机或远端 HTTP(S) 端点" },
+      { name: "api-profile", placeholder: "<id>", description: "选择档案，或配合 API 选项保存该档案" },
+      { name: "api-label", placeholder: "<名称>", description: "档案显示名称" },
+      { name: "protocol", placeholder: "<lumine_sash|openai_compat>", description: "推理 API 协议" },
+      { name: "thinking-mode", placeholder: "<adaptive|instant>", description: "默认推理思考模式" },
+      { name: "api-model", placeholder: "<模型>", description: "OpenAI 兼容接口的模型标识" },
+      { name: "api-token-env", placeholder: "<变量>", description: "从指定环境变量读取 API 令牌，空值清除" },
       ...LAUNCH_OPTIONS,
       ...SSH_OPTIONS,
     ],
@@ -542,6 +556,25 @@ export const COMMANDS: CommandSpec[] = [
       if (ctx.options.backend) args.backend = ctx.options.backend;
       if (ctx.options["model-dir"]) args.active_model_dir = ctx.options["model-dir"];
       if (ctx.options.endpoint) args.endpoint = ctx.options.endpoint;
+      const { options } = ctx;
+      const profile = options["api-profile"];
+      const inference: Record<string, string> = {};
+      if (options["api-label"]) inference.label = options["api-label"];
+      if (options.protocol) {
+        if (!["lumine_sash", "openai_compat"].includes(options.protocol)) throw new UsageError("--protocol 无效");
+        inference.protocol = options.protocol;
+      }
+      if (options["thinking-mode"]) inference.thinking_mode = parseThinkingMode(options["thinking-mode"]);
+      if (options["api-model"]) inference.model = options["api-model"];
+      if (options["api-token-env"]) {
+        const token = process.env[options["api-token-env"]];
+        if (token === undefined) throw new UsageError("--api-token-env 指定的环境变量未设置");
+        args.api_token = token;
+      }
+      if (Object.keys(inference).length || (profile && options.endpoint)) {
+        if (profile) inference.id = profile;
+        args.inference_api = inference;
+      } else if (profile) args.active_api_profile = profile;
       const launchOptions = parseLaunchOptions(ctx);
       if (launchOptions) args.launch_options = launchOptions;
       const sshConfig = parseSshOptions(ctx);
@@ -619,11 +652,15 @@ export const COMMANDS: CommandSpec[] = [
   {
     key: "execute",
     tokens: ["execute"],
-    summary: "在玩家授权下执行短时子目标",
-    usage: "lumine-cli execute <指令> [--session-id <id>]",
+    summary: "在可信工作台的委托和外部授权下执行多步子目标",
+    usage: "lumine-cli execute <指令> [--session-id <id>] [--max-steps <步数>] [--max-seconds <秒>]",
     options: [
       { name: "instruction", placeholder: "<文本>", description: "短时指令" },
       SESSION_OPTION,
+      { name: "max-steps", placeholder: "<1..40>", description: "最多推理步数" },
+      { name: "max-seconds", placeholder: "<1..25>", description: "执行时间上限（秒）" },
+      { name: "thinking-mode", placeholder: "<adaptive|instant>", description: "覆盖默认思考模式" },
+      { name: "reset", placeholder: "<true|false>", description: "执行前重置 SASH 上下文" },
     ],
     positionals: [{ name: "instruction", description: "短时指令", required: true }],
     build(ctx) {
@@ -634,10 +671,23 @@ export const COMMANDS: CommandSpec[] = [
         ? ctx.positionals.join(" ")
         : ctx.options.instruction;
       if (!instruction) throw new UsageError("execute 需要短时指令");
-      return {
-        operation: "execute_subgoal",
-        args: { ...sessionArgs(ctx), instruction },
-      };
+      const args: Record<string, unknown> = { ...sessionArgs(ctx), instruction };
+      const steps = parseIntOpt(ctx.options["max-steps"], "max-steps");
+      if (steps !== undefined) {
+        if (steps < 1 || steps > 40) throw new UsageError("--max-steps 必须在 1 到 40 之间");
+        args.max_steps = steps;
+      }
+      const seconds = parseFloatOpt(ctx.options["max-seconds"], "max-seconds");
+      if (seconds !== undefined) {
+        if (seconds < 1 || seconds > 25) throw new UsageError("--max-seconds 必须在 1 到 25 之间");
+        args.max_seconds = seconds;
+      }
+      if (ctx.options["thinking-mode"]) args.thinking_mode = parseThinkingMode(ctx.options["thinking-mode"]);
+      if (ctx.options.reset !== undefined) {
+        if (!["true", "false"].includes(ctx.options.reset)) throw new UsageError("--reset 只能是 true 或 false");
+        args.reset = ctx.options.reset === "true";
+      }
+      return { operation: "execute_subgoal", args };
     },
     format: formatExecution,
   },
@@ -680,12 +730,13 @@ export const COMMANDS: CommandSpec[] = [
   {
     key: "agent prompt",
     tokens: ["agent", "prompt"],
-    summary: "把长时目标委托给内置 Pi",
-    usage: "lumine-cli agent prompt <目标> [--run-id <id>] [--thread-id <id>]",
+    summary: "在可信工作台的委托和外部授权下把长时目标交给 Pi",
+    usage: "lumine-cli agent prompt <目标> [--session-id <id>] [--run-id <id>] [--thread-id <id>]",
     options: [
       { name: "text", placeholder: "<目标>", description: "委托目标" },
       { name: "run-id", placeholder: "<id>", description: "指定运行标识" },
       { name: "thread-id", placeholder: "<id>", description: "指定对话线程" },
+      SESSION_OPTION,
     ],
     positionals: [{ name: "text", description: "委托目标", required: true }],
     build(ctx) {
@@ -694,7 +745,7 @@ export const COMMANDS: CommandSpec[] = [
       }
       const text = ctx.positionals.length ? ctx.positionals.join(" ") : ctx.options.text;
       if (!text) throw new UsageError("agent prompt 需要委托目标");
-      const args: Record<string, unknown> = { text };
+      const args: Record<string, unknown> = { ...sessionArgs(ctx), text };
       if (ctx.options["run-id"]) args.run_id = ctx.options["run-id"];
       if (ctx.options["thread-id"]) args.thread_id = ctx.options["thread-id"];
       return { operation: "delegate_goal", args };

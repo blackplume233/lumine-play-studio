@@ -8,6 +8,8 @@ import re
 import tempfile
 from pathlib import Path
 
+from game_context import StaticGameContext
+
 
 IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
@@ -60,6 +62,9 @@ def load_extension(source: Path) -> dict:
             _matching(profile["playnite_id"], PLAYNITE_ID, "playnite_id")
         if "window_title" in profile:
             _text(profile["window_title"], "window_title")
+        if "game_context" in profile and profile["game_context"] is None:
+            raise ValueError("game_context 必须是对象")
+        profile["game_context"] = StaticGameContext.parse(profile.get("game_context")).snapshot()
     data["sha256"] = hashlib.sha256(raw).hexdigest()
     return data
 

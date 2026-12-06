@@ -3,16 +3,18 @@ import { EventType } from '@ag-ui/core';
 
 export { EventType };
 
-export function redact(value) {
-  if (Array.isArray(value)) return value.map(redact);
+export function redact(value, secrets = []) {
+  if (Array.isArray(value)) return value.map((item) => redact(item, secrets));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).filter(([key]) => !/^(?:api[-_]?key|remote[-_]?api[-_]?token|access[-_]?token|refresh[-_]?token|authorization|credential[s]?|password|secret)$/i.test(key))
-      .map(([key, item]) => [key, redact(item)]));
+    return Object.fromEntries(Object.entries(value)
+      .filter(([key]) => !/^(?:api[-_]?key|(?:remote[-_]?)?api[-_]?token|access[-_]?token|refresh[-_]?token|token|authorization|credential[s]?|password|secret)$/i.test(key))
+      .map(([key, item]) => [key, typeof item === 'string' && ['image', 'after_image', 'blob'].includes(key) ? item : redact(item, secrets)]));
   }
   if (typeof value !== 'string') return value;
-  return value
-    .replace(/\b(?:Bearer\s+[a-z0-9_.~+/=-]{8,}|(?:sk|sk-ant|ghp|xox[baprs])[-_][A-Za-z0-9_-]{12,})\b/gi, '[已脱敏]')
-    .replace(/(\b(?:api[_ -]?key|access[_ -]?token|password|secret)\s*["']?\s*[=:]\s*["']?)[^\s"',;}]+/gi, '$1[已脱敏]');
+  return secrets.reduce((safe, secret) => secret.length >= 8 ? safe.replaceAll(secret, '[已脱敏]')
+    : safe === secret ? '[已脱敏]' : safe, value)
+    .replace(/\b(?:Bearer\s+[a-z0-9_.~+/=-]+|(?:sk|sk-ant|ghp|xox[baprs])[-_][A-Za-z0-9_-]{12,})\b/gi, '[已脱敏]')
+    .replace(/(\b(?:api[_ -]?(?:key|token)|access[_ -]?token|refresh[_ -]?token|password|secret)\s*["']?\s*[=:]\s*["']?)[^\s"',;}]+/gi, '$1[已脱敏]');
 }
 
 export class AgentRun {
@@ -72,7 +74,7 @@ export class AgentRun {
   finish({ text, error, cancelled } = {}) {
     if (!this.#emittedText && text && !error && !cancelled) this.delta(text);
     this.#endContent();
-    if (error) this.send(EventType.RUN_ERROR, { message: error });
+    if (error) this.send(EventType.RUN_ERROR, { message: redact(error) });
     else this.send(EventType.RUN_FINISHED, { runId: this.runId, threadId: this.threadId, result: cancelled ? { cancelled } : undefined });
   }
 }

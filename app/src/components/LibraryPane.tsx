@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useConnection, useControlClient, useNotify, useStudioState } from '../lib/use-control';
-import type { Extension, SessionSummary, WindowCandidate } from '../lib/types';
+import type { Extension, Profile, SessionSummary, WindowCandidate } from '../lib/types';
 import { formatDate, normalizeExtensions, normalizeSessions, normalizeWindows } from '../lib/normalize';
 import { Icon } from '../lib/icons';
 
@@ -9,11 +9,8 @@ interface LibraryPaneProps {
   onReplay: (sessionId: string) => void;
 }
 
-function presetLabel(extensions: Extension[], extensionId?: string, profileId?: string): string {
-  if (!extensionId || !profileId) return '未知预设';
-  const extension = extensions.find((item) => item.extension_id === extensionId);
-  const profile = extension?.profiles.find((item) => item.profile_id === profileId);
-  return [extension?.label ?? extensionId, profile?.label ?? profileId].join(' · ');
+function windowId(window: { hwnd: number; pid: number }) {
+  return `HWND 0x${window.hwnd.toString(16).toUpperCase()} · PID ${window.pid}`;
 }
 
 export function LibraryPane({ onOpenChat, onReplay }: LibraryPaneProps) {
@@ -29,13 +26,15 @@ export function LibraryPane({ onOpenChat, onReplay }: LibraryPaneProps) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
   const [importPath, setImportPath] = useState('');
-  const [launchPath, setLaunchPath] = useState('');
-  const [selected, setSelected] = useState(statePreset);
+  const [launchPaths, setLaunchPaths] = useState<Record<string, string>>({});
+  const [profileChoices, setProfileChoices] = useState<Record<string, string>>({});
+  const [windowChoices, setWindowChoices] = useState<Record<string, number>>({});
   const [confirmFinish, setConfirmFinish] = useState(false);
   const connected = connection === 'online';
+  const blocked = !connected ? '控制内核未连接' : busy ? '正在处理游戏库操作' : undefined;
 
   const refresh = async () => {
     if (!connected) return;
@@ -54,7 +53,9 @@ export function LibraryPane({ onOpenChat, onReplay }: LibraryPaneProps) {
       setFailure(presetResult.reason instanceof Error ? presetResult.reason.message : '读取预设失败');
     }
     if (windowResult.status === 'fulfilled') setWindows(normalizeWindows(windowResult.value));
+    else setFailure((previous) => previous ?? String(windowResult.reason));
     if (sessionResult.status === 'fulfilled') setSessions(normalizeSessions(sessionResult.value));
+    else setFailure((previous) => previous ?? String(sessionResult.reason));
     setLoading(false);
   };
 
@@ -65,317 +66,229 @@ export function LibraryPane({ onOpenChat, onReplay }: LibraryPaneProps) {
   }, [connected]);
 
   useEffect(() => {
-    setSelected(statePreset);
-  }, [statePreset?.extension_id, statePreset?.profile_id]);
+    setConfirmFinish(false);
+  }, [session]);
 
-  const currentLabel = useMemo(() => {
-    if (!statePreset) return '未绑定预设';
-    return presetLabel(extensions, statePreset.extension_id, statePreset.profile_id);
-  }, [extensions, statePreset]);
+  const act = async (id: string, fallback: string, action: () => Promise<void>) => {
+    setBusy(id);
+    setFailure(null);
+    try {
+      await action();
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : fallback);
+    } finally {
+      setBusy(null);
+    }
+  };
 
-  const attach = async (window: WindowCandidate) => {
-    if (!window.extension_id || !window.profile_id) {
-      notify('这个窗口没有匹配的预设，请先导入或修正扩展。', 'error');
+  const attach = (window: WindowCandidate) => act(`attach-${window.hwnd}`, '附加失败', async () => {
+    await client.rpc('attach_window', {
+      hwnd: window.hwnd,
+      extension_id: window.extension_id,
+      profile_id: window.profile_id,
+    }, { timeoutMs: 60_000 });
+    notify(`已附加 ${window.title}`, 'success');
+    onOpenChat();
+  });
+
+  const selectProfile = (extensionId: string, profileId: string, attached: boolean) => {
+    if (!attached) {
+      setProfileChoices((choices) => ({ ...choices, [extensionId]: profileId }));
       return;
     }
-    setBusy(`attach-${window.hwnd}`);
-    setFailure(null);
-    try {
-      await client.rpc('attach_window', {
-        hwnd: window.hwnd,
-        extension_id: window.extension_id,
-        profile_id: window.profile_id,
-      }, { timeoutMs: 60_000 });
-      notify(`已附加「${window.title}」并开始会话。`, 'success');
-      onOpenChat();
-    } catch (error) {
-      const text = error instanceof Error ? error.message : '附加失败';
-      setFailure(text);
-      notify(text, 'error');
-    } finally {
-      setBusy(null);
-    }
+    void act('select', '切换预设失败', async () => {
+      await client.rpc('select_preset', { extension_id: extensionId, profile_id: profileId }, { timeoutMs: 60_000 });
+      setProfileChoices((choices) => ({ ...choices, [extensionId]: profileId }));
+      notify('已切换会话预设', 'success');
+      await refresh();
+    });
   };
 
-  const selectPreset = async (extension: Extension, profileId: string) => {
-    const next = { extension_id: extension.extension_id, profile_id: profileId };
-    setSelected(next);
-    setBusy('select');
-    setFailure(null);
-    try {
-      const result = await client.rpc<Record<string, unknown>>('select_preset', next, { timeoutMs: 60_000 });
-      const active = Boolean(result && (result as { session_id?: string }).session_id);
-      notify(active ? '预设已切换，旧授权已作废并重新绑定。' : '已选用预设；附加窗口后开始会话。', 'success');
-      await refresh();
-    } catch (error) {
-      const text = error instanceof Error ? error.message : '切换预设失败';
-      setFailure(text);
-      notify(text, 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
+  const importExtension = () => act('import', '导入失败', async () => {
+    await client.rpc('import_extension', { path: importPath.trim() }, { timeoutMs: 30_000 });
+    setImportPath('');
+    setImportOpen(false);
+    notify('扩展已导入', 'success');
+    await refresh();
+  });
 
-  const importExtension = async () => {
-    if (!importPath.trim()) return;
-    setBusy('import');
-    setFailure(null);
-    try {
-      const result = await client.rpc<Record<string, unknown>>('import_extension', { path: importPath.trim() }, { timeoutMs: 30_000 });
-      const label = typeof result.label === 'string' ? result.label : typeof result.extension_id === 'string' ? result.extension_id : '扩展';
-      setMessage(`已导入 ${label}`);
-      setImportPath('');
-      notify('扩展已导入，可立即选用其预设。', 'success');
-      await refresh();
-    } catch (error) {
-      const text = error instanceof Error ? error.message : '导入失败';
-      setFailure(text);
-      notify(text, 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
+  const launch = (extension: Extension, profile: Profile, path: string) => act(`launch-${extension.extension_id}`, '启动失败', async () => {
+    await client.rpc('launch_game', {
+      extension_id: extension.extension_id,
+      profile_id: profile.profile_id,
+      ...(path ? { path } : {}),
+    }, { timeoutMs: 60_000 });
+    notify('已启动游戏。窗口打开后可重新扫描。', 'success');
+    await refresh();
+  });
 
-  const launch = async () => {
-    if (!selected) {
-      notify('请先选择一个预设。', 'error');
-      return;
-    }
-    setBusy('launch');
-    setFailure(null);
-    try {
-      await client.rpc('launch_game', { ...selected, ...(launchPath.trim() ? { path: launchPath.trim() } : {}) }, { timeoutMs: 60_000 });
-      notify('已发送启动请求；窗口出现后重新扫描并附加。', 'success');
-      await refresh();
-    } catch (error) {
-      const text = error instanceof Error ? error.message : '启动失败';
-      setFailure(text);
-      notify(text, 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
+  const finish = () => act('finish', '结束会话失败', async () => {
+    await client.rpc('finish_session', {}, { timeoutMs: 300_000 });
+    setConfirmFinish(false);
+    notify('会话已结束', 'success');
+    await refresh();
+  });
 
-  const finish = async () => {
-    setBusy('finish');
-    setFailure(null);
-    try {
-      await client.rpc('finish_session', {}, { timeoutMs: 300_000 });
-      setConfirmFinish(false);
-      notify('当前会话已结束并完成录像收尾。', 'success');
-      await refresh();
-    } catch (error) {
-      const text = error instanceof Error ? error.message : '结束会话失败';
-      setFailure(text);
-      notify(text, 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
+  const activeExtension = session && target ? statePreset?.extension_id ?? target.extension_id : undefined;
+  const activeProfile = statePreset?.profile_id ?? target?.profile_id;
+  const sessionActions = (
+    <div className="btn-row">
+      <button type="button" className="btn primary" onClick={onOpenChat}>进入任务</button>
+      {confirmFinish ? (
+        <>
+          <button type="button" className="btn danger" title={blocked} disabled={Boolean(blocked)} onClick={() => void finish()}>
+            {busy === 'finish' ? '收尾中…' : '确认结束'}
+          </button>
+          <button type="button" className="btn" disabled={busy === 'finish'} onClick={() => setConfirmFinish(false)}>取消</button>
+        </>
+      ) : (
+        <button type="button" className="btn" title={blocked} disabled={Boolean(blocked)} onClick={() => setConfirmFinish(true)}>结束会话</button>
+      )}
+    </div>
+  );
 
   return (
-    <section className="pane" aria-label="游戏库与窗口绑定">
+    <section className="pane library-page" aria-label="游戏库">
       <header className="pane-titlebar">
-        <h2>游戏库与窗口绑定</h2>
-        <span className={`pill-tag ${session ? 'green' : 'grey'}`}>{session ? '已附加' : '未附加'}</span>
+        <h2>游戏库</h2>
+        <div className="btn-row">
+          <button type="button" className="btn-xs" title={blocked} disabled={Boolean(blocked) || loading} onClick={() => void refresh()}>
+            <Icon name="refresh" size={12} className={loading ? 'spin' : undefined} /> 扫描窗口
+          </button>
+          <button type="button" className="btn-xs" aria-expanded={importOpen} aria-controls="extension-import" onClick={() => setImportOpen(!importOpen)}>
+            <Icon name="upload" size={12} /> 导入扩展 JSON
+          </button>
+        </div>
       </header>
       <div className="pane-body stack">
-        {!connected ? (
-          <div className="notice warn">
-            <Icon name="wifi" size={14} />
-            <span>控制内核未连接，窗口扫描、预设导入与启动均不可用。</span>
-          </div>
+        {importOpen ? (
+          <form id="extension-import" className="library-import field-row" onSubmit={(event) => {
+            event.preventDefault();
+            if (importPath.trim() && !blocked) void importExtension();
+          }}>
+            <label className="field">
+              JSON 文件绝对路径
+              <input autoFocus value={importPath} onChange={(event) => setImportPath(event.target.value)} spellCheck={false} />
+            </label>
+            <button type="submit" className="btn primary" title={blocked} disabled={Boolean(blocked) || !importPath.trim()}>
+              {busy === 'import' ? '导入中…' : '导入'}
+            </button>
+          </form>
         ) : null}
         {failure ? <div className="notice error" role="alert">{failure}</div> : null}
-        {message ? <div className="notice success">{message}</div> : null}
+        {errors.length ? <div className="notice error" role="alert">{errors.map((item) => `${item.file} · ${item.error}`).join('；')}</div> : null}
 
-        {session && target ? (
-          <article className="box">
-            <div className="game-cover" aria-hidden="true" />
-            <div className="box-pad">
-              <div className="box-head">
+        <div className="game-grid" aria-label="已安装扩展">
+          {session && target && !extensions.some((item) => item.extension_id === activeExtension) ? (
+            <article className="game-card box">
+              <div className="game-card-head">
                 <h3>{target.title}</h3>
                 <span className="pill-tag green">控制中</span>
+                <span className="mono muted">{windowId(target)}</span>
               </div>
-              <p className="mono" style={{ fontSize: 11 }}>
-                PID {target.pid} · HWND 0x{target.hwnd.toString(16).toUpperCase()} · 会话 {session.slice(0, 8)}
-              </p>
-              <div className="kv-list">
-                <div className="kv-tile"><small>当前预设</small><strong>{currentLabel}</strong></div>
-                <div className="kv-tile"><small>启动来源</small><strong>{target.executable ?? '进程附加'}</strong></div>
-              </div>
-              <div className="btn-row">
-                <button type="button" className="btn primary" onClick={onOpenChat}>返回协同任务</button>
-                {confirmFinish ? (
-                  <>
-                    <button type="button" className="btn danger" disabled={busy !== null} onClick={() => void finish()}>
-                      {busy === 'finish' ? '收尾中…' : '确认结束会话'}
-                    </button>
-                    <button type="button" className="btn" onClick={() => setConfirmFinish(false)}>取消</button>
-                  </>
-                ) : (
-                  <button type="button" className="btn" onClick={() => setConfirmFinish(true)} disabled={busy !== null}>
-                    结束会话
-                  </button>
-                )}
-              </div>
-              {confirmFinish ? <p className="muted" style={{ fontSize: 11 }}>结束会停止采集、授权与执行并完成录像收尾，之后可回放同局证据。</p> : null}
-            </div>
-          </article>
-        ) : null}
-
-        <article className="box">
-          <div className="box-pad">
-            <div className="box-head">
-              <h3>已打开的窗口</h3>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button type="button" className="btn-xs" onClick={() => void refresh()} disabled={!connected || loading}>
-                  <Icon name="refresh" size={12} className={loading ? 'spin' : undefined} /> 重检
-                </button>
-              </div>
-            </div>
-            {windows.length ? (
-              <div className="stack" style={{ gap: 6 }}>
-                {windows.map((window) => {
-                  const key = `${window.hwnd}-${window.extension_id}-${window.profile_id}`;
-                  const isCurrent = target?.hwnd === window.hwnd && target?.pid === window.pid;
-                  return (
-                    <div className="window-row" key={key}>
-                      <span className="dot" style={{ color: isCurrent ? 'var(--green)' : 'var(--muted)' }} />
-                      <div className="grow">
-                        <strong>{window.title}</strong>
-                        <small>
-                          HWND 0x{window.hwnd.toString(16).toUpperCase()} · PID {window.pid} · {presetLabel(extensions, window.extension_id, window.profile_id)}
-                        </small>
-                      </div>
+              <div className="box-pad game-card-actions">{sessionActions}</div>
+            </article>
+          ) : null}
+          {extensions.map((extension) => {
+            const id = extension.extension_id;
+            const attached = activeExtension === id;
+            const gameWindows = windows.filter((window) => window.extension_id === id);
+            const preferred = attached ? activeProfile : profileChoices[id] ?? (statePreset?.extension_id === id ? statePreset.profile_id : gameWindows[0]?.profile_id);
+            const profile = extension.profiles.find((item) => item.profile_id === preferred) ?? extension.profiles[0];
+            const candidates = gameWindows.filter((window) => window.profile_id === profile?.profile_id);
+            const candidateKey = `${id}/${profile?.profile_id ?? ''}`;
+            const candidate = candidates.find((window) => window.hwnd === windowChoices[candidateKey]) ?? candidates[0];
+            const launchPath = launchPaths[candidateKey] ?? '';
+            const shortcut = Boolean(profile?.steam_app_id || profile?.playnite_id);
+            const profileInfo = [profile?.controls, profile?.scenario].filter(Boolean).join(' · ');
+            const detected = gameWindows.length > 0;
+            return (
+              <article className="game-card box" key={id}>
+                <div className="game-card-head">
+                  <h3>{extension.label}</h3>
+                  <span className={`pill-tag ${attached ? 'green' : detected ? 'blue' : 'grey'}`}>
+                    {attached ? '控制中' : detected ? '已检测到窗口' : '未运行'}
+                  </span>
+                  <span className="mono muted">{id} · v{extension.version}</span>
+                </div>
+                <div className="box-pad game-card-actions">
+                  {profile && extension.profiles.length > 1 ? (
+                    <label className="field" title={profileInfo}>
+                      预设
+                      <select value={profile.profile_id} disabled={Boolean(blocked)} onChange={(event) => selectProfile(id, event.target.value, attached)}>
+                        {extension.profiles.map((item) => {
+                          const matches = item.profile_id === activeProfile || gameWindows.some((window) =>
+                            window.profile_id === item.profile_id && window.hwnd === target?.hwnd && window.pid === target?.pid && window.started === target?.started);
+                          return <option key={item.profile_id} value={item.profile_id} disabled={attached && !matches}>{item.label}</option>;
+                        })}
+                      </select>
+                    </label>
+                  ) : profile ? <span className="game-profile" title={profileInfo}><Icon name="settings" size={13} /> {profile.label}</span> : null}
+                  {profileInfo ? <p className="game-profile-note" title={profileInfo}>{profileInfo}</p> : null}
+                  {attached && target ? <span className="game-window-id mono" title={target.title}>{windowId(target)}</span> : null}
+                  {!attached && candidate && candidates.length > 1 ? (
+                    <label className="field">
+                      匹配窗口
+                      <select value={candidate.hwnd} onChange={(event) => setWindowChoices((choices) => ({ ...choices, [candidateKey]: Number(event.target.value) }))}>
+                        {candidates.map((window) => <option key={window.hwnd} value={window.hwnd}>{window.title} · {windowId(window)}</option>)}
+                      </select>
+                    </label>
+                  ) : null}
+                  {!attached && candidate ? <span className="game-window-id mono" title={candidate.title}>{windowId(candidate)}</span> : null}
+                  {!attached && !candidate && profile && !shortcut ? (
+                    <label className="field">
+                      可执行文件路径
+                      <input
+                        value={launchPath}
+                        onChange={(event) => setLaunchPaths((paths) => ({ ...paths, [candidateKey]: event.target.value }))}
+                        placeholder={profile.executable}
+                        spellCheck={false}
+                      />
+                    </label>
+                  ) : null}
+                  <div className="game-primary">
+                    {attached ? sessionActions : candidate ? (
+                      <button type="button" className="btn primary" title={blocked} disabled={Boolean(blocked)} onClick={() => void attach(candidate)}>
+                        <Icon name="monitor" size={14} /> {busy === `attach-${candidate.hwnd}` ? '附加中…' : '附加窗口'}
+                      </button>
+                    ) : (
                       <button
                         type="button"
-                        className="btn-xs"
-                        disabled={busy !== null || isCurrent}
-                        onClick={() => void attach(window)}
-                        title={isCurrent ? '当前已绑定此窗口' : '以该窗口匹配的预设附加并开始会话'}
+                        className="btn primary"
+                        title={blocked ?? (!profile ? '此扩展没有可用预设' : !shortcut && !launchPath.trim() ? '请输入可执行文件绝对路径' : undefined)}
+                        disabled={Boolean(blocked) || !profile || (!shortcut && !launchPath.trim())}
+                        onClick={() => { if (profile) void launch(extension, profile, shortcut ? '' : launchPath.trim()); }}
                       >
-                        {busy === `attach-${window.hwnd}` ? '附加中…' : isCurrent ? '已绑定' : '附加'}
+                        <Icon name="play" size={14} /> {busy === `launch-${id}` ? '启动中…' : '启动游戏'}
                       </button>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="empty-block">
-                <Icon name="monitor" size={18} />
-                <strong>{loading ? '正在扫描窗口…' : '尚未发现匹配窗口'}</strong>
-                <span>启动游戏或附加已打开的窗口后重新扫描。窗口匹配来自当前扩展预设的可执行文件与标题条件。</span>
-              </div>
-            )}
-            <div className="field-row" style={{ marginTop: 4 }}>
-              <label className="field">
-                启动路径（可选，需与预设可执行文件匹配）
-                <input value={launchPath} onChange={(event) => setLaunchPath(event.target.value)} placeholder="D:\Games\SamsaraRoom.exe" spellCheck={false} />
-              </label>
-              <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-                <button type="button" className="btn" onClick={() => void launch()} disabled={!connected || !selected || busy !== null}>
-                  <Icon name="play" size={13} /> 启动游戏
-                </button>
-              </div>
-            </div>
-          </div>
-        </article>
-
-        <article className="box">
-          <div className="box-pad">
-            <div className="box-head">
-              <h3>声明式预设</h3>
-              <span className="mono muted" style={{ fontSize: 11 }}>{extensions.length} 个扩展</span>
-            </div>
-            {extensions.length ? (
-              <div className="stack" style={{ gap: 6 }}>
-                {extensions.map((extension) => (
-                  <div key={extension.extension_id} className="stack" style={{ gap: 5 }}>
-                    <div className="box-head">
-                      <h3 style={{ fontSize: 12 }}>{extension.label}</h3>
-                      <span className="mono muted" style={{ fontSize: 10.5 }}>{extension.extension_id} · v{extension.version}</span>
-                    </div>
-                    {extension.profiles.map((profile) => {
-                      const active = selected?.extension_id === extension.extension_id && selected.profile_id === profile.profile_id;
-                      return (
-                        <div className="preset-row" key={profile.profile_id} data-selected={active}>
-                          <div className="grow">
-                            <strong>{profile.label}</strong>
-                            <small>{profile.profile_id}{profile.executable ? ` · ${profile.executable}` : ''}{profile.steam_app_id ? ` · Steam ${profile.steam_app_id}` : ''}</small>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn-xs"
-                            aria-pressed={active}
-                            disabled={!connected || busy !== null}
-                            onClick={() => void selectPreset(extension, profile.profile_id)}
-                          >
-                            {busy === 'select' && active ? '切换中…' : active ? '已选用' : '选用'}
-                          </button>
-                        </div>
-                      );
-                    })}
+                    )}
                   </div>
-                ))}
-              </div>
-            ) : (
-              <div className="empty-block">
-                <Icon name="grid" size={18} />
-                <strong>{loading ? '正在读取预设…' : '没有可用扩展'}</strong>
-                <span>导入符合 schema_version 1 的声明式扩展后即可在游戏库中选用。</span>
-              </div>
-            )}
-            {errors.length ? (
-              <div className="notice error" role="alert">
-                <Icon name="alert" size={14} />
-                <span>{errors.map((item) => `${item.file}: ${item.error}`).join('；')}</span>
-              </div>
-            ) : null}
-            <div className="field-row">
-              <label className="field">
-                导入扩展 JSON 的绝对路径
-                <input value={importPath} onChange={(event) => setImportPath(event.target.value)} placeholder="C:\Users\you\extensions\game.json" spellCheck={false} />
-              </label>
-              <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-                <button type="button" className="btn" onClick={() => void importExtension()} disabled={!connected || !importPath.trim() || busy !== null}>
-                  <Icon name="upload" size={13} /> 导入扩展
-                </button>
-              </div>
-            </div>
-            <p className="muted" style={{ fontSize: 11 }}>选用预设会先撤销旧授权并释放输入；已开始的任务不会改写历史录像。启动要求绝对路径且文件名与预设一致。</p>
-          </div>
-        </article>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+        {!extensions.length && !(session && target) ? (
+          <p className="empty-hint">{loading ? '正在读取游戏库…' : '没有可用扩展'}</p>
+        ) : null}
 
-        <article className="box">
-          <div className="box-pad">
-            <div className="box-head">
-              <h3>历史会话</h3>
-              <span className="mono muted" style={{ fontSize: 11 }}>{sessions.length} 条</span>
-            </div>
-            {sessions.length ? (
-              <div className="stack" style={{ gap: 6 }}>
-                {sessions.slice(0, 8).map((item) => (
-                  <div className="session-row" key={item.id}>
-                    <div>
-                      <strong>{item.title}</strong>
-                      <small className="mono">{formatDate(item.createdAt)} · {item.extension_id ?? '未知扩展'} · {item.id.slice(0, 8)}</small>
-                    </div>
-                    <button type="button" className="btn-xs" onClick={() => onReplay(item.id)} disabled={!connected}>
-                      <Icon name="play" size={12} /> 回放
-                    </button>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="empty-block">
-                <Icon name="clock" size={18} />
-                <strong>{loading ? '正在读取会话…' : '还没有历史会话'}</strong>
-                <span>附加窗口并开始任务后，录像、决策和取证会保存在本机。</span>
-              </div>
-            )}
+        <section className="library-history" aria-labelledby="library-history-title">
+          <div className="box-head">
+            <h3 id="library-history-title">历史会话</h3>
+            <span className="pill-tag grey">{sessions.length} 条</span>
           </div>
-        </article>
+          {sessions.length ? sessions.map((item) => (
+            <div className="session-row" key={item.id}>
+              <div>
+                <strong>{item.title}</strong>
+                <small className="mono">{[formatDate(item.createdAt), item.extension_id, item.id.slice(0, 8)].filter(Boolean).join(' · ')}</small>
+              </div>
+              <button type="button" className="btn-xs" title={!connected ? '控制内核未连接' : undefined} onClick={() => onReplay(item.id)} disabled={!connected}>
+                <Icon name="play" size={12} /> 回放
+              </button>
+            </div>
+          )) : <p className="empty-hint">暂无历史会话</p>}
+        </section>
       </div>
     </section>
   );

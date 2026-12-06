@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "extension_id": "petit-planet",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "target_id": "petit-planet",
   "label": "星布谷地",
   "profiles": [
@@ -12,7 +12,20 @@
       "pi_prompt": "先确认《星布谷地》处于可操作的角色探索或星球生活场景；如遇登录、更新、充值或弹窗提示请立即停止并交还玩家。每次执行短时移动或交互后都重新观察画面确认进展，遇到不确定界面或复杂菜单时交还玩家。",
       "lumine_prompt": "Game: Petit Planet (星布谷地). It is a cozy 3D life-simulation and exploration game. Use W/A/S/D for movement, mouse for camera and clicking UI prompts, and on-screen interaction keys. Never click login, payment, settings reset, or destructive delete dialogs.",
       "controls": "W/A/S/D 移动，鼠标控制视角与点击，交互键按画面提示为准。",
-      "scenario": "在星球场景中自由移动、采集或与角色互动，遇未知弹窗交还玩家。"
+      "scenario": "在星球场景中自由移动、采集或与角色互动，遇未知弹窗交还玩家。",
+      "game_context": {
+        "cursor_unlock": { "mode": "hold", "key": "ctrl" },
+        "text_input": { "mode": "auto" },
+        "semantic_bindings": {
+          "dialogue_advance_keys": ["space", "f"],
+          "choice_keys": ["1", "2", "3", "4"],
+          "confirm_keys": ["enter", "f"],
+          "cancel_keys": ["esc"]
+        },
+        "safety_fences": {
+          "forbidden_intents": ["login", "update", "payment", "purchase", "delete_account", "reset_settings"]
+        }
+      }
     }
   ]
 }

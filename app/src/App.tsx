@@ -22,13 +22,12 @@ import { Workspace } from './components/Workspace';
 import { Inspector } from './components/Inspector';
 import { EdgePill, OverlayHeader } from './components/OverlayChrome';
 
-type Pane = 'chat' | 'library' | 'logs' | 'settings';
+type Pane = 'chat' | 'library' | 'settings';
 
-const PANES: { id: Pane; label: string; icon: 'chat' | 'grid' | 'file' | 'settings'; controls: string }[] = [
-  { id: 'chat', label: '任务', icon: 'chat', controls: 'pane-chat' },
-  { id: 'library', label: '游戏库', icon: 'grid', controls: 'pane-library' },
-  { id: 'logs', label: '日志', icon: 'file', controls: 'pane-logs' },
-  { id: 'settings', label: '环境', icon: 'settings', controls: 'pane-settings' },
+const PANES: { id: Pane; label: string; icon: 'chat' | 'grid' | 'settings' }[] = [
+  { id: 'chat', label: '任务', icon: 'chat' },
+  { id: 'library', label: '游戏库', icon: 'grid' },
+  { id: 'settings', label: '环境', icon: 'settings' },
 ];
 
 function storedLayout(): LayoutMode {
@@ -64,14 +63,16 @@ export function App() {
   const [layout, setLayout] = useState<LayoutMode>(storedLayout);
   const [side, setSide] = useState<DockSide>(storedSide);
   const [pane, setPane] = useState<Pane>('chat');
+  const [logsOpen, setLogsOpen] = useState(false);
   const [draft, setDraft] = useState('');
   const [selected, setSelected] = useState<TimelineItem | null>(null);
-  const [inspector, setInspector] = useState<TimelineItem | null>(null);
+  const [inspector, setInspector] = useState<{ item: TimelineItem; sessionId: string | null } | null>(null);
   const [stageMode, setStageMode] = useState<'live' | 'replay'>('live');
   const [replay, setReplay] = useState<Replay | null>(null);
   const [replaySessionId, setReplaySessionId] = useState<string | null>(null);
   const [replayLoading, setReplayLoading] = useState(false);
   const [replayError, setReplayError] = useState<string | null>(null);
+  const replayRequest = useRef(0);
   const [interacting, setInteracting] = useState(false);
   const [leftWidth, setLeftWidth] = useState(() => readNumber('lumine.leftWidth', 422));
   const shell = useRef<HTMLElement>(null);
@@ -87,6 +88,9 @@ export function App() {
   const items = stageMode === 'replay' && replay ? replayTimeline : liveTimeline;
   const total = useMemo(() => {
     let value = stageMode === 'replay' && replay ? Math.max(replay.duration, replay.start) : preview?.elapsed ?? 0;
+    if (stageMode === 'replay' && replay) {
+      for (const segment of replay.segments) value = Math.max(value, segment.end ?? segment.start + (segment.duration ?? 0));
+    }
     for (const item of items) value = Math.max(value, item.elapsed + item.span);
     return Math.max(1, value);
   }, [items, preview?.elapsed, replay, stageMode]);
@@ -117,7 +121,10 @@ export function App() {
   const handleLayout = (next: LayoutMode) => {
     if (next === layout) return;
     setLayout(next);
-    if (next !== 'studio') setPane('chat');
+    if (next !== 'studio') {
+      setPane('chat');
+      setLogsOpen(false);
+    }
     if (isTauri()) {
       void setWindowMode(next, side, target?.hwnd).catch((error: unknown) => {
         notify(error instanceof Error ? error.message : '切换原生窗口形态失败', 'error');
@@ -187,30 +194,31 @@ export function App() {
   const loadReplay = async (sessionId?: string) => {
     const sid = sessionId ?? currentSession;
     if (!sid) {
-      notify('请先附加游戏会话，或在游戏库中选择历史会话。', 'error');
+      notify('请附加游戏，或在游戏库选择历史会话。', 'error');
       return;
     }
+    const request = ++replayRequest.current;
+    setReplay(null);
+    setReplaySessionId(null);
+    setSelected(null);
     setReplayLoading(true);
     setReplayError(null);
     setStageMode('replay');
     try {
       const raw = await client.rpc<unknown>('session_replay', { session_id: sid }, { timeoutMs: 180_000 });
+      if (request !== replayRequest.current) return;
       const data = normalizeReplay(raw);
       setReplay(data);
       setReplaySessionId(sid);
-      const timeline = normalizeTimeline([...data.events, ...data.decisions]);
-      setSelected(timeline.length ? timeline[timeline.length - 1]! : null);
-      notify(
-        `已加载回放：${timeline.length} 个事件${data.video ? ' · 录像就绪' : ' · 录像尚未编码'}`,
-        data.video ? 'success' : 'neutral',
-      );
+      if (!data.video && !data.segments.length) notify('录像尚未编码，可查看事件取证。');
     } catch (error) {
+      if (request !== replayRequest.current) return;
       const message = error instanceof Error ? error.message : '加载回放失败';
       setReplayError(message);
       setStageMode('live');
       notify(message, 'error');
     } finally {
-      setReplayLoading(false);
+      if (request === replayRequest.current) setReplayLoading(false);
     }
   };
 
@@ -221,6 +229,8 @@ export function App() {
   };
 
   const goLive = () => {
+    replayRequest.current += 1;
+    setReplayLoading(false);
     setStageMode('live');
     setReplayError(null);
     setSelected(null);
@@ -228,7 +238,11 @@ export function App() {
 
   const openEvidence = (item: TimelineItem) => {
     setSelected(item);
-    setInspector(item);
+    setInspector({ item, sessionId: stageMode === 'replay' && replay ? replaySessionId : currentSession });
+  };
+
+  const openLiveEvidence = (item: TimelineItem) => {
+    setInspector({ item, sessionId: currentSession });
   };
 
   const bindLeftDivider = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -262,19 +276,17 @@ export function App() {
   const paneBody =
     pane === 'chat' ? (
       <MissionPanel
+        key={layout}
         layout={layout}
         draft={draft}
         onDraft={setDraft}
-        onEvidence={openEvidence}
+        onEvidence={openLiveEvidence}
         onFocusChange={handlePanelFocus}
-        onOpenLibrary={() => setPane('library')}
       />
     ) : pane === 'library' ? (
-      <LibraryPane onOpenChat={() => setPane('chat')} onReplay={openLibraryReplay} />
-    ) : pane === 'logs' ? (
-      <LogsPane />
+      <LibraryPane onOpenChat={() => { goLive(); setPane('chat'); }} onReplay={openLibraryReplay} />
     ) : (
-      <SettingsPane onOpenLogs={() => setPane('logs')} />
+      <SettingsPane onOpenLogs={() => setLogsOpen(true)} />
     );
 
   const banner =
@@ -283,7 +295,7 @@ export function App() {
         <Icon name={connection === 'connecting' ? 'clock' : 'wifi'} size={14} />
         <span>
           {connection === 'unconfigured'
-            ? '浏览器预览未连接控制内核。请使用 #control=http://127.0.0.1:<端口>&token=<外部令牌> 打开，或从桌面应用启动。'
+            ? '浏览器预览未连接控制内核'
             : connection === 'connecting'
               ? '正在连接控制内核…'
               : `控制内核离线，正在重连。${connectionError ?? ''}`}
@@ -293,12 +305,21 @@ export function App() {
 
   return (
     <>
-      <TopBar layout={layout === 'studio' ? 'studio' : 'overlay'} onLayout={handleLayout} theme={theme} onTheme={toggle} onOpenLibrary={() => setPane('library')} />
+      <TopBar
+        layout={layout === 'studio' ? 'studio' : 'overlay'}
+        onLayout={handleLayout}
+        theme={theme}
+        onTheme={toggle}
+        onOpenLibrary={() => setPane('library')}
+        logsOpen={logsOpen}
+        onToggleLogs={() => setLogsOpen((open) => !open)}
+      />
       {layout !== 'studio' ? <div className="overlay-backdrop" aria-hidden="true" /> : null}
       {layout === 'pill' ? <EdgePill onExpand={() => handleLayout('overlay')} onStudio={() => handleLayout('studio')} /> : null}
 
       <main
         className="shell"
+        data-pane={pane}
         ref={shell}
         style={{ '--left-width': `${leftWidth}px` } as CSSProperties}
       >
@@ -309,7 +330,7 @@ export function App() {
               type="button"
               role="tab"
               id={`tab-${entry.id}`}
-              aria-controls={entry.controls}
+              aria-controls="left-panel"
               aria-selected={pane === entry.id}
               tabIndex={pane === entry.id ? 0 : -1}
               data-pane={entry.id}
@@ -332,7 +353,8 @@ export function App() {
         <aside
           className="panel-card left"
           id="left-panel"
-          aria-label="Pi 任务协同面板"
+          role={layout === 'studio' ? 'tabpanel' : undefined}
+          aria-labelledby={layout === 'studio' ? `tab-${pane}` : undefined}
           onFocusCapture={() => handlePanelFocus(true)}
           onBlurCapture={() => handlePanelFocus(false)}
         >
@@ -352,6 +374,7 @@ export function App() {
         <div
           className="divider"
           id="left-divider"
+          hidden={pane !== 'chat'}
           ref={leftDivider}
           role="separator"
           aria-label="调整左栏宽度"
@@ -387,9 +410,11 @@ export function App() {
         />
       </main>
 
+      {logsOpen ? <LogsPane onClose={() => setLogsOpen(false)} /> : null}
+
       <Inspector
-        item={inspector}
-        sessionId={stageMode === 'replay' ? replaySessionId : currentSession}
+        item={inspector?.item ?? null}
+        sessionId={inspector?.sessionId ?? null}
         onClose={() => setInspector(null)}
       />
 

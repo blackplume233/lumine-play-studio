@@ -1,5 +1,7 @@
 mod control;
 mod hotkey;
+#[cfg(windows)]
+pub mod native;
 mod overlay;
 
 use serde_json::Value;

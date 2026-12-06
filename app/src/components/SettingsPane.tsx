@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useConnection, useControlClient, useNotify, useStudioState } from '../lib/use-control';
+import { useEffect, useMemo, useState } from 'react';
+import { useConnection, useControlClient, useControlConfig, useNotify, useStudioState } from '../lib/use-control';
 import { Icon } from '../lib/icons';
 import type {
+  InferenceApiProfile,
   ModelBackend,
   ModelLaunchOptions,
+  ModelRuntimeState,
   PlannerCatalogModel,
   PlannerCatalogResponse,
   SavedModelEntry,
   SavedRemoteEntry,
   SshTunnelConfig,
+  TunnelRuntimeState,
 } from '../lib/types';
 
 interface SettingsPaneProps {
@@ -18,17 +21,37 @@ interface SettingsPaneProps {
 interface RunResult {
   label: string;
   ok: boolean;
-  at: number;
-  data?: unknown;
+  detail?: string;
   error?: string;
 }
 
 interface HealthSummary {
-  ok: boolean;
   endpoint: string;
-  endpointKind?: string;
-  rttMs?: number;
+  rtt_ms?: number;
   engine?: string;
+}
+
+type ApiDraft = Omit<InferenceApiProfile, 'has_api_token'> & { token: string; clearToken: boolean };
+
+const SETTINGS_CATEGORIES = [
+  { id: 'all', label: '全部设置', keywords: '' },
+  { id: 'api', label: '执行模型 API', keywords: 'lumine sash openai_compat thinking_mode adaptive instant base_url model bearer api_token 连接 地址 协议 思考 令牌 健康检查 RTT 延迟 单帧 首帧 测试' },
+  { id: 'planner', label: '规划模型', keywords: 'pi omp planner provider model 目录 列表 手动 推荐 视觉' },
+  { id: 'access', label: '外部访问', keywords: 'allow_external CLI MCP 外部执行 权限 安全 授权 自主权 仅建议 审批 委托' },
+  { id: 'deployment', label: '模型部署', keywords: 'deployment runtime lumine GPU 运行 环境' },
+] as const;
+
+type SettingsCategory = typeof SETTINGS_CATEGORIES[number]['id'];
+
+const WSL_KEYWORDS = 'WSL WSL2 本机 本地 权重 分片 校验 修复 安装 启停 重启 启动参数 预设 port max_len kv_cache_dtype';
+const SSH_KEYWORDS = 'SSH 远端 隧道 映射 转发 主机 端口 私钥 远端档案 直连';
+
+function apiOrigin(value: string): string | undefined {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return undefined;
+  }
 }
 
 interface LaunchPreset {
@@ -136,27 +159,17 @@ function formatSshCommand(ssh: SshTunnelConfig): string {
   return parts.join(' ');
 }
 
-function classifyEndpoint(raw: string): { label: string; tone: 'green' | 'blue' | 'amber' | 'grey' } {
-  try {
-    const parsed = new URL(raw.trim());
-    const host = parsed.hostname.toLowerCase();
-    if (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]') {
-      return { label: '本机 / 隧道', tone: 'green' };
-    }
-    if (
-      host.startsWith('192.168.')
-      || host.startsWith('10.')
-      || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-      || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
-      || host.endsWith('.local')
-    ) {
-      return { label: '局域网 / Tailscale', tone: 'blue' };
-    }
-    if (parsed.protocol === 'https:') return { label: '远端 HTTPS', tone: 'blue' };
-    return { label: '远端 HTTP（建议 HTTPS 或 SSH 隧道）', tone: 'amber' };
-  } catch {
-    return { label: '待填写地址', tone: 'grey' };
-  }
+function draftApi(profile?: InferenceApiProfile, defaults?: Pick<ApiDraft, 'label' | 'base_url'>): ApiDraft {
+  return {
+    id: profile?.id ?? '',
+    label: profile?.label ?? defaults?.label ?? '',
+    base_url: profile?.base_url ?? defaults?.base_url ?? '',
+    protocol: profile?.protocol ?? 'lumine_sash',
+    thinking_mode: profile?.thinking_mode ?? 'adaptive',
+    model: profile?.model ?? '',
+    token: '',
+    clearToken: false,
+  };
 }
 
 function runtimeBadge(state: string, idleLabel = '未托管启动'): { text: string; tone: 'green' | 'amber' | 'red' | 'grey' } {
@@ -185,9 +198,9 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const client = useControlClient();
   const notify = useNotify();
   const connection = useConnection();
-  const target = useStudioState((state) => state.target);
+  const [category, setCategory] = useState<SettingsCategory>('all');
+  const [query, setQuery] = useState('');
   const session = useStudioState((state) => state.session_id);
-  const preset = useStudioState((state) => state.preset);
   const autonomy = useStudioState((state) => state.autonomy);
   const allowExternal = useStudioState((state) => state.allow_external ?? false);
   const modelConfig = useStudioState((state) => state.model_config);
@@ -195,15 +208,11 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const tunnelRuntime = useStudioState((state) => state.tunnel_runtime);
   const plannerState = useStudioState((state) => state.planner);
 
-  const [backend, setBackend] = useState<ModelBackend>(modelConfig.backend);
-  const [remoteMode, setRemoteMode] = useState<'ssh' | 'direct'>('ssh');
-  const [endpoint, setEndpoint] = useState(modelConfig.endpoint);
-  const [modelDir, setModelDir] = useState(modelConfig.active_model_dir);
-  const [savedModels, setSavedModels] = useState<SavedModelEntry[]>(modelConfig.saved_models);
-  const [savedRemotes, setSavedRemotes] = useState<SavedRemoteEntry[]>(modelConfig.saved_remotes);
-  const [launchOptions, setLaunchOptions] = useState<ModelLaunchOptions>(modelConfig.launch_options);
-  const [sshConfig, setSshConfig] = useState<SshTunnelConfig>(modelConfig.ssh_config);
-  const [apiTokenInput, setApiTokenInput] = useState('');
+  const [deploymentBackend, setDeploymentBackend] = useState<ModelBackend | null>(null);
+  const [modelDirDraft, setModelDir] = useState<string | null>(null);
+  const [launchDraft, setLaunchOptions] = useState<ModelLaunchOptions | null>(null);
+  const [sshDraft, setSshConfig] = useState<SshTunnelConfig | null>(null);
+  const [apiDraft, setApiDraft] = useState<ApiDraft | null>(null);
   const [remoteLabelInput, setRemoteLabelInput] = useState('');
 
   const [newModelLabel, setNewModelLabel] = useState('');
@@ -213,54 +222,51 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const [manifest, setManifest] = useState('');
   const [shard, setShard] = useState('');
 
-  const [provider, setProvider] = useState(plannerState.provider);
-  const [model, setModel] = useState(plannerState.model);
-  const [plannerModels, setPlannerModels] = useState<PlannerCatalogModel[]>([]);
-  const [plannerRecommended, setPlannerRecommended] = useState<PlannerCatalogResponse['recommended']>(null);
-  const [plannerSources, setPlannerSources] = useState<string[]>([]);
+  const [plannerDraft, setPlannerDraft] = useState<{ provider: string; model: string } | null>(null);
+  const [plannerCatalog, setPlannerCatalog] = useState<PlannerCatalogResponse | null>(null);
   const [loadingPlannerModels, setLoadingPlannerModels] = useState(false);
 
-  const [healthSummary, setHealthSummary] = useState<HealthSummary | null>(null);
+  const [healthSummary, setHealthSummary] = useState<(HealthSummary & { profileKey: string }) | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [savingExternal, setSavingExternal] = useState(false);
   const [result, setResult] = useState<RunResult | null>(null);
-  const hydratedModelRef = useRef(false);
-  const hydratedPlannerRef = useRef(false);
   const connected = connection === 'online';
+  const trusted = useControlConfig()?.source === 'tauri';
+  const pending = !connected || busy !== null;
+  const modelDir = modelDirDraft ?? modelConfig.active_model_dir;
+  const launchOptions = launchDraft ?? modelConfig.launch_options;
+  const sshConfig = sshDraft ?? modelConfig.ssh_config;
+  const { saved_models: savedModels, saved_remotes: savedRemotes, api_profiles: apiProfiles, inference_api: activeApi } = modelConfig;
+  const activeApiKey = JSON.stringify(activeApi);
+  const editingApi = apiProfiles.find((profile) => profile.id === apiDraft?.id);
+  const changedApiOrigin = !!(editingApi && apiDraft && apiOrigin(apiDraft.base_url)
+    && apiOrigin(apiDraft.base_url) !== apiOrigin(editingApi.base_url));
+  const { provider, model } = plannerDraft ?? plannerState;
+  const plannerModels: PlannerCatalogModel[] = plannerCatalog?.models ?? [];
+  const plannerRecommended = plannerCatalog?.recommended?.image ? plannerCatalog.recommended : null;
 
-  useEffect(() => {
-    if (!connected) return;
-    if (!hydratedModelRef.current) {
-      setBackend(modelConfig.backend);
-      setModelDir(modelConfig.active_model_dir);
-      setEndpoint(modelConfig.endpoint);
-      setLaunchOptions(modelConfig.launch_options);
-      setSshConfig(modelConfig.ssh_config);
-      if (modelConfig.backend === 'remote' && !modelConfig.ssh_config.host) {
-        setRemoteMode('direct');
-      }
-      hydratedModelRef.current = true;
-    }
-    setSavedModels(modelConfig.saved_models);
-    setSavedRemotes(modelConfig.saved_remotes);
-  }, [connected, modelConfig]);
-
-  useEffect(() => {
-    if (!connected) return;
-    if (!hydratedPlannerRef.current || (!provider && !model && (plannerState.provider || plannerState.model))) {
-      setProvider(plannerState.provider);
-      setModel(plannerState.model);
-      hydratedPlannerRef.current = true;
-    }
-  }, [connected, plannerState.provider, plannerState.model]);
+  const searchTerms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const matches = (content: string) => searchTerms.every((term) => content.toLowerCase().includes(term));
+  const deploymentKeywords = SETTINGS_CATEGORIES[4].keywords;
+  const localKeywords = `${WSL_KEYWORDS} ${modelDir} ${savedModels.map(({ label, path }) => `${label} ${path}`).join(' ')} ${LAUNCH_PRESETS.map(({ label }) => label).join(' ')}`;
+  const remoteKeywords = `${SSH_KEYWORDS} ${sshConfig.host} ${savedRemotes.map(({ label, endpoint, ssh }) => `${label} ${endpoint} ${ssh?.host ?? ''}`).join(' ')}`;
+  const matchesLocal = matches(`${deploymentKeywords} 模型部署 ${localKeywords}`);
+  const matchesRemote = matches(`${deploymentKeywords} 模型部署 ${remoteKeywords}`);
+  const backend = matchesLocal !== matchesRemote ? (matchesLocal ? 'local' : 'remote') : deploymentBackend ?? modelConfig.backend;
+  const visible = SETTINGS_CATEGORIES.filter(({ id, label, keywords }) => {
+    if (id === 'all' || (category !== 'all' && category !== id)) return false;
+    if (id === 'deployment') return matchesLocal || matchesRemote;
+    if (id === 'api') return matches(`${label} ${keywords} ${apiProfiles.map((profile) => `${profile.label} ${profile.base_url} ${profile.model}`).join(' ')}`);
+    if (id === 'planner') return matches(`${label} ${keywords} ${provider} ${model} ${plannerModels.map((item) => `${item.provider} ${item.id} ${item.name}`).join(' ')}`);
+    return matches(`${label} ${keywords}`);
+  }).map(({ id }) => id);
 
   const loadPlannerCatalog = async (silent = false) => {
     if (!connected) return;
     setLoadingPlannerModels(true);
     try {
       const response = await client.rpc<PlannerCatalogResponse>('planner_models', {}, { timeoutMs: 20_000 });
-      setPlannerModels(Array.isArray(response?.models) ? response.models : []);
-      setPlannerRecommended(response?.recommended ?? null);
-      setPlannerSources(Array.isArray(response?.sources) ? response.sources : []);
+      setPlannerCatalog(response);
     } catch (error) {
       if (!silent) notify(error instanceof Error ? error.message : '读取 Pi 模型列表失败', 'error');
     } finally {
@@ -294,113 +300,101 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const activePresetId = useMemo(() => matchPreset(launchOptions), [launchOptions]);
   const launchSummary = useMemo(() => summarizeLaunchArgs(launchOptions), [launchOptions]);
   const sshPreview = useMemo(() => formatSshCommand(sshConfig), [sshConfig]);
-  const epKind = useMemo(() => classifyEndpoint(endpoint), [endpoint]);
   const localBadge = runtimeBadge(modelRuntime.state, '未托管启动');
   const tunnelBadge = runtimeBadge(tunnelRuntime.state, '未建立隧道');
-  const selectedPlannerKey = provider && model ? `${provider}::${model}` : '';
+  const selectedPlanner = plannerModels.findIndex((item) => item.provider === provider && item.id === model);
+  const externalBlocked = !connected ? '控制内核未连接。' : !trusted ? '请在桌面工作台修改。' : null;
+  const externalHint = externalBlocked ?? (allowExternal && autonomy !== 'delegate' ? '已允许外部访问。发送键鼠仍需当前会话的委托授权。' : '发送键鼠需当前会话的委托授权。');
 
-  const run = async (label: string, operation: string, args: Record<string, unknown>, timeoutMs = 120_000) => {
-    if (!connected) {
-      notify('控制内核未连接。', 'error');
-      return null;
-    }
+  const run = async <T,>(label: string, operation: string, args: Record<string, unknown>, timeoutMs = 120_000) => {
+    if (!connected || busy !== null) return null;
     setBusy(label);
     setResult(null);
     try {
-      const data = await client.rpc<unknown>(operation, args, { timeoutMs });
-      setResult({ label, ok: true, at: Date.now(), data });
-      notify(`${label}完成。`, 'success');
+      const data = await client.rpc<T>(operation, args, { timeoutMs });
+      let detail: string | undefined;
+      if (Array.isArray(data) && (operation === 'verify_shards' || operation === 'repair_shard')) {
+        const invalid = data.filter((item) => !item.verified).map((item) => item.file);
+        if (invalid.length) throw new Error(`校验失败：${invalid.join('、')}`);
+        detail = `${data.length} 个分片校验通过`;
+      } else if (data && typeof data === 'object') {
+        if ('error' in data && typeof data.error === 'string' && data.error) throw new Error(data.error);
+        if ('state' in data && data.state === 'failed' && args.action !== 'status') {
+          const hint = 'log_tail' in data && Array.isArray(data.log_tail) ? data.log_tail.at(-1) : undefined;
+          throw new Error(typeof hint === 'string' ? hint : '进程启动失败，请查看日志。');
+        }
+        if (operation === 'test_single_frame') {
+          if (!('steps_executed' in data) || data.steps_executed !== 1) {
+            const reason = 'stop_reason' in data ? data.stop_reason : undefined;
+            throw new Error(reason === 'observation_unavailable' ? '未获取到游戏画面。' : `未完成单帧推理${reason ? `（${reason}）` : '。'}`);
+          }
+          detail = 'duration' in data && typeof data.duration === 'number' ? `${data.duration} 秒` : undefined;
+        }
+        if ((operation === 'control_server' && args.action !== 'stop') || operation === 'control_tunnel' || (operation === 'model_job' && args.action === 'install')) {
+          if ('state' in data && data.state === 'running') detail = '进程运行中';
+        }
+        if ('state' in data && args.action === 'status' && typeof data.state === 'string') detail = runtimeBadge(data.state).text;
+      }
+      setResult({ label, ok: true, detail });
       return data;
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error);
-      setResult({ label, ok: false, at: Date.now(), error: text });
-      notify(`${label}失败：${text}`, 'error');
+      setResult({ label, ok: false, error: text });
       return null;
     } finally {
       setBusy(null);
     }
   };
 
-  const checkHealth = async (targetEndpoint?: string) => {
-    const ep = (targetEndpoint ?? endpoint).trim();
-    const data = await run('健康检查与测速', 'model_health', ep ? { endpoint: ep } : {}, 20_000);
-    if (data && typeof data === 'object') {
-      const rec = data as Record<string, unknown>;
-      setHealthSummary({
-        ok: true,
-        endpoint: typeof rec.endpoint === 'string' ? rec.endpoint : ep || modelConfig.endpoint,
-        endpointKind: typeof rec.endpoint_kind === 'string' ? rec.endpoint_kind : undefined,
-        rttMs: typeof rec.rtt_ms === 'number' ? rec.rtt_ms : undefined,
-        engine: typeof rec.engine === 'string' ? rec.engine : undefined,
-      });
-    } else {
+  const checkHealth = async () => {
+    setHealthSummary(null);
+    const health = await run<HealthSummary>('健康检查', 'model_health', {}, 20_000);
+    if (health) setHealthSummary({ ...health, profileKey: activeApiKey });
+  };
+
+  const saveApi = async () => {
+    if (!apiDraft || (apiDraft.id && !editingApi)) return;
+    const { id, label, base_url, protocol, thinking_mode, model: apiModel, token, clearToken } = apiDraft;
+    const next = { id: id || `api-${crypto.randomUUID()}`, label: label.trim(), base_url: base_url.trim(), protocol,
+      thinking_mode, model: apiModel.trim(), ...(clearToken ? { api_token: '' } : token.trim() ? { api_token: token.trim() } : {}) };
+    // ID-only entries preserve the kernel's current fields, including write-only tokens.
+    const profiles = apiProfiles.map((profile) => profile.id === id ? next : { id: profile.id });
+    if (!id) profiles.push(next);
+    const saved = await run('保存 API 档案', 'model_config', { api_profiles: profiles }, 30_000);
+    if (saved) {
+      setApiDraft(null);
       setHealthSummary(null);
     }
   };
 
+  const selectApi = async (id: string) => {
+    if (await run('切换 API 档案', 'model_config', { active_api_profile: id }, 30_000)) setHealthSummary(null);
+  };
+
+  const removeApi = async (id: string) => {
+    const profiles = apiProfiles.filter((profile) => profile.id !== id).map((profile) => ({ id: profile.id }));
+    if (!profiles.length) return;
+    if (await run('删除 API 档案', 'model_config', { api_profiles: profiles }, 30_000)) {
+      if (apiDraft?.id === id) setApiDraft(null);
+      if (activeApi?.id === id) setHealthSummary(null);
+    }
+  };
+
   const patchLaunch = <K extends keyof ModelLaunchOptions>(key: K, value: ModelLaunchOptions[K]) => {
-    setLaunchOptions((prev) => {
-      const next = { ...prev, [key]: value };
-      if (key === 'port' && typeof value === 'number' && Number.isInteger(value) && backend === 'local') {
-        setEndpoint(`http://127.0.0.1:${value}`);
-      }
-      return next;
-    });
+    setLaunchOptions((previous) => ({ ...(previous ?? modelConfig.launch_options), [key]: value }));
   };
 
   const patchSsh = <K extends keyof SshTunnelConfig>(key: K, value: SshTunnelConfig[K]) => {
-    setSshConfig((prev) => {
-      const next = { ...prev, [key]: value };
-      if (key === 'local_port' && typeof value === 'number' && Number.isInteger(value) && remoteMode === 'ssh') {
-        setEndpoint(`http://127.0.0.1:${value}`);
-      }
-      return next;
-    });
+    setSshConfig((previous) => ({ ...(previous ?? modelConfig.ssh_config), [key]: value }));
   };
 
-  const applyPreset = (presetItem: LaunchPreset) => {
-    setLaunchOptions((prev) => ({ ...prev, ...presetItem.options }));
-    notify(`已套用「${presetItem.label}」参数档位，点击「保存参数」或「应用并重启」生效。`, 'neutral');
-  };
-
-  const saveModelConfig = async (override?: {
-    backend?: ModelBackend;
-    active_model_dir?: string;
-    saved_models?: SavedModelEntry[];
-    saved_remotes?: SavedRemoteEntry[];
-    launch_options?: ModelLaunchOptions;
-    ssh_config?: SshTunnelConfig;
-    endpoint?: string;
-    api_token?: string;
-  }) => {
-    const nextBackend = override?.backend ?? backend;
-    const nextDir = override?.active_model_dir ?? modelDir.trim();
-    const nextSaved = override?.saved_models ?? savedModels;
-    const nextRemotes = override?.saved_remotes ?? savedRemotes;
-    const nextLaunch = override?.launch_options ?? launchOptions;
-    const nextSsh = override?.ssh_config ?? sshConfig;
-    const nextEndpoint = (override?.endpoint ?? endpoint.trim()) || `http://127.0.0.1:${nextLaunch.port}`;
-    const payload: Record<string, unknown> = {
-      backend: nextBackend,
-      active_model_dir: nextDir,
-      saved_models: nextSaved,
-      saved_remotes: nextRemotes,
-      launch_options: nextLaunch,
-      ssh_config: nextSsh,
-      endpoint: nextEndpoint,
-    };
-    if (override?.api_token !== undefined) payload.api_token = override.api_token;
-    else if (apiTokenInput.trim()) payload.api_token = apiTokenInput.trim();
-    const saved = await run('保存模型与远端配置', 'model_config', payload, 30_000);
-    if (saved) setApiTokenInput('');
-  };
-
-  const switchBackend = (next: ModelBackend) => {
-    setBackend(next);
-    if (next === 'local') {
-      setEndpoint(`http://127.0.0.1:${launchOptions.port}`);
-    } else if (remoteMode === 'ssh') {
-      setEndpoint(`http://127.0.0.1:${sshConfig.local_port}`);
+  const saveLocalConfig = async () => {
+    const saved = await run('保存启动参数', 'model_config', {
+      backend: 'local', active_model_dir: modelDir.trim(), launch_options: launchOptions,
+    }, 30_000);
+    if (saved) {
+      setModelDir((current) => current === modelDirDraft ? null : current);
+      setLaunchOptions((current) => current === launchDraft ? null : current);
     }
   };
 
@@ -415,97 +409,74 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
     const nextList: SavedModelEntry[] = exists
       ? savedModels.map((item) => (item.path.toLowerCase() === trimmedPath.toLowerCase() ? { ...item, label } : item))
       : [...savedModels, { id: `model-${Date.now().toString(36)}`, label, path: trimmedPath }];
-    setSavedModels(nextList);
-    setModelDir(trimmedPath);
-    setNewModelLabel('');
-    setNewModelPath('');
-    setAddingModel(false);
-    await saveModelConfig({ backend: 'local', active_model_dir: trimmedPath, saved_models: nextList });
+    const saved = await run('保存模型目录', 'model_config', { active_model_dir: trimmedPath, saved_models: nextList }, 30_000);
+    if (saved) {
+      setModelDir(null);
+      setNewModelLabel('');
+      setNewModelPath('');
+      setAddingModel(false);
+    }
   };
 
   const removeSavedModel = async (pathToRemove: string) => {
     const nextList = savedModels.filter((item) => item.path !== pathToRemove);
-    const nextActive = modelDir === pathToRemove ? (nextList[0]?.path ?? '') : modelDir;
-    setSavedModels(nextList);
-    setModelDir(nextActive);
-    await saveModelConfig({ active_model_dir: nextActive, saved_models: nextList });
+    const removedActive = modelConfig.active_model_dir.toLowerCase() === pathToRemove.toLowerCase();
+    const saved = await run('移除模型目录', 'model_config', {
+      saved_models: nextList, ...(removedActive ? { active_model_dir: nextList[0]?.path ?? '' } : {}),
+    }, 30_000);
+    if (saved && modelDirDraft?.toLowerCase() === pathToRemove.toLowerCase()) setModelDir(null);
   };
 
   const saveCurrentRemoteProfile = async () => {
-    const label = remoteLabelInput.trim() || (remoteMode === 'ssh' ? `${sshConfig.host || '远端 SSH'}` : endpoint.trim());
-    if (remoteMode === 'ssh' && !sshConfig.host.trim()) {
-      notify('请先填写远端 SSH 主机地址。', 'error');
+    if (!sshConfig.host.trim()) {
+      notify('请填写 SSH 主机。', 'error');
       return;
     }
-    if (remoteMode === 'direct' && !endpoint.trim()) {
-      notify('请先填写远端服务端点 URL。', 'error');
-      return;
+    const entry: SavedRemoteEntry = {
+      id: `remote-${Date.now().toString(36)}`,
+      label: remoteLabelInput.trim() || sshConfig.host.trim(),
+      mode: 'ssh',
+      endpoint: `http://127.0.0.1:${sshConfig.local_port}`,
+      ssh: sshConfig,
+    };
+    const saved = await run('保存 SSH 档案', 'model_config', {
+      saved_remotes: [...savedRemotes, entry], ssh_config: sshConfig,
+    }, 30_000);
+    if (saved) {
+      setRemoteLabelInput('');
+      setSshConfig((current) => current === sshDraft ? null : current);
     }
-    const entry: SavedRemoteEntry = remoteMode === 'ssh'
-      ? {
-          id: `remote-${Date.now().toString(36)}`,
-          label,
-          mode: 'ssh',
-          endpoint: `http://127.0.0.1:${sshConfig.local_port}`,
-          ssh: { ...sshConfig },
-        }
-      : {
-          id: `remote-${Date.now().toString(36)}`,
-          label,
-          mode: 'direct',
-          endpoint: endpoint.trim(),
-        };
-    const nextRemotes = [...savedRemotes, entry];
-    setSavedRemotes(nextRemotes);
-    setRemoteLabelInput('');
-    await saveModelConfig({
-      backend: 'remote',
-      saved_remotes: nextRemotes,
-      endpoint: entry.endpoint,
-      ...(entry.ssh ? { ssh_config: entry.ssh } : {}),
-    });
   };
 
-  const applyRemoteProfile = async (entry: SavedRemoteEntry, connectNow: boolean) => {
-    setBackend('remote');
-    setRemoteMode(entry.mode);
-    setEndpoint(entry.endpoint);
-    if (entry.mode === 'ssh' && entry.ssh) {
-      setSshConfig(entry.ssh);
-      if (connectNow) {
-        await run('建立远端 SSH 隧道', 'control_tunnel', { action: 'start', ssh: entry.ssh }, 35_000);
-        return;
-      }
-      await saveModelConfig({ backend: 'remote', ssh_config: entry.ssh, endpoint: entry.endpoint });
-    } else {
-      await saveModelConfig({ backend: 'remote', endpoint: entry.endpoint });
-      if (connectNow) await checkHealth(entry.endpoint);
-    }
+  const useSavedEndpoint = (entry: SavedRemoteEntry) => {
+    const existing = apiProfiles.find((profile) => profile.base_url === entry.endpoint);
+    setApiDraft(draftApi(existing, { label: entry.label, base_url: entry.endpoint }));
+    setCategory('api');
+    setQuery('');
   };
 
   const removeSavedRemote = async (id: string) => {
-    const nextRemotes = savedRemotes.filter((item) => item.id !== id);
-    setSavedRemotes(nextRemotes);
-    await saveModelConfig({ saved_remotes: nextRemotes });
+    await run('删除远端档案', 'model_config', { saved_remotes: savedRemotes.filter((item) => item.id !== id) }, 30_000);
   };
 
-  const startTunnel = async () => {
-    if (!sshConfig.host.trim()) {
-      notify('请先填写远端 SSH 主机地址（例如 AutoDL 的 gpu.example.com）。', 'error');
+  const startTunnel = async (ssh = sshConfig) => {
+    if (!ssh.host.trim()) {
+      notify('请填写 SSH 主机。', 'error');
       return;
     }
-    const data = await run('建立远端 SSH 隧道', 'control_tunnel', { action: 'start', ssh: sshConfig }, 35_000);
-    if (data && typeof data === 'object' && typeof (data as Record<string, unknown>).endpoint === 'string') {
-      setEndpoint((data as Record<string, unknown>).endpoint as string);
+    const status = await run<TunnelRuntimeState>('建立 SSH 隧道', 'control_tunnel', { action: 'start', ssh }, 35_000);
+    if (status?.state === 'running') {
+      setSshConfig((current) => current === sshDraft ? null : current);
+      setHealthSummary(null);
     }
   };
 
   const copySshCommand = async () => {
     try {
       await navigator.clipboard.writeText(sshPreview);
-      notify('已复制 SSH 转发命令到剪贴板，可直接粘贴到 PowerShell 终端执行。', 'success');
+      notify('已复制 SSH 命令。', 'success');
     } catch {
-      notify('剪贴板写入受限，请手动选中下方命令复制。', 'error');
+      notify('无法访问剪贴板，请手动复制命令。', 'error');
     }
   };
 
@@ -515,13 +486,16 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
       notify('请先选择或填写模型目录。', 'error');
       return;
     }
-    setModelDir(resolvedDir);
-    const label = action === 'restart' ? '切换模型并重启 Lumine 2' : '启动 Lumine 2 执行模型';
-    await run(label, 'control_server', {
+    const status = await run<ModelRuntimeState>(action === 'restart' ? '重启 WSL 模型' : '启动 WSL 模型', 'control_server', {
       action,
       model_dir: resolvedDir,
       launch_options: launchOptions,
     }, 900_000);
+    if (status?.state === 'running') {
+      setModelDir((current) => current === modelDirDraft ? null : current);
+      setLaunchOptions((current) => current === launchDraft ? null : current);
+      setHealthSummary(null);
+    }
   };
 
   const requireDir = (label: string, operation: string, extra: Record<string, unknown> = {}, timeoutMs = 900_000) => {
@@ -532,137 +506,334 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
     void run(label, operation, { model_dir: modelDir.trim(), ...extra }, timeoutMs);
   };
 
-  const configurePlanner = async () => {
-    if (!provider.trim() || !model.trim()) {
-      notify('Provider 与 Model 需同时填写。', 'error');
-      return;
-    }
-    await run('切换 Pi 规划模型', 'planner_config', { provider: provider.trim(), model: model.trim() }, 60_000);
+  const configurePlanner = async (selection = { provider, model }) => {
+    const next = { provider: selection.provider.trim(), model: selection.model.trim() };
+    if (!next.provider || !next.model) return;
+    const saved = await run('切换规划模型', 'planner_config', next, 60_000);
+    if (saved) setPlannerDraft((current) => current === plannerDraft ? null : current);
   };
 
   const toggleExternal = async () => {
-    if (!connected) return;
-    setBusy('external');
+    if (externalBlocked || savingExternal) return;
+    setSavingExternal(true);
     try {
-      await client.rpc('set_autonomy', { mode: autonomy, allow_external: !allowExternal }, { timeoutMs: 45_000 });
-      notify(!allowExternal ? '已允许外部 CLI/MCP 在委托挡位执行。' : '已关闭外部执行权限。', 'success');
+      const state = await client.rpc<{ allow_external: boolean }>('set_external_access', { allow_external: !allowExternal });
+      notify(state.allow_external ? '已允许外部访问。' : '已关闭外部访问。', 'success');
     } catch (error) {
       notify(error instanceof Error ? error.message : '更新外部执行权限失败', 'error');
     } finally {
-      setBusy(null);
+      setSavingExternal(false);
     }
   };
 
   return (
-    <section className="pane" aria-label="模型与运行环境">
-      <header className="pane-titlebar">
-        <h2>模型与运行环境</h2>
-        <span className={`pill-tag ${connected ? 'green' : 'red'}`}>{connected ? '控制内核在线' : '未连接'}</span>
+    <section className="settings-page" aria-labelledby="settings-title">
+      <header className="settings-header">
+        <div className="box-head">
+          <h2 id="settings-title">设置</h2>
+          {onOpenLogs ? (
+            <button type="button" className="btn btn-xs" onClick={onOpenLogs}>
+              <Icon name="list" size={13} /> 查看日志
+            </button>
+          ) : null}
+        </div>
+        <input
+          className="settings-search"
+          type="search"
+          aria-label="搜索设置"
+          placeholder="搜索设置"
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setCategory('all');
+          }}
+        />
       </header>
-      <div className="pane-body stack">
-        {!connected ? (
-          <div className="notice warn">
-            <Icon name="wifi" size={14} />
-            <span>控制内核离线。桌面端会通过可信 `control_bootstrap` 自动连接；浏览器预览需在地址栏提供控制地址与外部令牌。</span>
-          </div>
-        ) : null}
-
-        {result ? (
-          <div className={`notice ${result.ok ? 'success' : 'error'}`} role="status">
-            <Icon name={result.ok ? 'check' : 'alert'} size={14} />
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <strong style={{ display: 'block', fontSize: 12 }}>{result.label} · {result.ok ? '成功' : '失败'}</strong>
-              {result.error ? <span>{result.error}</span> : <span className="muted" style={{ fontSize: 11 }}>详细输出已记录到工作台日志文件</span>}
+      <div className="settings-layout">
+        <nav className="settings-nav" aria-label="设置分类">
+          {SETTINGS_CATEGORIES.map(({ id, label }) => (
+            <button key={id} type="button" aria-pressed={category === id} onClick={() => setCategory(id)}>{label}</button>
+          ))}
+        </nav>
+        <div className="settings-content stack">
+          {!connected ? <div className="notice warn"><Icon name="wifi" size={14} /> 控制内核未连接。</div> : null}
+          {busy ? <div className="notice info" role="status"><Icon name="clock" size={14} /> {busy}…</div> : null}
+          {result ? (
+            <div className={`notice ${result.ok ? 'success' : 'error'}`} role={result.ok ? 'status' : 'alert'}>
+              <Icon name={result.ok ? 'check' : 'alert'} size={14} />
+              <div><strong>{result.label} · {result.ok ? '完成' : '失败'}</strong>{result.error || result.detail ? <div>{result.error ?? result.detail}</div> : null}</div>
             </div>
-            {onOpenLogs ? (
-              <button type="button" className="btn btn-xs" onClick={onOpenLogs}>
-                查看日志 →
-              </button>
-            ) : null}
-          </div>
-        ) : null}
+          ) : null}
+          {!visible.length ? <p className="muted" role="status">没有匹配的设置。</p> : null}
 
-        {/* ── Lumine 2 执行模型管理（支持本机 WSL2 与远端 GPU） ── */}
-        <article className="box">
-          <div className="box-pad">
-            <div className="box-head">
-              <h3>执行模型 · Lumine 2 (SASH)</h3>
-              <span className={`pill-tag ${backend === 'remote' ? tunnelBadge.tone : localBadge.tone}`}>
-                {backend === 'remote' ? (tunnelRuntime.state === 'running' ? 'SSH 隧道在线' : '远端 GPU 模式') : localBadge.text}
-              </span>
-            </div>
+          {visible.includes('api') ? (
+            <article className="settings-section box" aria-labelledby="settings-api">
+              <div className="box-pad">
+                <div className="box-head">
+                  <h3 id="settings-api">执行模型 API</h3>
+                  <button type="button" className="btn btn-xs" disabled={pending || !apiProfiles.length || apiProfiles.length >= 24}
+                    title={apiProfiles.length >= 24 ? '最多保存 24 个 API 档案' : undefined}
+                    onClick={() => setApiDraft(draftApi())}>添加档案</button>
+                </div>
 
-            {/* 运行位置切换：本机 WSL2 vs 远端 GPU */}
-            <div className="segmented" role="group" aria-label="Lumine 2 运行位置" style={{ width: 'fit-content' }}>
-              <button
-                type="button"
-                aria-pressed={backend === 'local'}
-                onClick={() => switchBackend('local')}
-              >
-                本机 WSL2
-              </button>
-              <button
-                type="button"
-                aria-pressed={backend === 'remote'}
-                onClick={() => switchBackend('remote')}
-              >
-                远端 GPU（云端 / 局域网）
-              </button>
-            </div>
+                {apiProfiles.length ? (
+                  <div className="model-list">
+                    {apiProfiles.map((profile) => {
+                      const isActive = profile.id === modelConfig.active_api_profile;
+                      return (
+                        <div key={profile.id} className="model-entry" data-active={isActive}>
+                          <div className="grow">
+                            <strong>{profile.label}{isActive ? ' · 当前' : ''}</strong>
+                            <small title={profile.base_url}>{profile.base_url} · {profile.protocol === 'lumine_sash' ? 'Lumine SASH' : 'OpenAI 兼容'}</small>
+                          </div>
+                          {!isActive ? <button type="button" className="btn btn-xs" disabled={pending}
+                            onClick={() => void selectApi(profile.id)} aria-label={`启用 ${profile.label}`}>启用</button> : null}
+                          <button type="button" className="btn btn-xs" disabled={pending}
+                            onClick={() => setApiDraft(draftApi(profile))} aria-label={`编辑 ${profile.label}`}>编辑</button>
+                          <button type="button" className="btn btn-xs" disabled={pending || apiProfiles.length < 2}
+                            onClick={() => void removeApi(profile.id)} aria-label={`删除 ${profile.label}`}
+                            title={apiProfiles.length < 2 ? '至少保留一个 API 档案' : undefined}>
+                            <Icon name="trash" size={12} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
 
-            {healthSummary ? (
-              <div className="notice success">
-                <Icon name="wifi" size={14} />
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', flex: 1 }}>
-                  <strong style={{ fontSize: 11.5 }}>{healthSummary.endpoint}</strong>
-                  {healthSummary.rttMs !== undefined ? (
-                    <span className={`pill-tag ${rttTone(healthSummary.rttMs).tone}`}>
-                      {rttTone(healthSummary.rttMs).label}
+                {apiDraft ? (
+                  <form className="stack" onSubmit={(event) => { event.preventDefault(); void saveApi(); }}>
+                    <h4>{apiDraft.id ? '编辑档案' : '添加档案'}</h4>
+                    <div className="field-grid">
+                      <label className="field">名称
+                        <input value={apiDraft.label} disabled={pending} required maxLength={120}
+                          onChange={(event) => setApiDraft({ ...apiDraft, label: event.target.value })} />
+                      </label>
+                      <label className="field">Base URL
+                        <input type="url" value={apiDraft.base_url} disabled={pending} required spellCheck={false} autoComplete="off"
+                          placeholder="http://127.0.0.1:8000" onChange={(event) => setApiDraft({ ...apiDraft, base_url: event.target.value })} />
+                      </label>
+                      <label className="field">协议
+                        <select value={apiDraft.protocol} disabled={pending} onChange={(event) => setApiDraft({
+                          ...apiDraft, protocol: event.target.value === 'openai_compat' ? 'openai_compat' : 'lumine_sash',
+                        })}>
+                          <option value="lumine_sash">Lumine SASH</option>
+                          <option value="openai_compat">OpenAI 兼容</option>
+                        </select>
+                      </label>
+                      <label className="field">思考模式
+                        <select value={apiDraft.thinking_mode} disabled={pending} onChange={(event) => setApiDraft({
+                          ...apiDraft, thinking_mode: event.target.value === 'instant' ? 'instant' : 'adaptive',
+                        })}>
+                          <option value="adaptive">自适应</option>
+                          <option value="instant">即时</option>
+                        </select>
+                      </label>
+                      {apiDraft.protocol === 'openai_compat' ? (
+                        <label className="field">Model
+                          <input value={apiDraft.model} disabled={pending} maxLength={220} spellCheck={false} placeholder="留空自动查找"
+                            onChange={(event) => setApiDraft({ ...apiDraft, model: event.target.value })} />
+                        </label>
+                      ) : null}
+                      <label className="field">Bearer 令牌
+                        <input type="password" value={apiDraft.token} disabled={pending || apiDraft.clearToken}
+                          autoComplete="new-password" spellCheck={false} maxLength={4096}
+                          placeholder={editingApi?.has_api_token && !changedApiOrigin ? '已保存，留空保留' : '可选'}
+                          onChange={(event) => setApiDraft({ ...apiDraft, token: event.target.value })} />
+                      </label>
+                    </div>
+                    {editingApi?.has_api_token ? (
+                      changedApiOrigin ? <p className="muted">服务来源已更改，请为新地址填写令牌。</p> : (
+                        <label className="toggle-row">
+                          保存时清除令牌
+                          <input type="checkbox" checked={apiDraft.clearToken} disabled={pending}
+                            onChange={(event) => setApiDraft({ ...apiDraft, clearToken: event.target.checked, token: '' })} />
+                        </label>
+                      )
+                    ) : null}
+                    <div className="btn-row">
+                      <button type="submit" className="btn btn-primary"
+                        disabled={pending || !apiDraft.label.trim() || !apiDraft.base_url.trim() || (!!apiDraft.id && !editingApi) || (!apiDraft.id && apiProfiles.length >= 24)}>保存档案</button>
+                      <button type="button" className="btn" disabled={busy !== null} onClick={() => setApiDraft(null)}>取消</button>
+                    </div>
+                    {apiDraft.id && !editingApi ? <p className="muted">此档案已被移除。</p> : null}
+                  </form>
+                ) : null}
+
+                <div className="btn-row">
+                  <button type="button" className="btn" disabled={pending || !activeApi} onClick={() => void checkHealth()}>
+                    <Icon name="wifi" size={13} /> 健康检查
+                  </button>
+                  <button type="button" className="btn" disabled={pending || !activeApi || !session}
+                    aria-describedby={!session ? 'settings-frame-hint' : undefined}
+                    onClick={() => void run('单帧测试', 'test_single_frame', { session_id: session })}>
+                    <Icon name="flask" size={13} /> 单帧测试
+                  </button>
+                  {!session ? <small id="settings-frame-hint" className="muted">请先附加游戏窗口</small> : null}
+                </div>
+                {healthSummary?.profileKey === activeApiKey && healthSummary.endpoint === activeApi?.base_url ? (
+                  <div className="btn-row" role="status">
+                    {typeof healthSummary.rtt_ms === 'number' ? (
+                      <span className={`pill-tag ${rttTone(healthSummary.rtt_ms).tone}`}>{rttTone(healthSummary.rtt_ms).label}</span>
+                    ) : null}
+                    {typeof healthSummary.engine === 'string' ? <span className="pill-tag grey">{healthSummary.engine}</span> : null}
+                  </div>
+                ) : null}
+              </div>
+            </article>
+          ) : null}
+
+          {visible.includes('planner') ? (
+            <article className="settings-section box" aria-labelledby="settings-planner">
+              <div className="box-pad">
+                <div className="box-head">
+                  <h3 id="settings-planner">规划模型 · Pi / omp</h3>
+                  {plannerState.provider && plannerState.model ? (
+                    <span className="pill-tag blue">
+                      {plannerState.provider}/{plannerState.model}{plannerState.image ? ' · 视觉' : ''}
                     </span>
+                  ) : plannerRecommended ? (
+                    <span className="pill-tag grey">自动 · {plannerRecommended.provider}/{plannerRecommended.model}</span>
                   ) : null}
-                  {healthSummary.engine ? <span className="pill-tag grey">{healthSummary.engine}</span> : null}
+                </div>
+                <div className="field">
+                  <div className="box-head">
+                    <label htmlFor="settings-planner-catalog">可用模型</label>
+                    <div className="btn-row">
+                      {plannerRecommended && (plannerState.provider !== plannerRecommended.provider || plannerState.model !== plannerRecommended.model) ? (
+                        <button type="button" className="btn btn-xs" disabled={pending || !trusted}
+                          onClick={() => void configurePlanner(plannerRecommended)} title={`${plannerRecommended.provider}/${plannerRecommended.model}`}>
+                          <Icon name="sparkles" size={11} /> 使用推荐视觉
+                        </button>
+                      ) : null}
+                      <button type="button" className="btn btn-xs" disabled={!connected || loadingPlannerModels} onClick={() => void loadPlannerCatalog()}>
+                        <Icon name="refresh" size={11} className={loadingPlannerModels ? 'spin' : undefined} />
+                        {loadingPlannerModels ? '读取中' : '刷新'}
+                      </button>
+                    </div>
+                  </div>
+                  <select
+                    id="settings-planner-catalog"
+                    value={selectedPlanner === -1 ? (plannerState.provider && plannerState.model ? '__custom__' : '') : String(selectedPlanner)}
+                    disabled={pending || !trusted || (!plannerModels.length && !plannerState.provider)}
+                    onChange={(event) => {
+                      const val = event.target.value;
+                      if (!val || val === '__custom__') return;
+                      const item = plannerModels[Number(val)];
+                      if (item) {
+                        setPlannerDraft({ provider: item.provider, model: item.id });
+                        void configurePlanner({ provider: item.provider, model: item.id });
+                      }
+                    }}
+                  >
+                    <option value="">
+                      {plannerRecommended
+                        ? `自动默认 · ${plannerRecommended.provider} / ${plannerRecommended.model}（视觉）`
+                        : plannerModels.length
+                          ? '跟随 Pi / omp 默认配置'
+                          : '未发现已配置模型'}
+                    </option>
+                    {selectedPlanner === -1 && plannerState.provider && plannerState.model ? (
+                      <option value="__custom__">{plannerState.provider} / {plannerState.model}（当前）</option>
+                    ) : null}
+                    {plannerModels.map((item, index) => (
+                      <option key={`${item.provider}/${item.id}`} value={String(index)}>
+                        {item.source === 'omp' ? '[omp] ' : '[pi] '}
+                        {item.provider} / {item.name || item.id}{item.image ? ' · 视觉' : ''}{item.thinking ? ' · 思考' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {!trusted ? <p className="muted">请在桌面工作台切换规划模型。</p> : null}
+                <details className="thinking-box">
+                  <summary>
+                    <Icon name="settings" size={13} />
+                    <span>自定义 Provider / Model</span>
+                    <span className="chev">▾</span>
+                  </summary>
+                  <div className="thinking-body stack" style={{ whiteSpace: 'normal' }}>
+                    <div className="field-row">
+                      <label className="field">Provider
+                        <input value={provider} disabled={pending} spellCheck={false}
+                          onChange={(event) => setPlannerDraft({ provider: event.target.value, model })} />
+                      </label>
+                      <label className="field">Model
+                        <input value={model} disabled={pending} spellCheck={false}
+                          onChange={(event) => setPlannerDraft({ provider, model: event.target.value })} />
+                      </label>
+                    </div>
+                    <div className="btn-row">
+                      <button type="button" className="btn btn-primary" disabled={pending || !trusted || !provider.trim() || !model.trim()}
+                        onClick={() => void configurePlanner()}>应用自定义模型</button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </article>
+          ) : null}
+
+          {visible.includes('access') ? (
+            <article className="settings-section box" aria-labelledby="settings-access">
+              <div className="box-pad">
+                <div className="box-head"><h3 id="settings-access">外部访问</h3></div>
+                <div className="toggle-row">
+                  <div>
+                    <strong id="settings-external-label">允许外部 CLI / MCP 执行</strong>
+                    <p id="settings-external-hint" className="muted">{externalHint}</p>
+                  </div>
+                  <button type="button" className="switch" role="switch" aria-checked={allowExternal}
+                    aria-labelledby="settings-external-label" aria-describedby="settings-external-hint"
+                    disabled={!!externalBlocked || savingExternal} onClick={() => void toggleExternal()}><span /></button>
                 </div>
               </div>
-            ) : null}
+            </article>
+          ) : null}
+
+          {visible.includes('deployment') ? (
+          <article className="settings-section box" aria-labelledby="settings-deployment">
+          <div className="box-pad">
+            <div className="box-head">
+              <h3 id="settings-deployment">模型部署 <small className="muted">可选</small></h3>
+              <span className={`pill-tag ${backend === 'remote' ? tunnelBadge.tone : localBadge.tone}`}>
+                {backend === 'remote' ? tunnelBadge.text : localBadge.text}
+              </span>
+            </div>
+            <div className="segmented" role="group" aria-label="部署方式" style={{ width: 'fit-content' }}>
+              <button type="button" aria-pressed={backend === 'local'} disabled={!matchesLocal}
+                onClick={() => setDeploymentBackend('local')}>本机 WSL2</button>
+              <button type="button" aria-pressed={backend === 'remote'} disabled={!matchesRemote}
+                onClick={() => setDeploymentBackend('remote')}>远端 SSH</button>
+            </div>
+            {activeApi ? <p className="muted">{backend === 'remote' ? '建立隧道' : '启动模型'}将更新当前 API 档案「{activeApi.label}」的地址。</p> : null}
 
             {backend === 'remote' ? (
               <>
-                <p className="muted" style={{ fontSize: 11 }}>
-                  适合本机显卡跑 3D 游戏（如《星布谷地》）、云端 24GB+ GPU（如 AutoDL 5090 / 4090、RunPod、局域网主机）跑 Lumine 2 的双机模式。
-                </p>
-
-                {/* 已保存远端 GPU 档案 */}
-                {savedRemotes.length > 0 ? (
+                {savedRemotes.length ? (
                   <div className="model-list">
                     {savedRemotes.map((entry) => {
-                      const isActive = entry.endpoint === endpoint.trim()
-                        && (entry.mode === 'direct' || entry.ssh?.host === sshConfig.host);
+                      const ssh = entry.mode === 'ssh' ? entry.ssh : undefined;
+                      const address = ssh ? `${ssh.user}@${ssh.host}:${ssh.ssh_port} → ${entry.endpoint}` : entry.endpoint;
+                      const running = tunnelRuntime.state === 'running' && !!ssh
+                        && tunnelRuntime.config?.host === ssh.host && tunnelRuntime.endpoint === entry.endpoint;
                       return (
-                        <div key={entry.id} className="model-entry" data-active={isActive}>
+                        <div key={entry.id} className="model-entry" data-active={running}>
                           <div className="grow">
-                            <strong>{entry.label} · {entry.mode === 'ssh' ? 'SSH 隧道' : '直连'}</strong>
-                            <small title={entry.mode === 'ssh' && entry.ssh ? `${entry.ssh.user}@${entry.ssh.host}:${entry.ssh.ssh_port}` : entry.endpoint}>
-                              {entry.mode === 'ssh' && entry.ssh
-                                ? `${entry.ssh.user}@${entry.ssh.host}:${entry.ssh.ssh_port} → 127.0.0.1:${entry.ssh.local_port}`
-                                : entry.endpoint}
-                            </small>
+                            <strong>{entry.label}{running ? ' · 运行中' : ''}</strong>
+                            <small title={address}>{address}</small>
                           </div>
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-primary"
-                            disabled={!connected || busy !== null}
-                            onClick={() => void applyRemoteProfile(entry, true)}
-                          >
-                            <Icon name="wifi" size={11} />
-                            {entry.mode === 'ssh' ? '连隧道' : '连接'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            disabled={!connected || busy !== null}
-                            onClick={() => void removeSavedRemote(entry.id)}
-                            aria-label={`移除 ${entry.label}`}
-                          >
+                          {ssh ? (
+                            <>
+                              <button type="button" className="btn btn-xs" disabled={pending}
+                                onClick={() => setSshConfig(ssh)}>载入</button>
+                              <button type="button" className="btn btn-xs" disabled={pending || tunnelRuntime.state === 'running'}
+                                onClick={() => void startTunnel(ssh)}>连接</button>
+                            </>
+                          ) : (
+                            <button type="button" className="btn btn-xs" disabled={pending}
+                              onClick={() => useSavedEndpoint(entry)}>用作 API</button>
+                          )}
+                          <button type="button" className="btn btn-xs" disabled={pending}
+                            onClick={() => void removeSavedRemote(entry.id)} aria-label={`移除 ${entry.label}`}>
                             <Icon name="trash" size={11} />
                           </button>
                         </div>
@@ -671,250 +842,89 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                   </div>
                 ) : null}
 
-                {/* 远端连接方式：SSH 隧道 vs 直连端点 */}
-                <div className="preset-pills" role="group" aria-label="远端连接方式">
-                  <button
-                    type="button"
-                    className="preset-pill"
-                    aria-pressed={remoteMode === 'ssh'}
-                    onClick={() => {
-                      setRemoteMode('ssh');
-                      setEndpoint(`http://127.0.0.1:${sshConfig.local_port}`);
-                    }}
-                  >
-                    <strong>SSH 端口转发</strong>
-                    <small>AutoDL / Vast.ai / 任意 Linux GPU</small>
-                  </button>
-                  <button
-                    type="button"
-                    className="preset-pill"
-                    aria-pressed={remoteMode === 'direct'}
-                    onClick={() => setRemoteMode('direct')}
-                  >
-                    <strong>直连 HTTP(S) 端点</strong>
-                    <small>RunPod HTTPS / 局域网 / Tailscale</small>
-                  </button>
+                <div className="field-grid">
+                  <label className="field">SSH 主机
+                    <input value={sshConfig.host} onChange={(event) => patchSsh('host', event.target.value)} spellCheck={false} />
+                  </label>
+                  <label className="field">SSH 端口
+                    <input type="number" min={1} max={65535} value={sshConfig.ssh_port}
+                      onChange={(event) => {
+                        if (Number.isFinite(event.target.valueAsNumber)) patchSsh('ssh_port', event.target.valueAsNumber);
+                      }} />
+                  </label>
+                  <label className="field">SSH 用户
+                    <input value={sshConfig.user} onChange={(event) => patchSsh('user', event.target.value)} spellCheck={false} />
+                  </label>
+                  <label className="field">模型主机（SSH 侧）
+                    <input value={sshConfig.remote_host} onChange={(event) => patchSsh('remote_host', event.target.value)} spellCheck={false} />
+                  </label>
+                  <label className="field">远端模型端口
+                    <input type="number" min={1} max={65535} value={sshConfig.remote_port}
+                      onChange={(event) => {
+                        if (Number.isFinite(event.target.valueAsNumber)) patchSsh('remote_port', event.target.valueAsNumber);
+                      }} />
+                  </label>
+                  <label className="field">本地映射端口
+                    <input type="number" min={1024} max={65535} value={sshConfig.local_port}
+                      onChange={(event) => {
+                        if (Number.isFinite(event.target.valueAsNumber)) patchSsh('local_port', event.target.valueAsNumber);
+                      }} />
+                  </label>
+                  <label className="field">SSH 私钥路径（可选）
+                    <input value={sshConfig.identity_file} onChange={(event) => patchSsh('identity_file', event.target.value)} spellCheck={false} />
+                  </label>
                 </div>
 
-                {remoteMode === 'ssh' ? (
-                  <>
-                    <div className="field-grid">
-                      <label className="field">
-                        远端主机 Host
-                        <input
-                          value={sshConfig.host}
-                          onChange={(event) => patchSsh('host', event.target.value)}
-                          placeholder="gpu.example.com"
-                          spellCheck={false}
-                        />
-                      </label>
-                      <label className="field">
-                        SSH 端口
-                        <input
-                          type="number"
-                          min={1}
-                          max={65535}
-                          value={sshConfig.ssh_port}
-                          onChange={(event) => {
-                            const n = Number.parseInt(event.target.value, 10);
-                            if (Number.isFinite(n)) patchSsh('ssh_port', n);
-                          }}
-                        />
-                      </label>
-                      <label className="field">
-                        用户名
-                        <input
-                          value={sshConfig.user}
-                          onChange={(event) => patchSsh('user', event.target.value)}
-                          placeholder="root"
-                          spellCheck={false}
-                        />
-                      </label>
-                      <label className="field">
-                        远端模型端口
-                        <input
-                          type="number"
-                          min={1}
-                          max={65535}
-                          value={sshConfig.remote_port}
-                          onChange={(event) => {
-                            const n = Number.parseInt(event.target.value, 10);
-                            if (Number.isFinite(n)) patchSsh('remote_port', n);
-                          }}
-                        />
-                      </label>
-                      <label className="field">
-                        本地映射端口
-                        <input
-                          type="number"
-                          min={1024}
-                          max={65535}
-                          value={sshConfig.local_port}
-                          onChange={(event) => {
-                            const n = Number.parseInt(event.target.value, 10);
-                            if (Number.isFinite(n)) patchSsh('local_port', n);
-                          }}
-                        />
-                      </label>
-                      <label className="field">
-                        SSH 私钥路径（可选）
-                        <input
-                          value={sshConfig.identity_file}
-                          onChange={(event) => patchSsh('identity_file', event.target.value)}
-                          placeholder="留空则使用本机默认 ~/.ssh"
-                          spellCheck={false}
-                        />
-                      </label>
-                    </div>
+                <div className="btn-row">
+                  <button type="button" className="btn btn-primary"
+                    disabled={pending || !sshConfig.host.trim() || tunnelRuntime.state === 'running'} onClick={() => void startTunnel()}>
+                    <Icon name="play" size={13} /> 建立隧道
+                  </button>
+                  <button type="button" className="btn" disabled={pending || tunnelRuntime.state !== 'running'}
+                    onClick={() => void run('断开 SSH 隧道', 'control_tunnel', { action: 'stop' }, 20_000)}>
+                    <Icon name="stop" size={13} /> 断开隧道
+                  </button>
+                  <button type="button" className="btn" disabled={pending}
+                    onClick={() => void run('隧道状态', 'control_tunnel', { action: 'status' }, 20_000)}>
+                    <Icon name="list" size={13} /> 状态
+                  </button>
+                  {tunnelRuntime.state === 'running' && tunnelRuntime.endpoint ? <code>{tunnelRuntime.endpoint}</code> : null}
+                  {!sshConfig.host.trim() ? <small className="muted">请填写 SSH 主机</small> : null}
+                </div>
+                {tunnelRuntime.state === 'failed' && tunnelRuntime.log_tail?.length ? (
+                  <div className="notice error" role="alert">{tunnelRuntime.log_tail.at(-1)}</div>
+                ) : null}
 
-                    <div className="param-preview" aria-label="SSH 端口转发命令预览">
-                      {sshPreview}
-                    </div>
-
-                    <div className="btn-row">
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        disabled={!connected || busy !== null || !sshConfig.host.trim()}
-                        onClick={() => void startTunnel()}
-                      >
-                        <Icon name="play" size={13} /> 建立 SSH 隧道
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={!connected || busy !== null || tunnelRuntime.state !== 'running'}
-                        onClick={() => void run('断开远端 SSH 隧道', 'control_tunnel', { action: 'stop' }, 20_000)}
-                      >
-                        <Icon name="stop" size={13} /> 断开隧道
-                      </button>
-                      <button type="button" className="btn" onClick={() => void copySshCommand()}>
-                        <Icon name="external" size={13} /> 复制命令（密码登录）
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={!connected || busy !== null}
-                        onClick={() => void checkHealth(`http://127.0.0.1:${sshConfig.local_port}`)}
-                      >
-                        <Icon name="wifi" size={13} /> 健康检查（测延迟）
-                      </button>
-                    </div>
-
-                    {tunnelRuntime.log_tail && tunnelRuntime.log_tail.length > 0 && onOpenLogs ? (
-                      <div className="result-log-link">
-                        <span className="muted" style={{ fontSize: 11 }}>
-                          SSH 隧道已捕获 {tunnelRuntime.log_tail.length} 行实时输出
-                        </span>
-                        <button type="button" className="btn btn-xs" onClick={onOpenLogs}>
-                          在日志页查看 →
-                        </button>
-                      </div>
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    <div className="field">
-                      <div className="box-head">
-                        <span>远端服务端点 URL（支持 HTTPS / 局域网 / Tailscale）</span>
-                        <span className={`pill-tag ${epKind.tone}`}>{epKind.label}</span>
-                      </div>
-                      <input
-                        value={endpoint}
-                        onChange={(event) => setEndpoint(event.target.value)}
-                        placeholder="https://gpu-8000.example.com 或 http://192.0.2.50:8000"
-                        spellCheck={false}
-                      />
-                    </div>
-                    <div className="field">
-                      <div className="box-head">
-                        <span>可选 Bearer 访问令牌（仅存本机，不回显不入日志）</span>
-                        <span className={`pill-tag ${modelConfig.has_api_token ? 'green' : 'grey'}`}>
-                          {modelConfig.has_api_token ? '已保存令牌' : '未设置'}
-                        </span>
-                      </div>
-                      <input
-                        type="password"
-                        value={apiTokenInput}
-                        onChange={(event) => setApiTokenInput(event.target.value)}
-                        placeholder={modelConfig.has_api_token ? '留空保持已保存令牌，输入新值则覆盖' : '无鉴权则留空'}
-                        spellCheck={false}
-                      />
-                    </div>
-                    <div className="btn-row">
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        disabled={!connected || busy !== null || !endpoint.trim()}
-                        onClick={() => void saveModelConfig({ backend: 'remote', endpoint: endpoint.trim() })}
-                      >
-                        <Icon name="check" size={13} /> 保存并应用端点
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={!connected || busy !== null || !endpoint.trim()}
-                        onClick={() => void checkHealth(endpoint.trim())}
-                      >
-                        <Icon name="wifi" size={13} /> 健康检查（测延迟）
-                      </button>
-                      {modelConfig.has_api_token ? (
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={!connected || busy !== null}
-                          onClick={() => void saveModelConfig({ api_token: '' })}
-                        >
-                          清除令牌
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={!connected || busy !== null || !session}
-                        onClick={() => void run('首帧测试', 'test_single_frame', { session_id: session }, 120_000)}
-                      >
-                        <Icon name="flask" size={13} /> 首帧测试
-                      </button>
-                    </div>
-                  </>
-                )}
-
-                {/* 将当前远端配置存为快捷档案 */}
                 <div className="field-row">
-                  <label className="field">
-                    保存当前远端配置为快捷档案
-                    <input
-                      value={remoteLabelInput}
-                      onChange={(event) => setRemoteLabelInput(event.target.value)}
-                      placeholder="例如：AutoDL 5090 北京 / 客厅 4090"
-                      spellCheck={false}
-                    />
+                  <label className="field">SSH 档案名称
+                    <input value={remoteLabelInput} onChange={(event) => setRemoteLabelInput(event.target.value)}
+                      placeholder={sshConfig.host || undefined} maxLength={120} spellCheck={false} />
                   </label>
                   <div className="btn-row" style={{ alignItems: 'flex-end' }}>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={!connected || busy !== null}
-                      onClick={() => void saveCurrentRemoteProfile()}
-                    >
-                      + 保存远端档案
-                    </button>
+                    <button type="button" className="btn" disabled={pending || !sshConfig.host.trim()}
+                      onClick={() => void saveCurrentRemoteProfile()}>保存 SSH 档案</button>
                   </div>
                 </div>
+                <details className="thinking-box">
+                  <summary><Icon name="external" size={13} /> 手动 SSH 命令 <span className="chev">▾</span></summary>
+                  <div className="thinking-body" style={{ whiteSpace: 'normal' }}>
+                    <div className="param-preview">{sshPreview}</div>
+                    <button type="button" className="btn" disabled={!sshConfig.host.trim()}
+                      onClick={() => void copySshCommand()}>复制命令</button>
+                  </div>
+                </details>
               </>
             ) : (
               <>
-                {/* 已保存本地模型目录 */}
                 <div className="box-head">
-                  <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-2)' }}>本地权重目录（可保存多个模型一键切换）</span>
+                  <strong>本地权重目录</strong>
                   <button
                     type="button"
                     className="btn btn-xs"
                     onClick={() => setAddingModel((prev) => !prev)}
-                    disabled={!connected}
+                    disabled={pending}
                   >
-                    {addingModel ? '收起' : '+ 添加模型'}
+                    {addingModel ? '收起' : '添加目录'}
                   </button>
                 </div>
 
@@ -990,7 +1000,7 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                       />
                     </label>
                     <div className="btn-row" style={{ alignItems: 'flex-end' }}>
-                      <button type="button" className="btn btn-primary" disabled={!connected || busy !== null} onClick={() => void addSavedModel()}>
+                      <button type="button" className="btn btn-primary" disabled={pending || !newModelPath.trim()} onClick={() => void addSavedModel()}>
                         添加并设为当前
                       </button>
                     </div>
@@ -999,7 +1009,7 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
 
                 <div className="field-row">
                   <label className="field">
-                    当前模型目录 model_dir
+                    模型目录
                     <input
                       value={modelDir}
                       onChange={(event) => setModelDir(event.target.value)}
@@ -1008,20 +1018,14 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                     />
                   </label>
                   <label className="field">
-                    本地服务端点
-                    <input
-                      value={endpoint}
-                      onChange={(event) => setEndpoint(event.target.value)}
-                      placeholder="http://127.0.0.1:8000"
-                      spellCheck={false}
-                    />
+                    本地部署地址
+                    <input readOnly value={`http://127.0.0.1:${launchOptions.port}`} />
                   </label>
                 </div>
 
-                {/* 一键启动档位预设 */}
                 <div style={{ display: 'grid', gap: 5 }}>
                   <div className="box-head">
-                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-2)' }}>启动档位预设</span>
+                    <strong>启动预设</strong>
                     <span className="pill-tag grey">{activePresetId ? LAUNCH_PRESETS.find((p) => p.id === activePresetId)?.label : '自定义参数'}</span>
                   </div>
                   <div className="preset-pills" role="group" aria-label="Lumine 2 启动档位预设">
@@ -1031,7 +1035,7 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                         type="button"
                         className="preset-pill"
                         aria-pressed={activePresetId === item.id}
-                        onClick={() => applyPreset(item)}
+                        onClick={() => setLaunchOptions({ ...launchOptions, ...item.options })}
                       >
                         <strong>{item.label}</strong>
                         <small>{item.hint}</small>
@@ -1040,11 +1044,10 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                   </div>
                 </div>
 
-                {/* 高级启动参数折叠面板 */}
                 <details className="thinking-box">
                   <summary>
                     <Icon name="cpu" size={13} />
-                    <span>高级启动参数（显存 / 模式 / 采样 / 端口）</span>
+                    <span>高级启动参数</span>
                     <span className="chev">▾</span>
                   </summary>
                   <div className="thinking-body" style={{ whiteSpace: 'normal' }}>
@@ -1220,7 +1223,6 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                   </div>
                 </details>
 
-                {/* 主启停与诊断控制 */}
                 <div className="btn-row">
                   <button
                     type="button"
@@ -1234,7 +1236,7 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                   <button
                     type="button"
                     className="btn"
-                    disabled={!connected || busy !== null}
+                    disabled={pending || modelRuntime.state !== 'running'}
                     onClick={() => void run('停止执行模型', 'control_server', { action: 'stop' }, 60_000)}
                   >
                     <Icon name="stop" size={13} /> 停止
@@ -1243,17 +1245,9 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                     type="button"
                     className="btn"
                     disabled={!connected || busy !== null}
-                    onClick={() => void saveModelConfig({ backend: 'local' })}
+                    onClick={() => void saveLocalConfig()}
                   >
                     <Icon name="check" size={13} /> 保存参数
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={!connected || busy !== null}
-                    onClick={() => void checkHealth()}
-                  >
-                    <Icon name="wifi" size={13} /> 健康检查
                   </button>
                   <button
                     type="button"
@@ -1263,33 +1257,19 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                   >
                     <Icon name="list" size={13} /> 状态
                   </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={!connected || busy !== null || !session}
-                    onClick={() => void run('首帧测试', 'test_single_frame', { session_id: session }, 120_000)}
-                    title="需要已附加游戏会话"
-                  >
-                    <Icon name="flask" size={13} /> 首帧测试
-                  </button>
+                  {modelRuntime.state === 'running' && modelRuntime.phase === 'start' && modelRuntime.endpoint
+                    ? <code>{modelRuntime.endpoint}</code> : null}
+                  {!modelDir.trim() ? <small className="muted">请选择权重目录</small> : null}
                 </div>
 
-                {modelRuntime.log_tail && modelRuntime.log_tail.length > 0 && onOpenLogs ? (
-                  <div className="result-log-link">
-                    <span className="muted" style={{ fontSize: 11 }}>
-                      托管模型进程已捕获 {modelRuntime.log_tail.length} 行实时输出
-                    </span>
-                    <button type="button" className="btn btn-xs" onClick={onOpenLogs}>
-                      在日志页查看 →
-                    </button>
-                  </div>
+                {modelRuntime.state === 'failed' && modelRuntime.log_tail?.length ? (
+                  <div className="notice error" role="alert">{modelRuntime.log_tail.at(-1)}</div>
                 ) : null}
 
-                {/* 权重校验 / 修复 / 环境安装折叠区 */}
                 <details className="thinking-box">
                   <summary>
                     <Icon name="wrench" size={13} />
-                    <span>权重校验、坏片修复与 WSL 环境安装</span>
+                    <span>环境安装与分片维护</span>
                     <span className="chev">▾</span>
                   </summary>
                   <div className="thinking-body" style={{ whiteSpace: 'normal' }}>
@@ -1349,151 +1329,10 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
               </>
             )}
 
-            {busy ? <div className="notice info"><Icon name="clock" size={14} /><span>{busy}…真实操作可能持续数秒至数分钟，请保持窗口开启。</span></div> : null}
-            <p className="muted" style={{ fontSize: 11 }}>
-              配置持久化保存在本机，工作台与 CLI / MCP 共享同一套设置；停止与断开仅作用于工作台托管的本地进程或 SSH 隧道。
-            </p>
           </div>
-        </article>
-
-        {/* ── Pi 规划模型管理（自动合并 ~/.pi/agent 与 ~/.omp/agent） ── */}
-        <article className="box">
-          <div className="box-pad">
-            <div className="box-head">
-              <h3>规划模型 · Pi / omp</h3>
-              <span className={`pill-tag ${plannerState.provider && plannerState.model ? 'blue' : 'grey'}`}>
-                {plannerState.provider && plannerState.model
-                  ? `${plannerState.provider}/${plannerState.model}`
-                  : plannerRecommended
-                    ? `自动推荐：${plannerRecommended.provider}/${plannerRecommended.model}`
-                    : '使用 Pi 默认'}
-              </span>
-            </div>
-
-            <div className="field">
-              <div className="box-head">
-                <span>
-                  从本机已配置模型选择（支持 {plannerSources.length ? plannerSources.join(' + ') : 'pi + omp'} ·{' '}
-                  {plannerModels.filter((item) => item.image).length} 个视觉模型）
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  disabled={!connected || loadingPlannerModels}
-                  onClick={() => void loadPlannerCatalog(false)}
-                >
-                  <Icon name="refresh" size={11} className={loadingPlannerModels ? 'spin' : undefined} />
-                  {loadingPlannerModels ? '读取中' : '刷新列表'}
-                </button>
-              </div>
-              <select
-                value={selectedPlannerKey}
-                disabled={!connected || plannerModels.length === 0}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  if (!value) return;
-                  const [nextProvider, nextModel] = value.split('::');
-                  if (nextProvider && nextModel) {
-                    setProvider(nextProvider);
-                    setModel(nextModel);
-                  }
-                }}
-              >
-                <option value="">
-                  {plannerModels.length
-                    ? `选择可用模型（已发现 ${plannerModels.length} 个，其中 ${plannerModels.filter((item) => item.image).length} 个支持视觉）`
-                    : '未发现已认证模型（可在下方手动填写）'}
-                </option>
-                {plannerModels.map((item) => (
-                  <option key={`${item.provider}::${item.id}`} value={`${item.provider}::${item.id}`}>
-                    {item.source === 'omp' ? '[omp] ' : '[pi] '}
-                    {item.provider} / {item.name || item.id} · {item.image ? '视觉 ✓' : '仅文本'}{item.thinking ? ' · 思考' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="field-row">
-              <label className="field">
-                Provider
-                <input
-                  value={provider}
-                  onChange={(event) => setProvider(event.target.value)}
-                  placeholder="例如：magpie / anthropic / openai"
-                  spellCheck={false}
-                />
-              </label>
-              <label className="field">
-                Model
-                <input
-                  value={model}
-                  onChange={(event) => setModel(event.target.value)}
-                  placeholder="例如：codex/gpt-6.2-sol 或 claude-sonnet-4-5"
-                  spellCheck={false}
-                />
-              </label>
-            </div>
-            <div className="btn-row">
-              <button type="button" className="btn btn-primary" disabled={!connected || busy !== null} onClick={() => void configurePlanner()}>
-                <Icon name="check" size={13} /> 保存并切换规划模型
-              </button>
-              {plannerRecommended ? (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!connected || busy !== null}
-                  onClick={() => {
-                    setProvider(plannerRecommended.provider);
-                    setModel(plannerRecommended.model);
-                    void run('切换推荐视觉模型', 'planner_config', {
-                      provider: plannerRecommended.provider,
-                      model: plannerRecommended.model,
-                    }, 60_000);
-                  }}
-                >
-                  <Icon name="sparkles" size={13} /> 一键使用推荐视觉模型
-                </button>
-              ) : null}
-            </div>
-            <p className="muted" style={{ fontSize: 11 }}>
-              自动读取本机 ~/.pi/agent 与 ~/.omp/agent/models.yml；在任务聊天栏底部也可随时切换模型。API 凭据绝不写入日志或界面。
-            </p>
-          </div>
-        </article>
-
-        {/* ── 安全边界 ── */}
-        <article className="box">
-          <div className="box-pad">
-            <div className="box-head">
-              <h3>安全边界</h3>
-              <span className="pill-tag amber">可信 UI</span>
-            </div>
-            <div className="toggle-row">
-              <div>
-                <strong style={{ fontSize: 12 }}>允许外部 CLI / MCP 执行</strong>
-                <p className="muted" style={{ fontSize: 11 }}>仅在委托挡位生效；默认关闭。外部调用永远不能自行授予输入权。</p>
-              </div>
-              <button
-                type="button"
-                className="switch"
-                role="switch"
-                aria-checked={allowExternal}
-                aria-label="允许外部 CLI 或 MCP 执行"
-                disabled={!connected || busy !== null}
-                onClick={() => void toggleExternal()}
-              >
-                <span />
-              </button>
-            </div>
-            <div className="kv-list">
-              <div className="kv-tile"><small>当前自主权</small><strong>{autonomy}</strong></div>
-              <div className="kv-tile"><small>已绑定窗口</small><strong>{target ? target.title : '无'}</strong></div>
-              <div className="kv-tile"><small>会话</small><strong>{session ? session.slice(0, 12) : '无'}</strong></div>
-              <div className="kv-tile"><small>预设</small><strong>{preset ? `${preset.extension_id}/${preset.profile_id}` : '无'}</strong></div>
-            </div>
-            <p className="muted" style={{ fontSize: 11 }}>审批门禁、自主权切换和外部执行开关仅由可信桌面工作台提交；浏览器预览只读取状态并呈现错误。</p>
-          </div>
-        </article>
+          </article>
+          ) : null}
+        </div>
       </div>
     </section>
   );

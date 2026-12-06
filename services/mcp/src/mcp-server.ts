@@ -85,8 +85,16 @@ export function createMcpServer(client: ControlClient): McpServer {
         annotations: definition.annotations,
       },
       async (args, extra): Promise<CallToolResult> => {
+        let validated: Record<string, unknown>;
         try {
-          const result = await client.call(definition.operation, operationArgs(args), {
+          const fields = operationArgs(args);
+          validated = definition.validate?.(fields) ?? fields;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "游戏工具参数无效";
+          return failureResult(new ControlError("invalid_argument", message));
+        }
+        try {
+          const result = await client.call(definition.operation, validated, {
             signal: extra.signal,
           });
           return successResult(result);

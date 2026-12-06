@@ -27,6 +27,8 @@ export interface ActivityEntry {
   kind: 'external' | 'approval' | 'notice';
   caller?: string;
   text: string;
+  elapsed: number;
+  raw: Record<string, unknown>;
 }
 
 export interface ControlSnapshot {
@@ -289,7 +291,9 @@ export class ControlClient {
       const instruction = typeof value.instruction === 'string' ? value.instruction : '';
       this.#activity = [
         ...this.#activity.slice(-29),
-        { id: `approval-${toolCallId}-${Date.now()}`, at: Date.now(), kind: 'approval', text: instruction || 'Pi 请求键鼠执行授权' },
+        { id: `approval-${toolCallId}-${Date.now()}`, at: Date.now(), kind: 'approval', caller: 'pi',
+          elapsed: this.#state.preview?.elapsed ?? this.#state.timeline.at(-1)?.elapsed ?? 0,
+          text: instruction || 'Pi 请求键鼠执行授权', raw: { ...value, type: name, caller: 'pi' } },
       ];
       this.#emit();
       return;
@@ -299,7 +303,9 @@ export class ControlClient {
       const caller = typeof value.caller === 'string' ? value.caller : typeof event.metadata?.caller === 'string' ? String(event.metadata.caller) : undefined;
       this.#activity = [
         ...this.#activity.slice(-29),
-        { id: `external-${Date.now()}-${this.#activity.length}`, at: Date.now(), kind: 'external', caller, text },
+        { id: `external-${Date.now()}-${this.#activity.length}`, at: Date.now(), kind: 'external', caller, text,
+          elapsed: this.#state.preview?.elapsed ?? this.#state.timeline.at(-1)?.elapsed ?? 0,
+          raw: { ...value, type: name, caller } },
       ];
       this.#emit();
     }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { TimelineItem } from '../lib/types';
-import { formatTime, rawOutputOf, slicesOf, waterfallOf } from '../lib/normalize';
-import { useControlClient, useMediaUrl, useStudioState } from '../lib/use-control';
+import { callerLabel, formatTime, isRecordValue, rawOutputOf, slicesOf, waterfallOf } from '../lib/normalize';
+import { useControlClient, useStudioState } from '../lib/use-control';
 import { Icon } from '../lib/icons';
 
 interface InspectorProps {
@@ -31,15 +31,61 @@ function sendLabel(record: Record<string, unknown>): string {
   return '—';
 }
 
+interface FrameRef {
+  id?: string | number;
+  url?: string;
+}
+
+const EMPTY: Record<string, unknown> = {};
+const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+
+function frameRef(record: Record<string, unknown>, after = false): FrameRef {
+  const id = after ? record.after_frame_id : record.frame_id;
+  const path = text(after ? record.after_frame : record.frame).replaceAll('\\', '/');
+  return {
+    id: typeof id === 'string' || typeof id === 'number' ? id : path.match(/(?:^|\/)(frames\/\d{8}\.jpg)$/)?.[1],
+    url: text(after ? record.after_frame_url : record.frame_url) || undefined,
+  };
+}
+
+function preferFrame(first: FrameRef, second: FrameRef): FrameRef {
+  if (first.id === undefined && !first.url) return second;
+  return { id: first.id, url: first.url ?? (first.id === second.id ? second.url : undefined) };
+}
+
+function framesOf(item: TimelineItem | null, decision: Record<string, unknown> | null) {
+  const raw = item?.raw ?? EMPTY;
+  const input = preferFrame(frameRef(raw), frameRef(item ? { frame_id: item.frame_id, frame_url: item.frame_url } : EMPTY));
+  const after = preferFrame(frameRef(raw, true), frameRef(item ? { frame_id: item.after_frame_id, frame_url: item.after_frame_url } : EMPTY, true));
+  if (item?.kind === 'tool_result' && raw.name === 'execute_subgoal') {
+    return { input: frameRef(decision ?? EMPTY), after: preferFrame(frameRef(decision ?? EMPTY, true), preferFrame(after, input)) };
+  }
+  return {
+    input: preferFrame(input, frameRef(decision ?? EMPTY)),
+    after: preferFrame(after, frameRef(decision ?? EMPTY, true)),
+  };
+}
+
+function EvidenceFrame({ label, frame, url }: { label: string; frame: FrameRef; url: string }) {
+  const [failed, setFailed] = useState('');
+  return (
+    <div className="insp-frame-evidence">
+      <h4>{label}{frame.id !== undefined ? ` · #F-${frame.id}` : ''}</h4>
+      {url && failed !== url ? <img className="insp-frame" src={url} alt={label} onError={() => setFailed(url)} /> : <div className="insp-frame empty">无可用帧</div>}
+    </div>
+  );
+}
+
 export function Inspector({ item, sessionId, onClose }: InspectorProps) {
   const client = useControlClient();
-  const mediaUrl = useMediaUrl();
   const currentSession = useStudioState((state) => state.session_id);
   const dialog = useRef<HTMLDialogElement>(null);
-  const [evidence, setEvidence] = useState<Record<string, unknown> | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [frame, setFrame] = useState<string>('');
+  const [loaded, setLoaded] = useState<{ item: TimelineItem; session: string; decision: Record<string, unknown> | null; input: string; after: string; error: string } | null>(null);
+  const event = item?.raw ?? EMPTY;
+  const session = text(event.session_id) || text(event.submission_session_id) || sessionId || currentSession;
+  const evidence = loaded?.item === item && loaded.session === session ? loaded : null;
+  const requestId = item?.request_id ?? text(event.request_id);
+  const needsDecision = Boolean(requestId && (item?.kind === 'decision' || item?.kind === 'tool_result') && !rawOutputOf(event));
 
   useEffect(() => {
     const node = dialog.current;
@@ -49,60 +95,53 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
   }, [item]);
 
   useEffect(() => {
-    setEvidence(null);
-    setError(null);
-    setFrame('');
-    if (!item) return;
-    const sid = sessionId ?? currentSession;
-    if (!sid) return;
+    if (!item || !session) return;
     let active = true;
-    const requestId = item.request_id ?? (typeof item.raw.request_id === 'string' ? item.raw.request_id : undefined);
-    const frameUrl = item.frame_url ?? (typeof item.raw.frame_url === 'string' ? item.raw.frame_url : null);
-    if (frameUrl) setFrame(mediaUrl(frameUrl));
+    const loadFrame = async (frame: FrameRef) => {
+      if (frame.url || frame.id === undefined) return '';
+      const image = await client.rpc<{ blob?: string; url?: string; mimeType?: string }>('session_frame', { session_id: session, frame_id: String(frame.id) }, { timeoutMs: 20_000 });
+      if (image.url) return client.mediaUrl(image.url);
+      return image.blob ? `data:${image.mimeType ?? 'image/jpeg'};base64,${image.blob}` : '';
+    };
     const load = async () => {
-      setLoading(true);
+      let decision: Record<string, unknown> | null = null;
+      let failure = '';
       try {
-        if (requestId) {
-          const decision = await client.rpc<Record<string, unknown>>('get_decision_evidence', { session_id: sid, request_id: requestId }, { timeoutMs: 45_000 });
-          if (!active) return;
-          setEvidence(decision);
-          const url = typeof decision.frame_url === 'string' ? decision.frame_url : '';
-          if (url) setFrame(mediaUrl(url));
-          else if (decision.frame_id !== undefined) {
-            try {
-              const image = await client.rpc<{ blob?: string; url?: string; mimeType?: string }>('session_frame', { session_id: sid, frame_id: String(decision.frame_id) }, { timeoutMs: 20_000 });
-              if (active) setFrame(image.blob ? `data:${image.mimeType ?? 'image/jpeg'};base64,${image.blob}` : mediaUrl(image.url ?? ''));
-            } catch {
-              /* The decision can still be inspected without the frame. */
-            }
-          }
-        } else if (item.frame_id !== undefined) {
-          const image = await client.rpc<{ blob?: string; url?: string; mimeType?: string }>('session_frame', { session_id: sid, frame_id: String(item.frame_id) }, { timeoutMs: 20_000 });
-          if (!active) return;
-          if (image.blob) setFrame(`data:${image.mimeType ?? 'image/jpeg'};base64,${image.blob}`);
-          else if (image.url) setFrame(mediaUrl(image.url));
-        }
-      } catch (failure) {
-        if (active) setError(failure instanceof Error ? failure.message : '读取取证失败');
-      } finally {
-        if (active) setLoading(false);
+        if (needsDecision) decision = await client.rpc<Record<string, unknown>>('get_decision_evidence', { session_id: session, request_id: requestId }, { timeoutMs: 45_000 });
+      } catch (error) {
+        failure = error instanceof Error ? error.message : '读取决策取证失败';
       }
+      if (!active) return;
+      const frames = framesOf(item, decision);
+      const [input, after] = await Promise.allSettled([loadFrame(frames.input), loadFrame(frames.after)]);
+      if (active) setLoaded({ item, session, decision, input: input.status === 'fulfilled' ? input.value : '', after: after.status === 'fulfilled' ? after.value : '', error: failure });
     };
     void load();
     return () => { active = false; };
-  }, [item?.id, sessionId, currentSession, client, mediaUrl]);
+  }, [item, session, client, needsDecision, requestId]);
 
-  const record = evidence ?? item?.raw ?? {};
-  const slices = slicesOf(record);
-  const waterfall = waterfallOf(record);
-  const raw = rawOutputOf(record) || (item ? JSON.stringify(item.raw, null, 2) : '');
-  const instruction =
-    typeof record.instruction === 'string'
-      ? record.instruction
-      : item?.summary || '';
-  const frameId = record.frame_id ?? item?.frame_id;
-  const session = sessionId ?? currentSession;
-  const evidenceId = item ? (item.request_id ?? item.id) : '—';
+  const decision = evidence?.decision ?? null;
+  const record = decision ? { ...decision, ...event } : event;
+  const frames = framesOf(item, decision);
+  const inputUrl = frames.input.url ? client.mediaUrl(frames.input.url) : evidence?.input ?? '';
+  const afterUrl = frames.after.url ? client.mediaUrl(frames.after.url) : evidence?.after ?? '';
+  const isDecision = item?.kind === 'decision' || Boolean(decision) || (item?.kind === 'tool_result' && event.name === 'execute_subgoal');
+  const isStep = event.phase === 'step';
+  const stepOutput = rawOutputOf(event);
+  const output = stepOutput || rawOutputOf(record);
+  const sliceRecord = isStep && event.slices === undefined && decision ? decision : record;
+  const slices = slicesOf(sliceRecord);
+  const waterfall = waterfallOf(sliceRecord);
+  const instruction = text(record.instruction) || (isRecordValue(event.args) ? text(event.args.instruction) : '');
+  const utterance = text(event.text);
+  const thinking = text(event.thinking_summary) || text(event.thinking);
+  const thoughts = (Array.isArray(record.thoughts) ? record.thoughts.map(text) : [text(record.thoughts)]).filter(Boolean);
+  const caller = callerLabel(item?.caller ?? (text(event.caller) || undefined));
+  const isAudit = item?.kind === 'external_op' || item?.kind === 'call' || event.type === 'external_op' || event.type === 'call' || typeof event.operation === 'string';
+  const id = item?.request_id ?? item?.id ?? '—';
+  const hasFrame = isDecision || frames.input.id !== undefined || frames.after.id !== undefined || Boolean(inputUrl || afterUrl);
+  const afterLabel = isStep ? '子目标结束帧' : '执行后帧';
+  const loading = Boolean(item && session && !evidence && (needsDecision || (frames.input.id !== undefined && !inputUrl) || (frames.after.id !== undefined && !afterUrl)));
 
   return (
     <dialog
@@ -118,39 +157,62 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
     >
       <header className="insp-head">
         <div className="insp-head-left">
-          <span className={`ev-id ${item?.lane ?? ''}`}>{evidenceId.length > 14 ? evidenceId.slice(0, 14) : evidenceId}</span>
+          <span className={`ev-id ${item?.lane ?? ''}`} title={id}>{id.slice(0, 14)}</span>
           <div>
-            <h3 id="insp-title">{item?.title ?? '决策取证详情'}</h3>
+            <h3 id="insp-title">{item?.title ?? '取证详情'}</h3>
             <small className="mono muted">
-              {session ? `SESSION ${session.slice(0, 8)}` : '无会话'} · {item ? formatTime(item.elapsed) : '—'}{frameId !== undefined ? ` · #F-${String(frameId)}` : ''}
+              {[caller, item ? formatTime(item.elapsed) : '', session ? `会话 ${session.slice(0, 8)}` : ''].filter(Boolean).join(' · ')}
             </small>
           </div>
         </div>
         <button type="button" className="btn" onClick={onClose} data-testid="evidence-close">完成</button>
       </header>
       <div className="insp-body">
-        {loading ? <div className="evidence-loading">正在从会话记录读取取证…</div> : null}
-        {error ? <div className="notice warn" role="status"><Icon name="alert" size={14} /><span>{error}（下方显示时间轴已保留的事件字段）</span></div> : null}
-        <div className="insp-grid">
-          {frame ? <img className="insp-frame" src={frame} alt="实际提交给模型的游戏帧" /> : <div className="insp-frame empty">此事件没有可用的画面证据</div>}
-          <div className="insp-section">
-            <h4>1. 输入帧与子目标上下文</h4>
-            <div className="kv-list">
-              <div className="kv-tile"><small>输入帧编号</small><strong>{frameId !== undefined ? `#F-${String(frameId)}` : '—'}</strong></div>
-              <div className="kv-tile"><small>发送结论</small><strong>{sendLabel(record)}</strong></div>
-              <div className="kv-tile" style={{ gridColumn: '1 / -1' }}><small>提交指令 / 请求</small><strong style={{ fontFamily: 'var(--font-sans)', fontWeight: 500 }}>{instruction || '—'}</strong></div>
-            </div>
+        {loading ? <div className="evidence-loading" role="status">正在读取取证…</div> : null}
+        {evidence?.error ? <div className="notice warn" role="status"><Icon name="alert" size={14} /><span>{evidence.error}</span></div> : null}
+        {hasFrame ? (
+          <div className="insp-frame-set">
+            {isDecision || inputUrl || frames.input.id !== undefined ? <EvidenceFrame label={isDecision ? '输入帧' : '观察帧'} frame={frames.input} url={inputUrl} /> : null}
+            {isDecision || afterUrl || frames.after.id !== undefined ? <EvidenceFrame label={afterLabel} frame={frames.after} url={afterUrl} /> : null}
           </div>
-        </div>
+        ) : null}
 
-        <div className="insp-section">
-          <h4>2. 原始模型输出（Lumine 2 协议）</h4>
-          {raw ? <pre className="code-block">{tokenized(raw)}</pre> : <p className="muted" style={{ fontSize: 11.5 }}>此事件没有原始模型输出。</p>}
-        </div>
+        {isDecision || isAudit || instruction ? (
+          <div className="insp-section">
+            <h4>{isAudit ? '调用审计' : '执行记录'}</h4>
+            <div className="kv-list">
+              {caller ? <div className="kv-tile"><small>来源</small><strong>{caller}</strong></div> : null}
+              {typeof event.operation === 'string' ? <div className="kv-tile"><small>操作</small><strong>{event.operation}</strong></div> : null}
+              {typeof record.status === 'string' ? <div className="kv-tile"><small>状态</small><strong>{record.status}</strong></div> : null}
+              {typeof record.step === 'number' ? <div className="kv-tile"><small>当前步</small><strong>{record.step}</strong></div> : null}
+              {typeof record.steps_executed === 'number' ? <div className="kv-tile"><small>执行步数</small><strong>{record.steps_executed}</strong></div> : null}
+              {typeof record.stop_reason === 'string' ? <div className="kv-tile"><small>停止原因</small><strong>{record.stop_reason}</strong></div> : null}
+              {typeof record.duration === 'number' ? <div className="kv-tile"><small>耗时</small><strong>{Math.round(record.duration * 1000)} ms</strong></div> : null}
+              {isDecision ? <div className="kv-tile"><small>键鼠发送</small><strong>{sendLabel(isStep ? event : record)}</strong></div> : null}
+              {instruction ? <div className="kv-tile" style={{ gridColumn: '1 / -1' }}><small>指令</small><strong style={{ whiteSpace: 'pre-wrap' }}>{instruction}</strong></div> : null}
+            </div>
+            {text(record.error) ? <p className="notice warn">{text(record.error)}</p> : null}
+          </div>
+        ) : null}
 
+        {utterance || thinking || thoughts.length > 0 || text(event.message) ? (
+          <div className="insp-section">
+            {utterance || text(event.message) ? <><h4>{item?.kind === 'assistant_turn' ? 'Pi 回复' : '消息'}</h4><p style={{ whiteSpace: 'pre-wrap' }}>{utterance || text(event.message)}</p></> : null}
+            {thinking ? <><h4>Pi 思考</h4><p style={{ whiteSpace: 'pre-wrap' }}>{thinking}</p></> : null}
+            {thoughts.length ? <><h4>模型思考</h4><p style={{ whiteSpace: 'pre-wrap' }}>{thoughts.join('\n\n')}</p></> : null}
+          </div>
+        ) : null}
+
+        {output ? (
+          <div className="insp-section">
+            <h4>{isStep && !stepOutput ? '子目标最后一次模型输出' : '原始模型输出'}</h4>
+            <pre className="code-block">{tokenized(output)}</pre>
+          </div>
+        ) : null}
+
+        {slices.length ? (
         <div className="insp-section">
-          <h4>3. {slices.length || 6} × 33 ms 动作切片矩阵与 SendInput 结果</h4>
-          {slices.length ? (
+          <h4>{isStep && sliceRecord !== record ? '子目标动作切片' : '动作切片'} · {slices.length} × 33 ms</h4>
             <div className="table-scroll">
               <table className="slice-table">
                 <thead>
@@ -168,12 +230,12 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
                 </tbody>
               </table>
             </div>
-          ) : <p className="muted" style={{ fontSize: 11.5 }}>该事件没有动作切片。观察、规划和控制权事件不发送键鼠。</p>}
         </div>
+        ) : null}
 
+        {waterfall.length ? (
         <div className="insp-section">
-          <h4>4. 单步耗时瀑布（200 ms 实时预算对照）</h4>
-          {waterfall.length ? (
+          <h4>分阶段耗时</h4>
             <div className="waterfall">
               {waterfall.map((row) => (
                 <div className="wf-row" key={row.name}>
@@ -183,8 +245,15 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
                 </div>
               ))}
             </div>
-          ) : <p className="muted" style={{ fontSize: 11.5 }}>此事件没有分阶段耗时记录。</p>}
         </div>
+        ) : null}
+
+        {item ? (
+          <details className="insp-section" open={isAudit || undefined}>
+            <summary>事件记录</summary>
+            <pre className="code-block">{JSON.stringify(event, null, 2)}</pre>
+          </details>
+        ) : null}
       </div>
     </dialog>
   );

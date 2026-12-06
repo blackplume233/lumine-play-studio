@@ -1,7 +1,7 @@
 import { useEffect, useState, type MouseEvent } from 'react';
 import { useControlClient, useConnection, useNotify, useStudioState } from '../lib/use-control';
 import { useAutonomySwitch } from '../lib/use-autonomy';
-import { autonomyLabel, ownerLabel } from '../lib/normalize';
+import { ownerLabel } from '../lib/normalize';
 import {
   closeWindow,
   isTauri,
@@ -19,9 +19,11 @@ interface TopBarProps {
   theme: 'dark' | 'light';
   onTheme: () => void;
   onOpenLibrary: () => void;
+  logsOpen: boolean;
+  onToggleLogs: () => void;
 }
 
-export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary }: TopBarProps) {
+export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary, logsOpen, onToggleLogs }: TopBarProps) {
   const client = useControlClient();
   const notify = useNotify();
   const connection = useConnection();
@@ -76,14 +78,14 @@ export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary }: TopB
   };
 
   const armed = owner === 'agent';
-  const sub =
-    owner === 'agent'
-      ? '· 30Hz 执行中'
-      : owner === 'boss'
-        ? '· 键鼠已释放'
-        : autonomy === 'advise'
-          ? '· 零键鼠发送'
-          : `· ${autonomyLabel(autonomy)}`;
+  const delegate = () => {
+    if (!target) {
+      notify('请先在游戏库附加窗口。', 'neutral');
+      onOpenLibrary();
+      return;
+    }
+    void changeAutonomy('delegate');
+  };
 
   return (
     <header className="topbar" onMouseDown={onHeaderMouseDown}>
@@ -123,7 +125,6 @@ export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary }: TopB
       <div className="live-island glass" data-state={owner} role="status" aria-live="polite">
         <span className={`dot ${armed || agent === 'running' ? 'pulse' : ''}`} />
         <span>{ownerLabel(owner)}</span>
-        <small>{sub}</small>
         {approval ? <span className="pill-tag amber">待审批</span> : null}
       </div>
 
@@ -175,7 +176,7 @@ export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary }: TopB
             data-level="delegate"
             aria-pressed={autonomy === 'delegate'}
             disabled={changing !== null}
-            onClick={() => void changeAutonomy('delegate')}
+            onClick={delegate}
             title="授予前台键鼠执行权，遇 Boss 自动交接"
           >
             委托托管
@@ -192,6 +193,10 @@ export function TopBar({ layout, onLayout, theme, onTheme, onOpenLibrary }: TopB
           <Icon name="shield" size={14} />
           <span>{armed ? '立即接管' : '接管'}</span>
           <kbd className="kbd">Ctrl+F12</kbd>
+        </button>
+
+        <button type="button" className="btn-xs logs-toggle" onClick={onToggleLogs} aria-expanded={logsOpen} aria-controls="pane-logs">
+          <Icon name="file" size={13} /> 日志
         </button>
 
         <button

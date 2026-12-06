@@ -1,12 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request as httpRequest } from "node:http";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ControlClient, ControlError, lockCandidates, normalizeBaseUrl } from "../dist/control.js";
 import { TOOL_DEFINITIONS, TOOL_NAMES } from "../dist/operations.js";
+import { GAME_TOOLS, GAME_TOOL_NAMES, SEMANTIC_TOOLS, validateGameTool } from "../dist/game-tools.mjs";
 import { UsageError, parseGlobal, parseOptions } from "../dist/cli-args.js";
 import { findCommand } from "../dist/cli-spec.js";
 import { redact } from "../dist/redact.js";
 import { startHttpServer } from "../dist/mcp-http.js";
+import { createMcpServer } from "../dist/mcp-server.js";
+import { controlToolFailure, latestContext, parseTacticalProposal } from "../../planner/main.mjs";
 
 const EXPECTED_TOOLS = [
   "list_windows",
@@ -34,13 +39,22 @@ const EXPECTED_TOOLS = [
   "get_decision_evidence",
   "session_replay",
   "get_logs",
+  "get_game_context",
+  "start_motor",
+  "update_goal",
+  "pause_motor",
+  "stop_motor",
+  "ui_click",
+  "ui_type_text",
+  "ui_tap_key",
+  "ui_scroll",
 ];
 
 test("normalizeBaseUrl accepts only loopback roots", () => {
   assert.equal(normalizeBaseUrl("http://127.0.0.1:43123/"), "http://127.0.0.1:43123");
   assert.equal(normalizeBaseUrl("http://localhost:8765"), "http://localhost:8765");
   assert.equal(normalizeBaseUrl("http://[::1]:8765/"), "http://[::1]:8765");
-  assert.throws(() => normalizeBaseUrl("http://192.0.2.2:8765"), ControlError);
+  assert.throws(() => normalizeBaseUrl("http://192.168.1.2:8765"), ControlError);
   assert.throws(() => normalizeBaseUrl("https://example.com"), ControlError);
   assert.throws(() => normalizeBaseUrl("http://127.0.0.1:8765/rpc"), ControlError);
   assert.throws(() => normalizeBaseUrl(["http://user", "dummy", "@127.0.0.1:8765"].join(":")), ControlError);
@@ -58,13 +72,103 @@ test("lock discovery order matches the documented contract", () => {
   assert.match(paths[2], /LuminePlayStudio[\\/]runtime\.json$/);
 });
 
-test("MCP exposes 25 official tools with unique names", () => {
-  assert.equal(TOOL_DEFINITIONS.length, 25);
+test("MCP exposes the legacy and game tools with unique names", () => {
+  assert.equal(TOOL_DEFINITIONS.length, EXPECTED_TOOLS.length);
   assert.deepEqual([...TOOL_NAMES].sort(), [...EXPECTED_TOOLS].sort());
   assert.equal(new Set(TOOL_NAMES).size, TOOL_NAMES.length);
   const execute = TOOL_DEFINITIONS.find((definition) => definition.name === "execute_subgoal");
   assert.equal(execute?.operation, "execute_subgoal");
   assert.equal(execute?.annotations.readOnlyHint, false);
+});
+
+test("shared game tool contract validates epoch, targets, keys, text and defaults", () => {
+  assert.deepEqual(GAME_TOOL_NAMES, new Set(GAME_TOOLS.map(({ name }) => name)));
+  assert.deepEqual(SEMANTIC_TOOLS, new Set(["ui_click", "ui_type_text", "ui_tap_key", "ui_scroll"]));
+  assert.deepEqual(validateGameTool("pause_motor", {}), { paused: true });
+  assert.deepEqual(validateGameTool("pause_motor", { paused: false }), { paused: false });
+  assert.deepEqual(validateGameTool("update_goal", { instruction: "  Next room  ", expected_epoch: 0 }),
+    { instruction: "Next room", expected_epoch: 0 });
+  assert.throws(() => validateGameTool("update_goal", { instruction: "Next room" }), TypeError);
+  assert.throws(() => validateGameTool("update_goal", { instruction: "Next room", expected_epoch: "1" }), TypeError);
+  assert.throws(() => validateGameTool("update_goal", { instruction: "Next room", expected_epoch: -1 }), TypeError);
+  assert.throws(() => validateGameTool("ui_click", { target: { x: 1.01, y: 0 } }), TypeError);
+  assert.throws(() => validateGameTool("ui_tap_key", { key: "space", choice: 1 }), TypeError);
+  assert.throws(() => validateGameTool("ui_scroll", { delta: 0 }), TypeError);
+  assert.equal(validateGameTool("ui_scroll", { delta: -2147483648 }).delta, -2147483648);
+  const target = { x: 1, y: 0 };
+  assert.equal(validateGameTool("ui_type_text", { target, text: " 你好🌻 " }).text, " 你好🌻 ");
+  assert.throws(() => validateGameTool("ui_type_text", { target, text: "name\n" }), TypeError);
+  assert.throws(() => validateGameTool("ui_type_text", { target, text: "\ud800" }), TypeError);
+});
+
+test("MCP advertises and forwards the shared game tool contract", async () => {
+  const calls = [];
+  const server = createMcpServer({ call: async (operation, args) => {
+    calls.push({ operation, args });
+    return { input_sent: false };
+  } });
+  const client = new Client({ name: "game-tools-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  try {
+    await client.connect(clientTransport);
+    const { tools } = await client.listTools();
+    for (const { name, properties, required, readOnly } of GAME_TOOLS) {
+      const listed = tools.find((tool) => tool.name === name);
+      assert.ok(listed, name);
+      assert.deepEqual(Object.keys(listed.inputSchema.properties).sort(), Object.keys(properties).sort());
+      assert.deepEqual([...(listed.inputSchema.required ?? [])].sort(), [...required].sort());
+      assert.equal(listed.annotations.readOnlyHint, readOnly);
+    }
+    const invalid = await client.callTool({ name: "ui_tap_key", arguments: { key: "space", choice: 1 } });
+    assert.equal(invalid.isError, true);
+    assert.equal(invalid.structuredContent.error.code, "invalid_argument");
+    assert.equal(invalid.structuredContent.error.input_sent, false);
+    await client.callTool({ name: "ui_click", arguments: {
+      target: { x: 0, y: 1 }, intent: " ADVANCE-DIALOGUE ", expected_epoch: 7,
+      grant_id: "untrusted", source: "untrusted",
+    } });
+    await client.callTool({ name: "pause_motor", arguments: {} });
+    assert.deepEqual(calls, [
+      { operation: "ui_click", args: { target: { x: 0, y: 1 }, intent: "advance_dialogue", expected_epoch: 7 } },
+      { operation: "pause_motor", args: { paused: true } },
+    ]);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("strategic mailbox retains only the newest context and frame", () => {
+  const initial = { runtime: { world_epoch: 2 }, preview: { frame_id: 3 } };
+  const newest = { runtime: { world_epoch: 3 }, preview: { frame_id: 5 } };
+  assert.strictEqual(latestContext(undefined, initial), initial);
+  assert.strictEqual(latestContext(initial, newest), newest);
+  assert.strictEqual(latestContext(newest, initial), newest);
+  assert.strictEqual(latestContext(newest, undefined), newest);
+  assert.strictEqual(latestContext(newest, { runtime: { world_epoch: 3 }, preview: { frame_id: 4 } }), newest);
+});
+
+test("strategic planner exposes stale epoch and zero input in tool failure metadata", () => {
+  const failure = { error: "游戏状态已变化", code: "stale_world_epoch", input_sent: false };
+  const result = controlToolFailure({ ...failure, result: { unrelated: true } });
+  assert.deepEqual(result.details, failure);
+  assert.deepEqual(JSON.parse(result.content[0].text), failure);
+});
+
+test("tactical planner returns one validated proposal without granting control or supplying epoch", () => {
+  const call = { type: "toolCall", name: "ui_tap_key", arguments: {
+    key: " SPACE ", session_id: "f".repeat(32), expected_epoch: 9, grant_id: "untrusted",
+  } };
+  const proposal = (...content) => parseTacticalProposal({ stopReason: "toolUse", content });
+  assert.deepEqual(proposal(call), { operation: "ui_tap_key", args: { key: "space" } });
+  assert.equal(proposal(call, call).operation, "request_handoff");
+  assert.equal(proposal({ ...call, name: "start_motor" }).operation, "request_handoff");
+  assert.equal(proposal({ ...call, arguments: { choice: 0 } }).operation, "request_handoff");
+  assert.equal(parseTacticalProposal({ stopReason: "stop", content: [{ type: "text", text: "ui_tap_key" }] }).operation,
+    "request_handoff");
+  assert.deepEqual(proposal({ ...call, name: "request_handoff", arguments: { reason: "需要玩家确认" } }),
+    { operation: "request_handoff", args: { reason: "需要玩家确认" } });
 });
 
 test("CLI parses model restart, tunnel and launch options cleanly", () => {
@@ -124,6 +228,24 @@ test("CLI accepts --json anywhere and keeps friendly positionals", () => {
     profile_id: "azur-pc",
     hwnd: 12345,
   });
+});
+
+test("external CLI and MCP expose bounded execution and API profiles without grant controls", () => {
+  const execute = findCommand(["execute", "Advance", "--max-steps", "40", "--max-seconds", "2.5", "--thinking-mode", "instant", "--reset", "true"]);
+  assert.deepEqual(execute.spec.build(parseOptions(execute.rest, execute.spec.options)).args,
+    { instruction: "Advance", max_steps: 40, max_seconds: 2.5, thinking_mode: "instant", reset: true });
+  const config = findCommand(["model", "config", "--api-profile", "vision", "--protocol", "openai_compat", "--endpoint", "https://vision.example.com/v1"]);
+  assert.deepEqual(config.spec.build(parseOptions(config.rest, config.spec.options)).args,
+    { endpoint: "https://vision.example.com/v1", inference_api: { id: "vision", protocol: "openai_compat" } });
+  const executeSchema = TOOL_DEFINITIONS.find(({ name }) => name === "execute_subgoal").schema;
+  assert.equal(executeSchema.max_steps.safeParse(40).success, true);
+  assert.equal(executeSchema.max_steps.safeParse(41).success, false);
+  assert.equal(executeSchema.max_seconds.safeParse(2.5).success, true);
+  assert.equal(executeSchema.reset.safeParse("true").success, false);
+  const configSchema = TOOL_DEFINITIONS.find(({ name }) => name === "model_config").schema;
+  assert.equal(configSchema.api_profiles.safeParse([{ id: "vision", protocol: "openai_compat" }]).success, true);
+  assert.equal(configSchema.inference_api.safeParse({ protocol: "unsupported" }).success, false);
+  assert.ok(!TOOL_NAMES.includes("set_autonomy") && !TOOL_NAMES.includes("set_external_access"));
 });
 
 test("CLI rejects ambiguous or incomplete arguments", () => {

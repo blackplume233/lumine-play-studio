@@ -1,6 +1,6 @@
 import { useControlClient, useNotify, useStudioState } from '../lib/use-control';
 import { useAutonomySwitch } from '../lib/use-autonomy';
-import { autonomyLabel, ownerShort, sashInfo } from '../lib/normalize';
+import { ownerShort, sashInfo } from '../lib/normalize';
 import type { DockSide, LayoutMode } from '../lib/types';
 
 interface OverlayHeaderProps {
@@ -65,15 +65,11 @@ export function OverlayHeader({ side, onSide, onCollapse, onStudio, interacting 
           </button>
         </div>
         <span className="focus-guard" id="focus-guard" data-interacting={interacting} title="Windows WS_EX_NOACTIVATE：默认不抢游戏焦点；点击输入或审批时自动暂停键鼠">
-          ● {interacting ? '交互中 · 暂停键鼠' : '不抢游戏焦点'}
+          ● {interacting ? '已暂停' : '焦点保护'}
         </span>
         <button type="button" className="btn-xs danger" id="overlay-kill" onClick={() => void takeover()} title="立即撤销在途执行并释放本程序持有的键鼠">
           Ctrl+F12
         </button>
-      </div>
-      <div className="ov-row">
-        <span className="mono muted" style={{ fontSize: 10.5 }}>{autonomyLabel(autonomy)} · {ownerShort(owner)}</span>
-        <span className="mono muted" style={{ fontSize: 10.5 }}>浮窗形态 · 失焦自动释放</span>
       </div>
     </header>
   );

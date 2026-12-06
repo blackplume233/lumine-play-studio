@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AnySchema } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { GAME_TOOLS, validateGameTool } from "./game-tools.mjs";
 
 export interface ToolDefinition {
   name: string;
@@ -9,6 +10,7 @@ export interface ToolDefinition {
   description: string;
   schema: Record<string, AnySchema>;
   annotations: ToolAnnotations;
+  validate?: (args: unknown) => Record<string, unknown>;
 }
 
 const extensionId = z.string().min(1).max(64).describe("轻量扩展标识，例如 azur-promilia");
@@ -60,6 +62,16 @@ const savedRemoteSchema = z.object({
   ssh: sshConfigSchema,
 });
 
+const inferenceApiSchema = z.object({
+  id: z.string().min(1).max(64),
+  label: z.string().min(1).max(120).optional(),
+  base_url: z.string().min(1).max(4096).optional(),
+  protocol: z.enum(["lumine_sash", "openai_compat"]).optional(),
+  thinking_mode: z.enum(["adaptive", "instant"]).optional(),
+  model: z.string().max(220).optional(),
+  api_token: z.string().max(4096).optional(),
+});
+
 const READ_ONLY: ToolAnnotations = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -74,10 +86,31 @@ const MUTATING: ToolAnnotations = {
   openWorldHint: true,
 };
 
-/**
- * The 20 official MCP tools plus session_replay. Operation names are sent to
- * Control verbatim; Control re-validates every field independently.
- */
+const GAME_TITLES: Record<string, string> = {
+  get_game_context: "读取游戏交互上下文",
+  start_motor: "启动连续执行",
+  update_goal: "更新连续执行目标",
+  pause_motor: "暂停或恢复连续执行",
+  stop_motor: "停止连续执行",
+  ui_click: "点击游戏控件",
+  ui_type_text: "输入游戏文字",
+  ui_tap_key: "按游戏键位",
+  ui_scroll: "滚动游戏面板",
+};
+
+const gameDefinitions: ToolDefinition[] = GAME_TOOLS.map(({ name, description, required, properties, readOnly }) => ({
+  name,
+  operation: name,
+  title: GAME_TITLES[name],
+  description,
+  schema: Object.fromEntries(Object.entries(properties).map(([key, property]) => {
+    const field = z.fromJSONSchema(property);
+    return [key, required.includes(key) ? field : field.optional()];
+  })),
+  annotations: readOnly ? READ_ONLY : { ...MUTATING, destructiveHint: true },
+  validate: (args) => validateGameTool(name, args),
+}));
+
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "list_windows",
@@ -191,8 +224,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "model_config",
     operation: "model_config",
-    title: "读写执行模型与远端 GPU 配置",
-    description: "读取或更新持久化保存的运行模式（local/remote）、默认模型目录、本机/远端模型列表、远端 HTTP(S) 端点、SSH 隧道配置与启动参数。不传参数时仅读取当前配置。",
+    title: "读写推理 API 与部署配置",
+    description: "读取或更新推理 API 档案和当前档案，或单独更新本机模型、SSH 隧道与启动参数。不传参数时只读取配置。",
     schema: {
       backend: z.enum(["local", "remote"]).optional().describe("执行位置：local（本机 WSL2）或 remote（远端 GPU）"),
       active_model_dir: z.string().max(4096).optional().describe("当前选中的本地模型目录"),
@@ -201,6 +234,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       endpoint: z.string().min(1).max(4096).optional().describe("本机、局域网或远端 HTTP(S) 端点"),
       ssh_config: sshConfigSchema,
       api_token: z.string().max(4096).optional().describe("可选远端 Bearer 令牌（传空串清除，仅存本机不回显）"),
+      inference_api: inferenceApiSchema.partial({ id: true }).optional().describe("新增并选中指定档案，或修改当前档案"),
+      api_profiles: z.array(inferenceApiSchema).min(1).max(24).optional().describe("替换推理 API 档案列表"),
+      active_api_profile: z.string().min(1).max(64).optional().describe("选择已保存的推理 API 档案"),
       launch_options: launchOptionsSchema,
     },
     annotations: { ...MUTATING, idempotentHint: true, openWorldHint: false },
@@ -247,11 +283,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "execute_subgoal",
     operation: "execute_subgoal",
-    title: "执行短时子目标",
-    description: "提交一段不超过 2000 字的短时指令，由 Lumine 2 生成并发送动作。外部调用方不能自行授权：必须已有玩家在可信 UI 授予的每局输入权限，否则被明确拒绝并保持零键鼠。每批后必须重新观察。",
+    title: "执行多步子目标",
+    description: "由 Lumine 2 根据连续游戏画面执行有界子目标并返回执行后画面。玩家须在工作台授予当前会话委托权限并启用外部执行。拒绝时保持零键鼠。",
     schema: {
-      instruction: z.string().min(1).max(2000).describe("短时、可验证的指令"),
+      instruction: z.string().min(1).max(2000).describe("可根据游戏画面验证的子目标"),
       session_id: sessionId,
+      max_steps: z.number().int().min(1).max(40).optional(),
+      max_seconds: z.number().min(1).max(25).optional(),
+      thinking_mode: z.enum(["adaptive", "instant"]).optional(),
+      reset: z.boolean().optional().describe("在执行前重置 SASH 上下文"),
     },
     annotations: { ...MUTATING, destructiveHint: true, idempotentHint: false },
   },
@@ -281,9 +321,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "delegate_goal",
     operation: "delegate_goal",
     title: "委托内置 Pi",
-    description: "把长时游戏目标委托给内置 Pi 规划器。可省略运行与线程标识，由控制服务创建。",
+    description: "把长时游戏目标委托给内置 Pi。玩家须在工作台启用外部执行并为当前会话授予委托权限。",
     schema: {
       text: z.string().min(1).max(16000).describe("要委托给内置 Pi 的中文目标"),
+      session_id: sessionId,
       run_id: runId,
       thread_id: z.string().min(1).max(150).optional().describe("可选：沿用指定对话线程"),
     },
@@ -351,6 +392,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
     annotations: READ_ONLY,
   },
+  ...gameDefinitions,
 ];
 
 export const TOOL_NAMES = TOOL_DEFINITIONS.map((definition) => definition.name);
