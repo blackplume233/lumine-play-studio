@@ -37,20 +37,22 @@ python tools/package-windows.py --python-embed .local/python-3.13.5-embed-amd64.
 ## 安装与配置
 
 1. 在支持 x64 的 Windows 10 或 11 运行 `LuminePlayStudio-0.1.0-win64-setup.exe`。便携包解压后打开 `Lumine Play Studio.exe`（控制 HoYoPlay / WeGame 等管理员权限游戏时请**右键以管理员身份运行**）。产品包附带 Python、Node.js 和 FFmpeg。
-2. 在工作台左侧底部 **「环境」** 中即可一站式管理 Lumine 2 执行模型：保存多个本地权重目录并一键切换/重启，选用显存档位预设（`RTX 5080 共存` / `满血 128K` / `Instant 极速`）或展开调节全部启动参数（`PORT`、`MAX_LEN`、`KV_CACHE_DTYPE`、动作窗口、思考轮数、采样温度等），实时查看 WSL2 进程日志，并校验/修复权重分片。
+2. 在「环境 → 推理 API」中管理连接档案并运行健康检查或首帧测试。「远端隧道与本机部署」提供可选的 SSH 隧道、WSL2 启停、权重管理和启动参数。顶部「日志」可在任务、游戏库和环境页面随时打开。
 3. Pi 的模型沿用标准 `~/.pi/agent/auth.json` 与 `models.json`。在「环境」中会自动列出本机已认证可用的模型并标注视觉/思考能力，可下拉一键切换。自定义 provider 配置格式见 [Pi 模型配置](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md)。
 4. 游戏库内置《星布谷地》（[petit-planet.json](extensions/petit-planet.json)）、《蓝色星原：旅谣》（[azur-promilia.json](extensions/azur-promilia.json)）与 Steam 版《Samsara Room》（[samsara-room.json](extensions/samsara-room.json)），也可导入任意声明式 JSON 扩展。
 
+推理连接可独立配置 HTTP(S) 地址、协议、思考模式与令牌。通过 `lumine-cli model config --api-profile <id> --endpoint <url> --protocol <协议>` 保存并切换档案。`openai_compat` 使用兼容的视觉聊天接口，模型需要返回 Lumine 动作协议。启动工作台托管的 SSH 隧道或 WSL 服务时，工作台会更新当前档案的地址。
+
 ## 共玩与复盘
 
-- 「仅建议」禁止发送键鼠。「审批执行」每次仅授权一个 Pi 工具请求，等待游戏切回前台后执行。「委托托管」按会话授权，在 10 秒内切回游戏。`Ctrl+F12`、失焦、停止或断连会撤销授权。
-- 工作台可切换左右贴边浮窗并收为胶囊。浮窗在输入、审批交互前暂停执行。可从游戏库加载历史会话，点选时间轴查看输入帧、原始输出、动作切片、发送结果和耗时。
+- 「仅建议」禁止发送键鼠。「审批执行」每次仅授权一个 Pi 工具请求。「委托托管」按会话授权，等待前台的时限为 30 秒。暂时失焦立即停止动作并释放键鼠，下一次获授权的子目标可重新等待前台。`Ctrl+F12`、停止、切换会话或断连后需要在工作台重新授权。
+- 工作台可切换左右贴边浮窗并收为胶囊。浮窗在输入、审批交互前暂停执行。工作台默认收起实时输出流，可用「输出流」切换。拖动时间轴可浏览当前会话的事件帧，从游戏库可打开历史录像。点选事件可检查 Pi 对话与工具结果、Lumine 逐步决策、执行前后画面、外部操作和控制交接。
 - 游戏库通过“导入扩展”读入本地 JSON 清单。内置清单可作为示例，包含 `schema_version`、`extension_id`、`version`、`target_id` 和 `profiles`。修改扩展内容时提升版本，再重新附加以使用该版本。
 - 会话数据默认位于 `%LOCALAPPDATA%\LuminePlayStudio\sessions`。录像与决策日志留在本机。
 
 ## CLI 与 MCP
 
-桌面启动后在 `%LOCALAPPDATA%\LuminePlayStudio\runtime.json` 写入本机连接信息。独立运行时也可执行 `node services/control/main.mjs`。CLI 和 MCP 共用只限本机的连接，调用产生 `caller` 审计记录。需要外部执行时，由玩家在工作台显式授予当前会话的外部权限。
+桌面启动后在 `%LOCALAPPDATA%\LuminePlayStudio\runtime.json` 写入本机连接信息。独立运行时也可执行 `node services/control/main.mjs`。CLI 和 MCP 共用只限本机的连接，调用产生 `caller` 审计记录。外部执行需要在「环境」开启外部权限，并在当前会话授予「委托托管」。外部权限开关和自主权挡位会保存。每次重新绑定游戏后都需要重新授予会话执行权。
 
 ```powershell
 node services/mcp/dist/cli.js window list --json
@@ -90,5 +92,5 @@ MCP 客户端可配置标准 stdio 或本机 Streamable HTTP。完整工具、�
 ## 开源许可与引用说明
 
 - 本仓库源码采用 [Apache License 2.0](LICENSE) 开源。
-- 所有集成、改编、参考的第三方项目、SDK、设计规范、模型权重索引、示例截图及游戏商标归属见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [references.md](references.md)。
+- 所有集成、改编、参考的第三方项目、SDK、设计规范、模型权重索引、示例截图及游戏商标归属见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 向 GitHub 等外部远端上传前，必须遵循 [发布脱敏、版权与第三方引用标注规范](.memerig/spec/publishing-and-attribution.md) 完成脱敏检查与引用核对。
