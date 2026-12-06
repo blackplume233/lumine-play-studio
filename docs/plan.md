@@ -116,10 +116,11 @@ Windows 端分配 `session_id` 和实际提交的 `frame_id`，用单调时钟�
 | 预设与轻量扩展 | `lumine preset list/import/select` | `list_presets`、`import_extension`、`select_preset` | 与 UI 走同一校验器；切换预设自动作废旧授权与推理历史 |
 | Lumine 2 运维 | `lumine model health/verify/repair/start/stop/test-frame` | `model_health`、`verify_shards`、`repair_shard`、`control_server`、`test_single_frame` | 停止仅作用于本产品托管服务；返回真实分片哈希与耗时 |
 | 观察与执行控制 | `lumine observe`、`lumine execute`、`lumine stop`、`lumine handoff` | `observe_game`、`execute_subgoal`、`stop_execution`、`request_handoff` | **核心安全门禁**：外部 Agent 调用 `execute_subgoal` 必须持有玩家预先在可信 UI/本地显式授予的输入授权；无授权直接拒绝（零键鼠）；全局 `Ctrl+F12`、失焦或客户端断连立刻硬释放 |
-| 内置 Pi 规划委托 | `lumine agent prompt/status/abort` | `delegate_goal`、`get_goal_status`、`abort_goal` | 允许外部 Agent 将长时游戏目标委托给内置 Pi，或直接跳过 Pi 自行调用底层工具 |
+| 内置 Pi 规划委托 | `lumine agent prompt/status/abort` | `delegate_goal`、`get_goal_status`、`abort_goal` | 外部 Agent 提交目标、观察进度并可停止任务。内置 Pi 推进任务并委托内部 Runner 执行实际操作。 |
 | 会话录像与取证 | `lumine session list/show`、`lumine evidence inspect` | `list_sessions`、`get_decision_evidence`、`resource://session/{id}/frame/{fid}` | 只读返回单调时间、输入帧引用、原始协议、6×33ms 切片发送结果与耗时；自动脱敏不包含凭据 |
 
 - 外部调用默认仅绑定本机回环或本地 stdio 管道，不暴露公网端口；每次 CLI/MCP 调用同样写入会话审计日志并标明调用来源（`ui` / `pi` / `cli` / `mcp:<client>`）。
+- CI 应能操作工作台的全部能力，包括权限调整经由有相应授权的受信入口执行。三层架构及 CI 覆盖目标见 [长期设计方向](../.memerig/spec/attractor.md#design-qualities)。
 
 ## 里程碑
 
@@ -138,6 +139,8 @@ Windows 端分配 `session_id` 和实际提交的 `frame_id`，用单调时钟�
 目录拟采用 `app/`（Tauri v2 前端：React + Tailwind + `assistant-ui` + `AffectUI`）与 `app/src-tauri/`（Tauri v2 Rust 壳、子进程监督、Win32 贴边无焦点浮窗与安装包）、`services/planner/`（Node.js Pi SDK + AG-UI 适配层）、`services/session/`（Windows Python 执行端）、`services/mcp/`（CLI 与 MCP Server 统一无头入口）与 `tools/`（打包和验收）。使用 `tauri dev` 迭代、`tauri build` 生成 Windows 安装包。固定依赖版本和来源，产品包不依赖开发机工作区，运行数据留在用户目录。 [Tauri v2 Windows 打包](https://v2.tauri.app/distribute/windows-installer/)
 
 ## 7. 最终验收脚本
+
+Studio 产品 E2E 按 [验收规范](../.memerig/spec/README.md#studio-e2e-验收) 从真实工作台的内部 Agent 对话开始。准备环境、人工授权和交接按场景执行，业务任务步骤由内部 Agent 推进。
 
 1. 从独立 Windows 产品包启动，确认执行模型健康，提交实际游戏截图做一次推理。通过游戏库进入选定日常场景。
 2. 在同一聊天先请求建议，再提交“帮我查看并做一项日常，遇到 Boss 交给我”。验证建议时零键鼠。授权后观察 Pi 的游戏工具调用及至少一个能从游戏画面确认的日常推进动作。

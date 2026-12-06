@@ -15,6 +15,14 @@ check each task, so what is written here is what gets followed.
 - [AI 友好模块化架构检查清单](guides/ai-friendly-architecture.md) 提供跨层边界与可扩展性自检要点。
 - [Repository attractor](attractor.md) 记录已确认的长期演进方向（模块化重构、游戏执行端纯化、Lumine2 SDK TypeScript 内化）及未决提案。
 
+## Studio E2E 验收
+
+每个 Studio E2E 场景从启动真实的 Lumine Play Studio 开始。在工作台聊天中直接向本次启动的 Studio 内部 Agent 提交任务，或在 CI 中通过受支持的对话入口向同一个内部 Agent 提交任务。QA 给出目标与可观察的完成条件，由内部 Agent 自己决定如何推进并调用内部 Runner。需要验证工作台交互的场景，从相应的真实界面操作入口进行验证。
+
+从提交任务开始，观察内部 Agent 的进展、工具调用和 Runner 回执，直至任务完成、失败或明确等待审批或交接。用同一会话的实际状态、游戏画面或其他可观察证据核对结果。Agent 声称完成、只测聊天回复、由脚本代做任务步骤或只调用底层 RPC 的结果均不可计为 Studio E2E 通过。
+
+QA 操作步骤见 [Studio QA 技能](../../.agents/skills/studio-qa/SKILL.md)。外部 Agent、内部 Agent 和内部 Runner 的架构及 CI 覆盖要求见 [长期设计方向](attractor.md#design-qualities)。
+
 ## 协作约定
 
 - 用户已授权助手根据实际工作范围与复杂度自行判断是否创建 MemeRig 任务，不逐轮询问建任务许可。普通问答和小范围文档修改直接处理；需要跨阶段跟踪的复杂工作由助手判断并创建任务。

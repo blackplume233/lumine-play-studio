@@ -51,3 +51,7 @@
 
 - `setsid bash ...` 可提前结束 Windows 进程。使用 `setsid --fork --wait bash ...` 保留工作进程生命周期。
 - Windows checkout 可将 `.sh` 转为 CRLF。发布时归一化为 LF，同时保留上游工作区文件。
+
+## Studio 产品 E2E
+
+Studio 产品 E2E 遵循 [验收规范](README.md#studio-e2e-验收)，启动真实工作台并由内部 Agent 推进场景。[验证入口](#验证入口)中的脚本提供各自的界面或 Control 集成证据。`tools/studio-e2e.py` 验证浏览器中的工作台布局和回放。
