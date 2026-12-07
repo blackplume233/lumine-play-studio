@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { isRecord } from "./json.js";
 
@@ -30,6 +31,27 @@ export interface CallOptions {
   timeoutMs?: number;
 }
 
+export interface RpcParamSpec {
+  type: string;
+  description: string;
+  required?: boolean;
+  enum?: string[];
+}
+
+export interface RpcOperationSpec {
+  operation: string;
+  category: string;
+  summary: string;
+  read_only: boolean;
+  timeout_ms: number;
+  params: Record<string, RpcParamSpec>;
+}
+
+export interface RpcCatalog {
+  count: number;
+  operations: RpcOperationSpec[];
+}
+
 const LOOPBACK: Record<string, true> = { "127.0.0.1": true, localhost: true, "::1": true };
 const DEFAULT_TIMEOUT_MS = 60_000;
 
@@ -54,6 +76,7 @@ export const OPERATION_TIMEOUTS: Record<string, number> = {
   get_goal_status: 15_000,
   abort_goal: 15_000,
   list_sessions: 30_000,
+  finish_session: 300_000,
   get_decision_evidence: 30_000,
   session_replay: 60_000,
   session_manifest: 30_000,
@@ -113,9 +136,10 @@ export function normalizeBaseUrl(raw: string): string {
 /** Lock discovery order shared with the desktop shell and documentation. */
 export function lockCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
   const paths: string[] = [];
-  if (env.LUMINE_CONTROL_LOCK) paths.push(resolve(env.LUMINE_CONTROL_LOCK));
-  if (env.LUMINE_STUDIO_DATA) paths.push(join(resolve(env.LUMINE_STUDIO_DATA), "runtime.json"));
-  if (env.LOCALAPPDATA) paths.push(join(env.LOCALAPPDATA, "LuminePlayStudio", "runtime.json"));
+  if (env.LUMINE_CONTROL_LOCK?.trim()) paths.push(resolve(env.LUMINE_CONTROL_LOCK.trim()));
+  if (env.LUMINE_STUDIO_DATA?.trim()) paths.push(join(resolve(env.LUMINE_STUDIO_DATA.trim()), "runtime.json"));
+  const home = env.USERPROFILE?.trim() || env.HOME?.trim() || homedir();
+  if (home) paths.push(join(resolve(home), ".lumine-play-studio", "runtime.json"));
   return [...new Set(paths)];
 }
 
@@ -150,7 +174,7 @@ async function readLock(path: string, tokenOverride?: string): Promise<ControlEn
  *
  * Explicit `url`/`token` (flags or LUMINE_CONTROL_URL/LUMINE_CONTROL_TOKEN) win,
  * then LUMINE_CONTROL_LOCK, LUMINE_STUDIO_DATA/runtime.json, and finally
- * %LOCALAPPDATA%/LuminePlayStudio/runtime.json. The private Tauri UI token is
+ * ~/.lumine-play-studio/runtime.json. The private Tauri UI token is
  * intentionally never consulted here: CLI and MCP remain external callers.
  */
 export async function discoverControl(options: ControlClientOptions = {}): Promise<ControlEndpoint> {
@@ -217,6 +241,14 @@ export class ControlClient {
 
   async endpoint(): Promise<ControlEndpoint> {
     return discoverControl(this.#options);
+  }
+
+  async listRpc(filter: Record<string, unknown> = {}, options: CallOptions = {}): Promise<RpcCatalog> {
+    const result = await this.call("list_rpc", filter, { timeoutMs: 10_000, ...options });
+    if (!isRecord(result) || !Array.isArray(result.operations)) {
+      throw new ControlError("invalid_response", "控制服务返回了无效的 RPC 列表", { operation: "list_rpc" });
+    }
+    return result as unknown as RpcCatalog;
   }
 
   async call(operation: string, args: Record<string, unknown> = {}, options: CallOptions = {}): Promise<unknown> {

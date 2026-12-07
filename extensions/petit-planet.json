@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "extension_id": "petit-planet",
-  "version": "1.1.0",
+  "version": "1.7.3",
   "target_id": "petit-planet",
   "label": "星布谷地",
   "profiles": [
@@ -9,12 +9,62 @@
       "profile_id": "pc-cn",
       "label": "PC 国服 · 键鼠",
       "executable": "PetitPlanet.exe",
-      "pi_prompt": "先确认《星布谷地》处于可操作的角色探索或星球生活场景；如遇登录、更新、充值或弹窗提示请立即停止并交还玩家。每次执行短时移动或交互后都重新观察画面确认进展，遇到不确定界面或复杂菜单时交还玩家。",
-      "lumine_prompt": "Game: Petit Planet (星布谷地). It is a cozy 3D life-simulation and exploration game. Use W/A/S/D for movement, mouse for camera and clicking UI prompts, and on-screen interaction keys. Never click login, payment, settings reset, or destructive delete dialogs.",
-      "controls": "W/A/S/D 移动，鼠标控制视角与点击，交互键按画面提示为准。",
-      "scenario": "在星球场景中自由移动、采集或与角色互动，遇未知弹窗交还玩家。",
+      "pi_prompt": "你是主脑，与常驻小脑执行 Agent 并行协作：把阶段计划与核验写入 goal_checkpoint。建议优先通过 add_goal({ goals: [...] }) 一次性向小脑下发一条带顺序/DAG 依赖与前置条件（如 precondition: { mode: 'ui' | '3d' }）的连续目标链（包含开面板/领奖/跑图/按 F 交互），只要不失败小脑会逐个自动推进不停机，若某个 go 失败或前置不符会整链熔断并立即唤醒你重规划；执行期间再用 watch_game({ condition: 'state', seconds: 12, lookahead_seconds: 4 }) 做 4 秒伴随前瞻，实时观察画面并持续 add_goal 追加后续目标或 reset_goal 纠偏。多目标侦察/网格判读可用 cerebellum_analyze 多路并行只读分析；遇复杂筛选或高精度点击时直接 perform_action / ui_click。遇登录、更新、真实充值、删号、稀有资源不可逆消耗或重置设置前交接。",
+      "lumine_prompt": "看最新画面立刻执行目标：在 3D 场景连续输出 W/A/S/D 跑向目标并微调鼠标对准，遇到小矮墙或水沟优先绕路或按 Space 跳过，接近 NPC/工作台按 F 交互。进入对白、菜单或商店后直接用 Space/F/Enter 或依据 0.1 网格移动黄色十字（若未显示先按住 Alt）点击 LB 完成目标；只有彻底达成目标提示后才停手。",
+      "controls": "W/A/S/D 移动，Space 跳跃，Shift 奔跑，F 交互，LB 左键点击，RB 右键返回或取消。按住 Alt 显示鼠标。L 打开络米足迹，E 打开背包，M 打开地图，Esc 打开菜单或返回。",
+      "lumine_profile": {
+        "language": "zh",
+        "game_name": "星布谷地（Petit Planet）",
+        "control_groups": [
+          { "label": "移动和视角", "controls": ["W 前进，A 左移，S 后退，D 右移。", "Space 跳跃，Shift 奔跑。", "移动鼠标转动视角，滚轮缩放。"] },
+          { "label": "交互和点击", "controls": ["F 交互或拾取，以画面提示为准。", "LB 确认或点击，RB 取消或返回。", "按住 Alt 显示鼠标，有需要时在瞄准和点击各片保持 Alt。"] },
+          { "label": "菜单", "controls": ["L 打开「络米足迹」，E 打开背包，M 打开地图，Esc 打开菜单或退出当前面板。"] }
+        ],
+        "gameplay_tips": [
+          "黄色十字和黑环标记当前指针（未显示时按住 Alt），结合 0.1 网格移动 dx/dy 对准按钮中心后点击 LB。",
+          "在 3D 大世界连续在多片重复输出 W/A/S/D 保持移动，遇到遮挡转向开阔路或按 Space 跨过低矮障碍，接近目标出现提示按 F。",
+          "除非当前目标要求开面板，否则大世界寻路期间不要乱按 L/E/M/Esc；进入商店或对白后直接按画面按钮或 Space/Enter 完成交互。"
+        ],
+        "safety_rules": [
+          "只点击已识别且符合当前目标的按钮。遇到登录、版本更新、下载、真实支付、删号、稀有资源不可逆消耗、设置重置或未知确认时保持空动作。",
+          "普通游戏币仅用于当前明确任务中已核实价格和币种的交易。"
+        ]
+      },
+      "scenario": "在星球场景中自由移动、采集或与角色互动；普通剧情与奖励提示可继续，遇未知或不可逆界面交还玩家。",
+      "playbook": {
+        "shortcuts": [
+          { "action": "方向移动键", "keys": ["w", "a", "s", "d"] },
+          { "action": "按住显示鼠标", "keys": ["alt"] },
+          { "action": "打开络米足迹", "keys": ["l"] },
+          { "action": "打开背包", "keys": ["e"] },
+          { "action": "打开地图", "keys": ["m"] },
+          { "action": "推进普通对白", "keys": ["space"] },
+          { "action": "关闭络米足迹等面板", "keys": ["esc"] }
+        ],
+        "flows": [
+          { "goal": "检查并推进当日日常", "steps": ["先委派打开络米足迹，看到面板稳定即停", "重新观察后逐次查看当前可见的常驻或活动页、定位一个待办卡片", "根据该待办单独委派当前交互。持续寻路用 start_motor 并用 watch_game 等待阶段变化"], "verify": "同一项任务显示已完成、进度增加或奖励已领取" },
+          { "goal": "推进 NPC 交互与普通对白", "steps": ["持续寻路只到任务 NPC 的交互提示出现", "重新观察后单独委派开始交谈，出现对白即停", "无分支对白可点明确的继续或跳过按钮，遇到分支、确认或对白结束立即核对画面"], "verify": "对白进入需要决策的新状态，或任务追踪更新" },
+          { "goal": "用普通游戏币完成日常", "steps": ["单独委派打开商店，商店出现即停", "在当前商店画面核对所需商品、价格和币种。每次只推进当前可见的一个交易阶段", "遇真实充值、删号或高稀有资源不可逆消耗时在确认前交接"], "verify": "任务进度增加或交易完成，使用的是普通游戏币" }
+        ]
+      },
+      "semantic_actions": {
+        "open_footprints": { "description": "打开络米足迹面板查看每日与常驻任务", "key": "l", "intent": "open_footprints" },
+        "open_bag": { "description": "打开背包查看物品与创想卡", "key": "e", "intent": "open_bag" },
+        "open_map": { "description": "打开星球地图", "key": "m", "intent": "open_map" },
+        "open_activity": { "description": "打开活动中心", "key": "f2", "intent": "open_activity" },
+        "open_star_boat": { "description": "打开星海唤舟", "key": "f3", "intent": "open_star_boat" },
+        "open_star_bay": { "description": "打开星湾", "key": "x", "intent": "open_star_bay" },
+        "open_tool_wheel": { "description": "打开工具轮盘", "key": "tab", "intent": "open_tool_wheel" },
+        "interact": { "description": "与当前可见的 NPC、制作台或交互点交互", "key": "f", "intent": "interact" },
+        "use_action": { "description": "触发右下角 Z 快捷功能（如烹饪或动作栏工具）", "key": "z", "intent": "use_action" },
+        "advance_dialogue": { "description": "快进无分支普通对白（程序自动拆解为连续 Space+间隔等待并在状态变化时早停）", "kind": "dialogue", "key": "space", "repeat": 6, "interval_ms": 140, "stop_on_epoch_change": true, "intent": "advance_dialogue" },
+        "confirm": { "description": "确认当前选项", "kind": "confirm", "intent": "confirm" },
+        "cancel": { "description": "关闭当前面板或退出对话选项", "key": "esc", "intent": "close_panel" },
+        "select_choice": { "description": "选择可见列表中的第 1..N 个选项", "kind": "choice", "intent": "select_choice" }
+      },
       "game_context": {
-        "cursor_unlock": { "mode": "hold", "key": "ctrl" },
+        "cursor_unlock": { "mode": "hold", "key": "alt", "settle_ms": 50 },
+        "timing_hints": { "pre_hover_ms": 30, "click_hold_ms": 45, "post_action_settle_ms": 130 },
         "text_input": { "mode": "auto" },
         "semantic_bindings": {
           "dialogue_advance_keys": ["space", "f"],
@@ -23,7 +73,7 @@
           "cancel_keys": ["esc"]
         },
         "safety_fences": {
-          "forbidden_intents": ["login", "update", "payment", "purchase", "delete_account", "reset_settings"]
+          "forbidden_intents": ["login", "update", "payment", "purchase", "rare_irreversible_spend", "delete_account", "reset_settings"]
         }
       }
     }

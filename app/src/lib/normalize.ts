@@ -7,6 +7,7 @@ import type {
   ModelConfigState,
   ModelLaunchOptions,
   ModelRuntimeState,
+  ObsState,
   Owner,
   PlannerConfigState,
   PreviewFrame,
@@ -98,14 +99,18 @@ export function callerLabel(caller: string | undefined): string {
   return caller ?? '';
 }
 
+export function isExternalCaller(caller: string | undefined): caller is string {
+  return caller === 'cli' || caller === 'mcp';
+}
+
 function normalizeOwner(value: unknown): Owner {
   return value === 'advise' || value === 'agent' || value === 'boss' ? value : 'player';
 }
 
 function normalizeLane(value: unknown, kind: string): Lane {
   if (value === 'plan' || value === 'model' || value === 'control') return value;
-  if (['goal', 'tool', 'tool_result', 'requires-action', 'assistant_turn'].includes(kind)) return 'plan';
-  if (/owner|handoff|stop|attached|approval|focus|pause|resume|autonomy|external|grant|^call$/.test(kind)) return 'control';
+  if (['goal', 'tool', 'tool_result', 'requires-action', 'assistant_turn', 'thinking', 'thinking_delta'].includes(kind)) return 'plan';
+  if (/owner|handoff|stop|attached|approval|focus|pause|resume|autonomy|external|bypass|grant|^call$/.test(kind)) return 'control';
   if (/plan|thought/.test(kind)) return 'plan';
   return 'model';
 }
@@ -114,11 +119,16 @@ const TOOL_LABELS: Record<string, string> = {
   observe_game: '观察画面',
   wait_and_observe: '等待后观察',
   execute_subgoal: '执行子目标',
+  start_motor: '启动连续执行',
   stop_execution: '停止执行',
   request_handoff: '请求接管',
   focus_game: '聚焦游戏',
   get_studio_context: '读取工作台状态',
   inspect_recent_decisions: '读取近期决策',
+  goal_checkpoint: '保存目标检查点',
+  set_timer: '设置后台计时器',
+  cancel_timer: '取消后台计时器',
+  watch_game: '监控游戏状态',
 };
 
 function titleFor(kind: string, raw: Record<string, unknown>): string {
@@ -131,7 +141,9 @@ function titleFor(kind: string, raw: Record<string, unknown>): string {
       return kind === 'tool' ? tool : `${tool} · 结果`;
     }
     case 'requires-action': return '请求审批';
-    case 'assistant_turn': return 'Pi 回复';
+    case 'thinking':
+    case 'thinking_delta': return '大脑思考';
+    case 'assistant_turn': return ['toolUse', 'tool_use', 'tool_calls', 'intermediate'].includes(String(raw.status)) || raw.intermediate === true ? 'Pi 阶段回复' : 'Pi 回复';
     case 'decision': return raw.phase === 'step' && finite(raw.step) !== undefined ? `模型决策 · 第 ${raw.step} 步` : '模型决策';
     case 'stop': return '停止执行';
     case 'handoff': return raw.granted === true ? '助手获得控制权' : raw.granted === false ? '玩家接管' : '控制权交接';
@@ -139,6 +151,7 @@ function titleFor(kind: string, raw: Record<string, unknown>): string {
     case 'approval': return raw.approved === true ? '已批准执行' : raw.approved === false ? '执行未获批准' : '执行审批';
     case 'autonomy': return '自主模式变更';
     case 'external_access': return raw.allow_external === true ? '启用外部访问' : raw.allow_external === false ? '停用外部访问' : '外部访问变更';
+    case 'bypass_permissions': return raw.bypass_permissions === true ? '开启 Bypass 自动授权' : raw.bypass_permissions === false ? '关闭 Bypass 自动授权' : 'Bypass 权限变更';
     case 'external_op':
     case 'call': return `调用审计${string(raw.operation) ? ` · ${raw.operation}` : ''}`;
     case 'grant': return '键鼠授权';
@@ -155,7 +168,7 @@ function summaryFor(kind: string, raw: Record<string, unknown>): string {
   if (kind === 'autonomy' && (raw.mode === 'advise' || raw.mode === 'approve' || raw.mode === 'delegate')) return autonomyLabel(raw.mode);
   if (kind === 'external_op' || kind === 'call') return string(raw.error) ?? string(raw.message) ?? string(raw.status) ?? '';
   return string(raw.text) ?? string(raw.instruction) ?? string(args.instruction) ?? string(raw.reason)
-    ?? string(raw.error) ?? string(raw.message) ?? string(raw.thinking_summary) ?? string(raw.stop_reason)
+    ?? string(raw.error) ?? string(raw.message) ?? string(raw.thinking_summary) ?? string(raw.thought) ?? string(raw.stop_reason)
     ?? string(raw.state) ?? string(raw.status) ?? '';
 }
 
@@ -167,36 +180,48 @@ function eventOwner(kind: string, raw: Record<string, unknown>): Owner | undefin
   return undefined;
 }
 
+function decisionTraceKey(raw: Record<string, unknown>): string | undefined {
+  const request = string(raw.request_id);
+  if (!request) return undefined;
+  const kind = raw.kind ?? raw.type;
+  const phase = raw.phase ?? (!kind && (raw.submission_session_id || raw.raw || raw.slices) ? 'response' : null);
+  if ((kind && kind !== 'decision') || (phase !== 'step' && phase !== 'response')) return undefined;
+  const session = string(raw.session_id) ?? string(raw.submission_session_id) ?? '';
+  return JSON.stringify([session, request, phase, phase === 'step' ? raw.step : null]);
+}
+
 export function normalizeTimeline(value: unknown): TimelineItem[] {
   const rows = asArray(value).filter(isRecord);
-  // Stored responses supplement the control trace, whose elapsed time is the completion time.
-  const responses = new Map<string, Record<string, unknown>>();
+  // Archived model records supplement Control's completion time and run correlation.
+  const evidence = new Map<string, Record<string, unknown>>();
   const traced = new Set<string>();
   for (const raw of rows) {
-    const request = string(raw.request_id);
-    if (!request) continue;
-    if (!raw.type && !raw.kind && (raw.phase === 'response' || (!raw.phase && (raw.submission_session_id || raw.raw || raw.slices)))) responses.set(request, raw);
-    if ((raw.kind ?? raw.type) === 'decision' && raw.phase === 'response') traced.add(request);
+    const key = decisionTraceKey(raw);
+    if (!key) continue;
+    if (raw.type || raw.kind) traced.add(key);
+    else evidence.set(key, raw);
   }
   const used = new Set<string>();
   const items = rows.flatMap((row, index) => {
     const request = string(row.request_id);
-    const response = request ? responses.get(request) : undefined;
-    if (request && row === response && traced.has(request)) return [];
-    const raw = (row.kind ?? row.type) === 'decision' && row.phase === 'response' && response
-      ? { ...response, ...row }
-      : row;
+    const key = decisionTraceKey(row);
+    const archived = key ? evidence.get(key) : undefined;
+    if (key && !row.kind && !row.type && (row !== archived || traced.has(key))) return [];
+    const raw = archived && row !== archived ? { ...archived, ...row } : row;
     const kind = string(raw.kind) ?? string(raw.type)
       ?? (request && (raw.phase || raw.frame_id !== undefined || raw.submission_session_id) ? 'decision' : string(raw.name) ?? 'event');
     const lane = normalizeLane(raw.lane, kind);
     const elapsedRaw = finite(raw.elapsed) ?? finite(raw.at) ?? finite(raw.time) ?? 0;
     const elapsed = Math.max(0, elapsedRaw > 1e9 ? elapsedRaw / 1000 : elapsedRaw);
     const span = Math.max(0.4, finite(raw.span) ?? finite(raw.duration) ?? 0.4);
-    const explicitId = string(raw.id) ?? string(raw.event_id) ?? string(raw.request_id) ?? string(raw.tool_call_id) ?? string(raw.run_id);
+    const explicitId = string(raw.id) ?? string(raw.event_id)
+      ?? (raw.phase === 'step' && request && finite(raw.step) !== undefined ? `${request}:step:${raw.step}` : request)
+      ?? string(raw.tool_call_id) ?? string(raw.run_id);
     let id = explicitId ?? `${lane}-${kind}-${index}-${Math.round(elapsed * 10)}`;
     while (used.has(id)) id = `${id}-${index}`;
     used.add(id);
-    const latency = finite(raw.latency_ms) ?? finite(raw.latencyMs) ?? finite(raw.latency);
+    const latency = finite(raw.request_ms) ?? finite(raw.latency_ms) ?? finite(raw.latencyMs) ?? finite(raw.latency)
+      ?? (kind === 'decision' && finite(raw.duration) !== undefined ? Number(raw.duration) * 1000 : undefined);
     return [{
       id,
       lane,
@@ -215,7 +240,7 @@ export function normalizeTimeline(value: unknown): TimelineItem[] {
       input_sent: bool(raw.input_sent),
       latency_ms: latency ?? null,
       owner: eventOwner(kind, raw),
-      caller: string(raw.caller) ?? (['tool', 'tool_result', 'requires-action', 'assistant_turn'].includes(kind) ? 'pi' : undefined),
+      caller: string(raw.caller) ?? (['tool', 'tool_result', 'requires-action', 'assistant_turn', 'thinking', 'thinking_delta'].includes(kind) ? 'pi' : undefined),
       from: finite(raw.from),
       to: finite(raw.to),
     } satisfies TimelineItem];
@@ -257,6 +282,27 @@ export function normalizePreview(value: unknown): PreviewFrame | null {
   };
 }
 
+function normalizeObs(value: unknown): ObsState | null {
+  const raw = asRecord(value);
+  const session_id = string(raw.session_id);
+  if (!session_id) return null;
+  return {
+    session_id,
+    state: raw.state === 'starting' || raw.state === 'running' || raw.state === 'unreachable' || raw.state === 'offline'
+      ? raw.state
+      : undefined,
+    stream_url: string(raw.stream_url),
+    capture_backend: string(raw.capture_backend),
+    fps: finite(raw.fps),
+    unique_frames: finite(raw.unique_frames),
+    frame_hash_changed: bool(raw.frame_hash_changed),
+    last_error: string(raw.last_error),
+    uipi_elevated: bool(raw.uipi_elevated),
+    target_integrity: finite(raw.target_integrity),
+    self_integrity: finite(raw.self_integrity),
+  };
+}
+
 export function normalizeApproval(value: unknown): Approval | null {
   const raw = asRecord(value);
   const id = string(raw.id);
@@ -288,6 +334,8 @@ export function normalizeAgent(value: unknown): AgentState {
   const raw = asRecord(value);
   return {
     run_id: string(raw.run_id),
+    goal_id: string(raw.goal_id),
+    resumed: bool(raw.resumed),
     status: string(raw.status),
     goal: string(raw.goal),
     error: string(raw.error),
@@ -453,11 +501,14 @@ export function normalizePlannerConfig(value: unknown): PlannerConfigState {
 export function emptyState(): StudioState {
   return {
     autonomy: 'approve',
+    auto_focus: true,
+    bypass_permissions: false,
     owner: 'player',
     target: null,
     session_id: null,
     preset: null,
     preview: null,
+    obs: null,
     telemetry: { keys: [], dx: 0, dy: 0, wheel: 0, accepted: false },
     sash: null,
     approval: null,
@@ -498,6 +549,7 @@ export function coerceState(value: unknown, previous?: StudioState): StudioState
           : null)
       : base.preset,
     preview: has('preview') ? normalizePreview(raw.preview) : base.preview,
+    obs: has('obs') ? normalizeObs(raw.obs) : base.obs,
     telemetry: has('telemetry') ? normalizeTelemetry(raw.telemetry) : base.telemetry,
     sash: has('sash') ? (isRecord(raw.sash) ? raw.sash : null) : base.sash,
     approval: has('approval') ? normalizeApproval(raw.approval) : base.approval,
@@ -505,6 +557,8 @@ export function coerceState(value: unknown, previous?: StudioState): StudioState
     timeline: timelineChanged ? normalizeTimeline(raw.timeline) : base.timeline,
     last_decision: has('last_decision') ? (isRecord(raw.last_decision) ? raw.last_decision : null) : base.last_decision,
     allow_external: has('allow_external') ? bool(raw.allow_external) : base.allow_external,
+    auto_focus: typeof raw.auto_focus === 'boolean' ? raw.auto_focus : base.auto_focus,
+    bypass_permissions: has('bypass_permissions') ? bool(raw.bypass_permissions) : base.bypass_permissions,
     planner: has('planner') ? normalizePlannerConfig(raw.planner) : base.planner,
     model_config: has('model_config') ? normalizeModelConfig(raw.model_config) : base.model_config,
     model_runtime: has('model_runtime') ? normalizeModelRuntime(raw.model_runtime) : base.model_runtime,
@@ -541,6 +595,9 @@ export function applyStateDelta(state: StudioState, patch: unknown): StudioState
       if (next.timeline === state.timeline) next.timeline = [...state.timeline];
       timelinePatched = true;
     }
+    if (segments[0] === 'obs' && segments.length > 1 && next.obs === state.obs && state.obs) {
+      next.obs = { ...state.obs };
+    }
     let target: Record<string, unknown> | unknown[] = next as unknown as Record<string, unknown>;
     for (let index = 0; index < segments.length - 1; index += 1) {
       const key = segments[index]!;
@@ -562,8 +619,9 @@ export function applyStateDelta(state: StudioState, patch: unknown): StudioState
   }
   if (timelinePatched) next.timeline = normalizeTimeline(next.timeline);
   if (touched.has('telemetry')) next.telemetry = normalizeTelemetry(next.telemetry);
-  if (touched.has('agent')) next.agent = normalizeAgent(next.agent);
+  next.agent = touched.has('agent') ? normalizeAgent(next.agent) : state.agent;
   if (touched.has('preview')) next.preview = normalizePreview(next.preview);
+  if (touched.has('obs')) next.obs = normalizeObs(next.obs);
   if (touched.has('approval')) next.approval = normalizeApproval(next.approval);
   if (touched.has('target')) next.target = normalizeTarget(next.target);
   if (touched.has('owner')) next.owner = normalizeOwner(next.owner);
@@ -670,6 +728,13 @@ export function normalizeEvidence(value: unknown): Record<string, unknown> {
   return asRecord(value);
 }
 
+export interface ActionRow {
+  index: number;
+  label: string;
+  mouse: string;
+  keys: string;
+}
+
 export interface SliceRow {
   index: number;
   label: string;
@@ -678,29 +743,40 @@ export interface SliceRow {
   status: string;
 }
 
+export interface ActionSummary {
+  proposed: number;
+  receipts: number;
+  label: string;
+}
+
+function mouseLabel(dx: number, dy: number, wheel: number): string {
+  return `${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy}${wheel ? `, ${wheel}` : ''}`;
+}
+
+function keysLabel(keys: unknown): string {
+  return Array.isArray(keys) && keys.length ? keys.map(String).join(', ') : '—';
+}
+
+/** Model-proposed 33 ms slices, before any Windows receipt exists. */
+export function actionsOf(record: Record<string, unknown>): ActionRow[] {
+  const actions = record.actions;
+  if (!Array.isArray(actions)) return [];
+  return actions.map((entry, index) => {
+    const tuple = Array.isArray(entry) ? entry : [];
+    const mouse = Array.isArray(tuple[0]) ? tuple[0] : [];
+    return {
+      index: index + 1,
+      label: `T+${Math.round(index * (finite(record.action_slice_ms) ?? 33))}ms`,
+      mouse: mouseLabel(finite(mouse[0]) ?? 0, finite(mouse[1]) ?? 0, finite(mouse[2]) ?? 0),
+      keys: keysLabel(tuple[1]),
+    };
+  });
+}
+
+/** Actual Windows receipts. Proposals without a receipt never appear here. */
 export function slicesOf(record: Record<string, unknown>): SliceRow[] {
   const raw = record.slices;
-  if (!Array.isArray(raw) || raw.length === 0) {
-    const actions = record.actions;
-    if (!Array.isArray(actions) || actions.length === 0) return [];
-    const defaultStatus = string(record.error)
-      ?? (bool(record.diagnostic) ? '诊断模式 · 未发送' : bool(record.input_sent) === true ? 'SendInput OK' : '未发送');
-    return actions.map((entry, index) => {
-      const tuple = Array.isArray(entry) ? entry : [];
-      const mouseTuple = Array.isArray(tuple[0]) ? tuple[0] : [0, 0, 0];
-      const keyList = Array.isArray(tuple[1]) ? tuple[1].map(String) : [];
-      const dx = finite(mouseTuple[0]) ?? 0;
-      const dy = finite(mouseTuple[1]) ?? 0;
-      const wheel = finite(mouseTuple[2]) ?? 0;
-      return {
-        index: index + 1,
-        label: `T+${index * 33}ms`,
-        mouse: `${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy}${wheel ? `, ${wheel}` : ''}`,
-        keys: keyList.length ? keyList.join(', ') : '—',
-        status: defaultStatus,
-      };
-    });
-  }
+  if (!Array.isArray(raw) || raw.length === 0) return [];
   return raw.map((slice, index) => {
     if (Array.isArray(slice)) {
       return {
@@ -712,19 +788,38 @@ export function slicesOf(record: Record<string, unknown>): SliceRow[] {
       };
     }
     const row = asRecord(slice);
-    const keys = Array.isArray(row.keys) ? row.keys.join(', ') : string(row.keys) ?? '—';
     const dx = finite(row.dx) ?? 0;
     const dy = finite(row.dy) ?? 0;
     const wheel = finite(row.wheel) ?? 0;
-    const status = row.error ? String(row.error) : row.sent === false || row.input_sent === false ? '未发送' : string(row.status) ?? (bool(row.sent) === true ? 'SendInput OK' : '');
+    const sent = bool(row.sent) ?? bool(row.input_sent);
+    const accepted = bool(row.accepted);
+    const status = row.error ? String(row.error)
+      : sent === false ? '未发送'
+      : sent === true ? (accepted === false ? '已发送 · 未接受' : 'SendInput OK')
+      : accepted === true ? '已接受'
+      : string(row.status) ?? '';
     return {
       index: index + 1,
-      label: string(row.label) ?? string(row.t) ?? `T+${index * 33}ms`,
-      mouse: `${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy}${wheel ? `, ${wheel}` : ''}`,
-      keys,
+      label: string(row.label) ?? string(row.t) ?? `T+${Math.round(index * (finite(record.action_slice_ms) ?? 33))}ms`,
+      mouse: mouseLabel(dx, dy, wheel),
+      keys: keysLabel(row.keys),
       status,
     };
   });
+}
+
+/** Short result indicator for a model step that proposed actions. */
+export function actionSummaryOf(record: Record<string, unknown>): ActionSummary | null {
+  const proposed = Array.isArray(record.actions) ? record.actions.length : 0;
+  if (!proposed) return null;
+  const raw = Array.isArray(record.slices) ? record.slices : [];
+  const diagnostic = bool(record.diagnostic) === true || string(record.stop_reason) === 'diagnostic';
+  const receipts = raw.length;
+  const label = diagnostic && receipts === 0 ? `Action ${proposed} · 诊断零输入`
+    : receipts === 0 ? `Action ${proposed} · 回执 0/${proposed}`
+    : receipts < proposed ? `Action ${proposed} · 部分执行 ${receipts}/${proposed}`
+    : `Action ${proposed} · 已执行 ${receipts}/${proposed}`;
+  return { proposed, receipts, label };
 }
 
 export interface WaterfallRow {

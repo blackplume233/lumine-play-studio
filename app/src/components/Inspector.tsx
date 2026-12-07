@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { TimelineItem } from '../lib/types';
-import { callerLabel, formatTime, isRecordValue, rawOutputOf, slicesOf, waterfallOf } from '../lib/normalize';
+import { actionSummaryOf, actionsOf, callerLabel, formatTime, isRecordValue, rawOutputOf, slicesOf, waterfallOf } from '../lib/normalize';
+import { brainThinkingOf, durationMsOf, frameRef, isSashStep, modelThoughtsOf, preferFrame, sentReceiptCount, type FrameRef } from '../lib/trace';
 import { useControlClient, useStudioState } from '../lib/use-control';
 import { Icon } from '../lib/icons';
 
@@ -22,47 +23,28 @@ function tokenized(text: string) {
 
 function sendLabel(record: Record<string, unknown>): string {
   if (typeof record.send_status === 'string' && record.send_status) return record.send_status;
-  if (typeof record.input_sent === 'boolean') return record.input_sent ? 'SendInput 已发送' : '零键鼠';
   const slices = Array.isArray(record.slices) ? record.slices : [];
   if (slices.length) {
-    const sent = slices.reduce((count, slice) => count + (slice && typeof slice === 'object' && (slice as { input_sent?: boolean }).input_sent ? 1 : 0), 0);
-    return `SendInput ${sent}/${slices.length}`;
+    return `SendInput ${sentReceiptCount(slices)}/${slices.length}`;
   }
+  if (typeof record.input_sent === 'boolean') return record.input_sent ? 'SendInput 已发送' : '零键鼠';
   return '—';
-}
-
-interface FrameRef {
-  id?: string | number;
-  url?: string;
 }
 
 const EMPTY: Record<string, unknown> = {};
 const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 
-function frameRef(record: Record<string, unknown>, after = false): FrameRef {
-  const id = after ? record.after_frame_id : record.frame_id;
-  const path = text(after ? record.after_frame : record.frame).replaceAll('\\', '/');
-  return {
-    id: typeof id === 'string' || typeof id === 'number' ? id : path.match(/(?:^|\/)(frames\/\d{8}\.jpg)$/)?.[1],
-    url: text(after ? record.after_frame_url : record.frame_url) || undefined,
-  };
-}
-
-function preferFrame(first: FrameRef, second: FrameRef): FrameRef {
-  if (first.id === undefined && !first.url) return second;
-  return { id: first.id, url: first.url ?? (first.id === second.id ? second.url : undefined) };
-}
-
 function framesOf(item: TimelineItem | null, decision: Record<string, unknown> | null) {
   const raw = item?.raw ?? EMPTY;
+  const before = frameRef(raw, 'before');
   const input = preferFrame(frameRef(raw), frameRef(item ? { frame_id: item.frame_id, frame_url: item.frame_url } : EMPTY));
-  const after = preferFrame(frameRef(raw, true), frameRef(item ? { frame_id: item.after_frame_id, frame_url: item.after_frame_url } : EMPTY, true));
+  const after = preferFrame(frameRef(raw, 'after'), frameRef(item ? { after_frame_id: item.after_frame_id, after_frame_url: item.after_frame_url } : EMPTY, 'after'));
   if (item?.kind === 'tool_result' && raw.name === 'execute_subgoal') {
-    return { input: frameRef(decision ?? EMPTY), after: preferFrame(frameRef(decision ?? EMPTY, true), preferFrame(after, input)) };
+    return { input: preferFrame(before, frameRef(decision ?? EMPTY)), after: preferFrame(after, preferFrame(frameRef(decision ?? EMPTY, 'after'), input)) };
   }
   return {
-    input: preferFrame(input, frameRef(decision ?? EMPTY)),
-    after: preferFrame(after, frameRef(decision ?? EMPTY, true)),
+    input: preferFrame(before, preferFrame(input, frameRef(decision ?? EMPTY))),
+    after: preferFrame(after, frameRef(decision ?? EMPTY, 'after')),
   };
 }
 
@@ -85,7 +67,10 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
   const session = text(event.session_id) || text(event.submission_session_id) || sessionId || currentSession;
   const evidence = loaded?.item === item && loaded.session === session ? loaded : null;
   const requestId = item?.request_id ?? text(event.request_id);
-  const needsDecision = Boolean(requestId && (item?.kind === 'decision' || item?.kind === 'tool_result') && !rawOutputOf(event));
+  const isStep = Boolean(item && isSashStep(item));
+  const step = isStep && typeof event.step === 'number' && Number.isInteger(event.step) && event.step > 0 ? event.step : undefined;
+  const needsDecision = Boolean(requestId && (step !== undefined || ((item?.kind === 'decision'
+    || (item?.kind === 'tool_result' && event.name === 'execute_subgoal')) && !rawOutputOf(event))));
 
   useEffect(() => {
     const node = dialog.current;
@@ -107,7 +92,11 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
       let decision: Record<string, unknown> | null = null;
       let failure = '';
       try {
-        if (needsDecision) decision = await client.rpc<Record<string, unknown>>('get_decision_evidence', { session_id: session, request_id: requestId }, { timeoutMs: 45_000 });
+        if (needsDecision) {
+          decision = await client.rpc<Record<string, unknown>>('get_decision_evidence', {
+            session_id: session, request_id: requestId, ...(step !== undefined && { step }),
+          }, { timeoutMs: 45_000 });
+        }
       } catch (error) {
         failure = error instanceof Error ? error.message : '读取决策取证失败';
       }
@@ -118,7 +107,7 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
     };
     void load();
     return () => { active = false; };
-  }, [item, session, client, needsDecision, requestId]);
+  }, [item, session, client, needsDecision, requestId, step]);
 
   const decision = evidence?.decision ?? null;
   const record = decision ? { ...decision, ...event } : event;
@@ -126,21 +115,33 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
   const inputUrl = frames.input.url ? client.mediaUrl(frames.input.url) : evidence?.input ?? '';
   const afterUrl = frames.after.url ? client.mediaUrl(frames.after.url) : evidence?.after ?? '';
   const isDecision = item?.kind === 'decision' || Boolean(decision) || (item?.kind === 'tool_result' && event.name === 'execute_subgoal');
-  const isStep = event.phase === 'step';
   const stepOutput = rawOutputOf(event);
-  const output = stepOutput || rawOutputOf(record);
-  const sliceRecord = isStep && event.slices === undefined && decision ? decision : record;
-  const slices = slicesOf(sliceRecord);
-  const waterfall = waterfallOf(sliceRecord);
+  const exactOutput = step !== undefined ? rawOutputOf(decision ?? EMPTY) : '';
+  const output = exactOutput || stepOutput || rawOutputOf(record);
+  const actionRecord = Array.isArray(event.actions) ? event : decision && Array.isArray(decision.actions) ? decision : record;
+  const actions = actionsOf(actionRecord);
+  const receiptRecord = Array.isArray(event.slices) ? event
+    : isStep && !Array.isArray(event.actions) && decision ? decision : record;
+  const slices = slicesOf(receiptRecord);
+  const diagnostic = event.diagnostic === true || decision?.diagnostic === true || actionRecord.diagnostic === true;
+  const actionSummary = actions.length ? actionSummaryOf({ ...receiptRecord, actions: actionRecord.actions, diagnostic }) : null;
+  const waterfall = waterfallOf(receiptRecord);
   const instruction = text(record.instruction) || (isRecordValue(event.args) ? text(event.args.instruction) : '');
-  const utterance = text(event.text);
-  const thinking = text(event.thinking_summary) || text(event.thinking);
-  const thoughts = (Array.isArray(record.thoughts) ? record.thoughts.map(text) : [text(record.thoughts)]).filter(Boolean);
+  const prompt = text(record.prompt) || text(record.system_prompt);
+  const utterance = item?.kind === 'thinking' || item?.kind === 'thinking_delta' ? '' : text(event.text);
+  const turnError = item?.kind === 'assistant_turn' ? text(event.error) : '';
+  const thinking = item ? brainThinkingOf(item) : '';
+  const thoughts = modelThoughtsOf(record);
+  const cursor = Array.isArray(record.cursor_frame) && record.cursor_frame.length === 2
+    && record.cursor_frame.every((value) => typeof value === 'number' && Number.isFinite(value)) ? record.cursor_frame : null;
+  const duration = durationMsOf(record);
+  const latency = item?.latency_ms ?? (typeof record.request_ms === 'number' ? record.request_ms : null);
+  const actionSliceMs = typeof record.action_slice_ms === 'number' ? record.action_slice_ms : 33;
   const caller = callerLabel(item?.caller ?? (text(event.caller) || undefined));
   const isAudit = item?.kind === 'external_op' || item?.kind === 'call' || event.type === 'external_op' || event.type === 'call' || typeof event.operation === 'string';
   const id = item?.request_id ?? item?.id ?? '—';
   const hasFrame = isDecision || frames.input.id !== undefined || frames.after.id !== undefined || Boolean(inputUrl || afterUrl);
-  const afterLabel = isStep ? '子目标结束帧' : '执行后帧';
+  const afterLabel = '执行后帧';
   const loading = Boolean(item && session && !evidence && (needsDecision || (frames.input.id !== undefined && !inputUrl) || (frames.after.id !== undefined && !afterUrl)));
 
   return (
@@ -173,11 +174,11 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
         {hasFrame ? (
           <div className="insp-frame-set">
             {isDecision || inputUrl || frames.input.id !== undefined ? <EvidenceFrame label={isDecision ? '输入帧' : '观察帧'} frame={frames.input} url={inputUrl} /> : null}
-            {isDecision || afterUrl || frames.after.id !== undefined ? <EvidenceFrame label={afterLabel} frame={frames.after} url={afterUrl} /> : null}
+            {(isDecision && !isStep) || afterUrl || frames.after.id !== undefined ? <EvidenceFrame label={afterLabel} frame={frames.after} url={afterUrl} /> : null}
           </div>
         ) : null}
 
-        {isDecision || isAudit || instruction ? (
+        {isDecision || isAudit || instruction || cursor || item?.kind === 'tool_result' ? (
           <div className="insp-section">
             <h4>{isAudit ? '调用审计' : '执行记录'}</h4>
             <div className="kv-list">
@@ -187,34 +188,77 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
               {typeof record.step === 'number' ? <div className="kv-tile"><small>当前步</small><strong>{record.step}</strong></div> : null}
               {typeof record.steps_executed === 'number' ? <div className="kv-tile"><small>执行步数</small><strong>{record.steps_executed}</strong></div> : null}
               {typeof record.stop_reason === 'string' ? <div className="kv-tile"><small>停止原因</small><strong>{record.stop_reason}</strong></div> : null}
-              {typeof record.duration === 'number' ? <div className="kv-tile"><small>耗时</small><strong>{Math.round(record.duration * 1000)} ms</strong></div> : null}
-              {isDecision ? <div className="kv-tile"><small>键鼠发送</small><strong>{sendLabel(isStep ? event : record)}</strong></div> : null}
+              {duration !== undefined ? <div className="kv-tile"><small>耗时</small><strong>{Math.round(duration)} ms</strong></div> : null}
+              {latency !== null && (step !== undefined || duration === undefined) ? <div className="kv-tile"><small>模型请求</small><strong>{Math.round(latency)} ms</strong></div> : null}
+              {cursor ? <div className="kv-tile"><small>帧内光标 (x, y)</small><strong data-testid="inspector-cursor">{cursor.join(', ')}</strong></div> : null}
+              {isDecision ? (
+                <div className="kv-tile">
+                  <small>{actions.length ? 'Action 输出' : '键鼠发送'}</small>
+                  <strong data-testid={actions.length ? 'inspector-action-summary' : undefined}>
+                    {actions.length ? actionSummary?.label ?? `${actions.length} 项` : sendLabel(receiptRecord)}
+                  </strong>
+                </div>
+              ) : null}
               {instruction ? <div className="kv-tile" style={{ gridColumn: '1 / -1' }}><small>指令</small><strong style={{ whiteSpace: 'pre-wrap' }}>{instruction}</strong></div> : null}
             </div>
             {text(record.error) ? <p className="notice warn">{text(record.error)}</p> : null}
           </div>
         ) : null}
+        {prompt ? (
+          <details className="insp-section">
+            <summary>模型提示词</summary>
+            <pre className="code-block">{prompt}</pre>
+          </details>
+        ) : null}
 
-        {utterance || thinking || thoughts.length > 0 || text(event.message) ? (
+        {utterance || turnError || thinking || thoughts.length > 0 || text(event.message) ? (
           <div className="insp-section">
             {utterance || text(event.message) ? <><h4>{item?.kind === 'assistant_turn' ? 'Pi 回复' : '消息'}</h4><p style={{ whiteSpace: 'pre-wrap' }}>{utterance || text(event.message)}</p></> : null}
-            {thinking ? <><h4>Pi 思考</h4><p style={{ whiteSpace: 'pre-wrap' }}>{thinking}</p></> : null}
-            {thoughts.length ? <><h4>模型思考</h4><p style={{ whiteSpace: 'pre-wrap' }}>{thoughts.join('\n\n')}</p></> : null}
+            {turnError ? <p className="notice error">{turnError}</p> : null}
+            {thinking ? <><h4>大脑思考</h4><p style={{ whiteSpace: 'pre-wrap' }}>{thinking}</p></> : null}
+            {thoughts.length ? <><h4>小模型思考</h4><p style={{ whiteSpace: 'pre-wrap' }}>{thoughts.join('\n\n')}</p></> : null}
           </div>
         ) : null}
 
         {output ? (
           <div className="insp-section">
-            <h4>{isStep && !stepOutput ? '子目标最后一次模型输出' : '原始模型输出'}</h4>
+            <h4>{isStep && !stepOutput && !exactOutput ? '子目标最后一次模型输出' : '原始模型输出'}</h4>
             <pre className="code-block">{tokenized(output)}</pre>
           </div>
         ) : null}
 
-        {slices.length ? (
-        <div className="insp-section">
-          <h4>{isStep && sliceRecord !== record ? '子目标动作切片' : '动作切片'} · {slices.length} × 33 ms</h4>
+        {actions.length ? (
+        <div className="insp-section" data-testid="action-proposals">
+          <h4>
+            Action 输出 · {actions.length} × {actionSliceMs} ms
+            {diagnostic ? ' · 诊断未发送' : slices.length < actions.length ? ` · 实际回执 ${slices.length}/${actions.length}` : ''}
+          </h4>
             <div className="table-scroll">
-              <table className="slice-table">
+              <table className="slice-table" data-testid="action-table">
+                <thead>
+                  <tr><th>切片</th><th>提议鼠标 (dx, dy, wheel)</th><th>提议按键</th></tr>
+                </thead>
+                <tbody>
+                  {actions.map((action) => (
+                    <tr key={action.index}>
+                      <td>{action.label}</td>
+                      <td>{action.mouse}</td>
+                      <td>{action.keys}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {diagnostic ? <p className="muted" data-testid="action-diagnostic">诊断模式：模型提出 {actions.length} 条动作，实际发送 0 条。</p>
+              : slices.length < actions.length ? <p className="muted" data-testid="action-partial">实际回执 {slices.length}/{actions.length}，其余提议未执行。</p> : null}
+        </div>
+        ) : null}
+
+        {slices.length ? (
+        <div className="insp-section" data-testid="slice-receipts">
+          <h4>实际执行回执 · {slices.length} 条</h4>
+            <div className="table-scroll">
+              <table className="slice-table" data-testid="slice-table">
                 <thead>
                   <tr><th>切片</th><th>鼠标 (dx, dy, wheel)</th><th>保持按键</th><th>SendInput 状态</th></tr>
                 </thead>
@@ -230,6 +274,11 @@ export function Inspector({ item, sessionId, onClose }: InspectorProps) {
                 </tbody>
               </table>
             </div>
+        </div>
+        ) : actions.length ? (
+        <div className="insp-section" data-testid="slice-receipts-empty">
+          <h4>实际执行回执 · 0 条</h4>
+          <p className="muted">{diagnostic ? '诊断零输入，Windows 未收到任何动作。' : 'Windows 未返回任何动作回执。'}</p>
         </div>
         ) : null}
 

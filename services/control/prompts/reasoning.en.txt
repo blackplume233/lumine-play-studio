@@ -1,0 +1,9 @@
+**Operating mode**
+Adaptive Thinking
+
+**Overall objective**
+<instruction>
+
+**Reasoning history**
+Up to <history_rounds> previous reasoning rounds follow in chronological order, from oldest to newest. Intermediate action-only frames are omitted.
+If no active plan matches this objective yet, or movement has not started, think briefly in <|thought_start|> and start pressing keys right away—never loop empty 0 0 0 actions. Output empty actions only once the latest frame confirms the overall objective is fully achieved.

@@ -7,11 +7,12 @@ interface OverlayHeaderProps {
   side: DockSide;
   onSide: () => void;
   onCollapse: () => void;
+  onReturnFocus: () => void;
   onStudio: () => void;
   interacting: boolean;
 }
 
-export function OverlayHeader({ side, onSide, onCollapse, onStudio, interacting }: OverlayHeaderProps) {
+export function OverlayHeader({ side, onSide, onCollapse, onStudio, onReturnFocus, interacting }: OverlayHeaderProps) {
   const client = useControlClient();
   const notify = useNotify();
   const owner = useStudioState((state) => state.owner);
@@ -64,9 +65,11 @@ export function OverlayHeader({ side, onSide, onCollapse, onStudio, interacting 
             托管
           </button>
         </div>
-        <span className="focus-guard" id="focus-guard" data-interacting={interacting} title="Windows WS_EX_NOACTIVATE：默认不抢游戏焦点；点击输入或审批时自动暂停键鼠">
-          ● {interacting ? '已暂停' : '焦点保护'}
-        </span>
+        {interacting ? (
+          <button type="button" className="focus-guard" id="focus-guard" data-interacting="true" onClick={onReturnFocus} title="返回游戏（Esc）">● 返回游戏</button>
+        ) : (
+          <span className="focus-guard" id="focus-guard" data-interacting="false" title="点击输入框或审批按钮时暂停键鼠">● 焦点保护</span>
+        )}
         <button type="button" className="btn-xs danger" id="overlay-kill" onClick={() => void takeover()} title="立即撤销在途执行并释放本程序持有的键鼠">
           Ctrl+F12
         </button>
@@ -98,7 +101,7 @@ export function EdgePill({ onExpand, onStudio }: EdgePillProps) {
   };
 
   return (
-    <div className="edge-pill glass" id="edge-pill" data-testid="edge-pill" role="region" aria-label="贴边极简控制胶囊">
+    <div className="edge-pill" id="edge-pill" data-testid="edge-pill" role="region" aria-label="贴边极简控制胶囊">
       <span className="ov-status" data-state={owner}>
         <span className={`dot ${owner === 'agent' ? 'pulse' : ''}`} />
         <span className="pill-label">{ownerShort(owner)}</span>

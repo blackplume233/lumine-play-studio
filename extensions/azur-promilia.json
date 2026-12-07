@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "extension_id": "azur-promilia",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "target_id": "azur-promilia",
   "label": "蓝色星原：旅谣",
   "profiles": [{
@@ -11,6 +11,10 @@
     "pi_prompt": "先确认游戏处于可操作场景，资源更新或登录时请玩家处理。观察任务列表，完成一项日常，画面出现 Boss 名称或血条时交给玩家。",
     "lumine_prompt": "Game: Azur Promilia. Use the player's in-game key bindings. Default movement uses W/A/S/D and the mouse controls the camera. Do not click login, purchases or update dialogs.",
     "controls": "W/A/S/D 移动，鼠标控制视角，交互键以画面提示为准。",
-    "scenario": "查看并完成一项日常，遇到 Boss 时请求接管。"
+    "scenario": "查看并完成一项日常，遇到 Boss 时请求接管。",
+    "playbook": {
+      "shortcuts": [{ "action": "方向移动键", "keys": ["w", "a", "s", "d"] }],
+      "flows": [{ "goal": "完成一项日常", "steps": ["在可操作场景读取任务列表", "按画面交互提示推进选定日常", "看到 Boss 名称或血条时交还玩家"], "verify": "任务列表显示该日常完成或进度增加" }]
+    }
   }]
 }

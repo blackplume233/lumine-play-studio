@@ -1,6 +1,6 @@
-import { useRef, useState } from 'react';
-import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
-import type { Replay, ReplaySegment, TimelineItem, Telemetry } from '../lib/types';
+import { useEffect, useRef, useState } from 'react';
+import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
+import type { ObsState, Replay, ReplaySegment, TimelineItem, Telemetry } from '../lib/types';
 import { formatTime, sashInfo } from '../lib/normalize';
 import { useControlClient, useNotify, useStudioState } from '../lib/use-control';
 import { readNumber, storeNumber } from '../lib/theme';
@@ -8,6 +8,7 @@ import { Icon } from '../lib/icons';
 import { TimelinePanel } from './TimelinePanel';
 
 interface WorkspaceProps {
+  visible: boolean;
   onOpenLibrary: () => void;
   onEvidence: (item: TimelineItem) => void;
   selected: TimelineItem | null;
@@ -133,10 +134,86 @@ function TelemetryHUD({ telemetry, latency, send }: { telemetry: Telemetry; late
   );
 }
 
+function LivePicture({ streamUrl, evidenceUrl, children }: { streamUrl?: string; evidenceUrl: string; children: ReactNode }) {
+  const [attempt, setAttempt] = useState(0);
+  const [paintedStream, setPaintedStream] = useState<{ key: string; url: string } | null>(null);
+  const [failed, setFailed] = useState('');
+  const [poster, setPoster] = useState<{ url: string; key: string } | null>(null);
+  const [paintedPoster, setPaintedPoster] = useState('');
+  const streamKey = `${streamUrl ?? ''}:${attempt}`;
+  const ready = Boolean(streamUrl && paintedStream?.key === streamKey);
+  const nextStream = streamUrl && !ready ? { key: streamKey, url: streamUrl } : null;
+
+  useEffect(() => {
+    if (!streamUrl || failed !== streamKey) return;
+    const timer = window.setTimeout(() => setAttempt((value) => value + 1), 1500);
+    return () => window.clearTimeout(timer);
+  }, [failed, streamKey, streamUrl]);
+
+  // Fetch one durable frame while warming up or reconnecting. Keep the previous
+  // poster painted until its replacement decodes, independently of the stream.
+  const posterKey = `${streamKey}:${failed === streamKey}`;
+  useEffect(() => {
+    if (ready || !evidenceUrl) return;
+    setPoster((current) => current?.key === posterKey ? current : { url: evidenceUrl, key: posterKey });
+  }, [evidenceUrl, posterKey, ready]);
+
+  return (
+    <>
+      {!paintedStream && !paintedPoster ? children : null}
+      {[paintedPoster, poster?.url !== paintedPoster ? poster?.url : undefined].map((url) => url ? (
+        <img
+          key={url}
+          className="stage-live-image"
+          src={url}
+          hidden={paintedPoster !== url}
+          alt="最近的取证画面"
+          onLoad={() => setPaintedPoster(url)}
+        />
+      ) : null)}
+      {[paintedStream, nextStream].map((image) => image ? (
+        <img
+          key={image.key}
+          className="stage-live-image"
+          src={image.url}
+          hidden={paintedStream?.key !== image.key}
+          alt="游戏实时画面"
+          onLoad={() => { if (image.key === streamKey) setPaintedStream(image); }}
+          onError={() => {
+            if (image.key === streamKey) setFailed(streamKey);
+            setPaintedStream((current) => current?.key === image.key ? null : current);
+          }}
+        />
+      ) : null)}
+    </>
+  );
+}
+
+const OBS_STATE_LABELS = { starting: '正在启动', running: '运行中', unreachable: '正在重连', offline: '离线' };
+
+function integrityLabel(value: number | undefined) {
+  return value === undefined ? '未知' : `0x${value.toString(16).toUpperCase()}`;
+}
+
+function ObsWarnings({ obs }: { obs: ObsState }) {
+  return (
+    <div className="stage-obs-warnings">
+      {obs.last_error ? <div className="notice error" role="status"><Icon name="alert" size={14} /><span>{obs.last_error}</span></div> : null}
+      {obs.uipi_elevated ? (
+        <div className="notice warn" role="status">
+          <Icon name="shield" size={14} />
+          <span>目标游戏以管理员权限运行，输入和跨权限窗口采集受 UIPI 限制。建议以管理员身份启动 Studio。目标 {integrityLabel(obs.target_integrity)}，OBS {integrityLabel(obs.self_integrity)}。</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function Workspace(props: WorkspaceProps) {
   const client = useControlClient();
   const notify = useNotify();
   const preview = useStudioState((state) => state.preview);
+  const obs = useStudioState((state) => state.obs?.session_id === state.session_id ? state.obs : null);
   const telemetry = useStudioState((state) => state.telemetry);
   const sash = useStudioState((state) => state.sash);
   const target = useStudioState((state) => state.target);
@@ -148,7 +225,6 @@ export function Workspace(props: WorkspaceProps) {
   const [playback, setPlayback] = useState<Playback | null>(null);
   const [review, setReview] = useState<Review | null>(null);
   const [failedVideo, setFailedVideo] = useState<{ replay: Replay; index: number } | null>(null);
-  const [failedPreview, setFailedPreview] = useState<string | null>(null);
   const [observing, setObserving] = useState(false);
   const workspace = useRef<HTMLElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -169,7 +245,7 @@ export function Workspace(props: WorkspaceProps) {
   const source = replay?.video ?? activeSegment?.url ?? '';
   const base = replay?.video ? replay.start : activeSegment?.start ?? 0;
   const videoError = Boolean(replay && failedVideo?.replay === replay && failedVideo.index === segmentIndex);
-  const previewUrl = preview?.url && preview.url !== failedPreview ? client.mediaUrl(preview.url, preview.elapsed) : '';
+  const previewUrl = preview?.url ? client.mediaUrl(preview.url, preview.elapsed) : '';
 
   const playVideo = (node: HTMLVideoElement) => {
     void node.play().catch((error: unknown) => {
@@ -333,7 +409,9 @@ export function Workspace(props: WorkspaceProps) {
   const evLatency = item ? (item.latency_ms !== null && item.latency_ms !== undefined ? `${Math.round(item.latency_ms)} ms` : Number(item.raw.duration) > 0 ? `${Math.round(Number(item.raw.duration) * 1000)} ms` : null) : null;
   const info = sashInfo(item?.raw.sash && typeof item.raw.sash === 'object' ? item.raw.sash as Record<string, unknown> : sash);
   const posterUrl = replay?.poster ? client.mediaUrl(replay.poster) : '';
-  const emptyLive = live && !activeReview && !previewUrl;
+  const showingLive = live && !activeReview;
+  const captureRunning = obs?.state === 'running';
+  const captureLabel = session ? `OBS ${obs?.state ? OBS_STATE_LABELS[obs.state] : '等待启动'}` : '等待画面';
   const emptyReplay = !live && !replay;
 
   return (
@@ -349,9 +427,6 @@ export function Workspace(props: WorkspaceProps) {
           setReview((current) => current === activeReview ? { ...current, url: '' } : current);
         }} /> : null}
         {activeReview && !activeReview.url ? <div className="stage-empty"><h3>无取证画面</h3></div> : null}
-        {live && !activeReview && previewUrl ? (
-          <img src={previewUrl} alt="游戏实时画面" onError={() => setFailedPreview(preview?.url ?? null)} />
-        ) : null}
         {!live && source ? (
           <video
             key={`${source}:${segmentIndex}`}
@@ -394,29 +469,31 @@ export function Workspace(props: WorkspaceProps) {
         ) : null}
         {!live && !activeReview && !source && posterUrl ? <img src={posterUrl} alt="回放海报帧" /> : null}
 
-        {live && emptyLive ? (
-          <div className="stage-empty">
-            <div className="stage-empty-inner">
-              <span className="stage-empty-icon"><Icon name="monitor" size={26} /></span>
-              <h3>{!target ? '未绑定游戏窗口' : !session ? '窗口尚未附加' : '等待游戏画面'}</h3>
-              <div className="btn-row" style={{ justifyContent: 'center' }}>
-                {!target || !session ? (
-                  <button type="button" className="btn primary" onClick={props.onOpenLibrary}>
-                    <Icon name="grid" size={14} /> 打开游戏库
-                  </button>
-                ) : (
-                  <button type="button" className="btn primary" onClick={() => void observe()} disabled={observing}>
-                    <Icon name="eye" size={14} /> {observing ? '观察中…' : '观察一次'}
-                  </button>
-                )}
-                {session ? (
-                  <button type="button" className="btn" onClick={loadReplay} disabled={props.replayLoading} data-testid="stage-load-replay">
-                    <Icon name="play" size={14} /> 加载回放
-                  </button>
-                ) : null}
+        {showingLive && props.visible ? (
+          <LivePicture key={session ?? ''} streamUrl={obs?.stream_url} evidenceUrl={previewUrl}>
+            <div className="stage-empty">
+              <div className="stage-empty-inner">
+                <span className="stage-empty-icon"><Icon name="monitor" size={26} /></span>
+                <h3>{!target ? '未绑定游戏窗口' : !session ? '窗口尚未附加' : '等待游戏画面'}</h3>
+                <div className="btn-row" style={{ justifyContent: 'center' }}>
+                  {!target || !session ? (
+                    <button type="button" className="btn primary" onClick={props.onOpenLibrary}>
+                      <Icon name="grid" size={14} /> 打开游戏库
+                    </button>
+                  ) : (
+                    <button type="button" className="btn primary" onClick={() => void observe()} disabled={observing}>
+                      <Icon name="eye" size={14} /> {observing ? '观察中…' : '观察一次'}
+                    </button>
+                  )}
+                  {session ? (
+                    <button type="button" className="btn" onClick={loadReplay} disabled={props.replayLoading} data-testid="stage-load-replay">
+                      <Icon name="play" size={14} /> 加载回放
+                    </button>
+                  ) : null}
+                </div>
               </div>
             </div>
-          </div>
+          </LivePicture>
         ) : null}
 
         {!live && emptyReplay ? (
@@ -460,9 +537,12 @@ export function Workspace(props: WorkspaceProps) {
         ) : null}
 
         <div className="stage-float-top">
-          <span className={`float-pill ${live && !activeReview ? 'live' : 'replay'}`}>
-            <span className={`dot ${live && !activeReview && previewUrl ? 'pulse' : ''}`} />
-            {activeReview ? `取证 · ${formatTime(activeReview.time)}` : live ? (previewUrl ? '实时' : '等待画面') : `回放 · ${formatTime(position)}`}
+          <span className={`float-pill ${showingLive ? (captureRunning ? 'live' : '') : 'replay'}`}
+            title={showingLive && obs?.unique_frames !== undefined ? `不同帧数 ${obs.unique_frames}${obs.frame_hash_changed === undefined ? '' : obs.frame_hash_changed ? ' · 画面有变化' : ' · 未检测到画面变化'}` : undefined}>
+            <span className="dot" />
+            {activeReview ? `取证 · ${formatTime(activeReview.time)}` : live ? captureLabel : `回放 · ${formatTime(position)}`}
+            {showingLive && obs?.capture_backend ? <span className="mono">{obs.capture_backend}</span> : null}
+            {showingLive && obs?.fps !== undefined ? <span className="mono">{obs.fps.toFixed(1)} FPS</span> : null}
           </span>
           <div className="float-group">
             <div className="sash-capsule" title="Lumine 2 SASH 双时间尺度记忆水位">
@@ -486,6 +566,7 @@ export function Workspace(props: WorkspaceProps) {
               <button type="button" className="float-btn" onClick={goLive} data-testid="stage-go-live-float">回到实时</button>
             )}
           </div>
+          {live && obs && (obs.last_error || obs.uipi_elevated) ? <ObsWarnings obs={obs} /> : null}
         </div>
 
         {hud && (session || replay) ? <TelemetryHUD telemetry={shownTelemetry} latency={evLatency} send={sendText(item, shownTelemetry)} /> : null}

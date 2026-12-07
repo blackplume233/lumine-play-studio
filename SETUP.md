@@ -1,6 +1,6 @@
 # Lumine Play Studio 新设备部署与运行指南
 
-本文档帮助你在新 Windows 设备上从零复现完整的 **Lumine Play Studio**（桌面工作台 + Headless Control 内核 + `lumine-cli` / `lumine-mcp` + Lumine 2 推理服务）。所有外部依赖的版本与地址统一锁定在 [references.lock.json](references.lock.json) 和 [models/lumine2-checksums.sha256.json](models/lumine2-checksums.sha256.json)。
+本指南覆盖 Windows 桌面工作台、原生执行端和 OBS、Control、CLI/MCP，以及可选的 Lumine 2 推理服务。 [依赖锁定清单](docs/references.lock.json) · [权重 SHA-256](models/lumine2-checksums.sha256.json)
 
 ---
 
@@ -20,7 +20,7 @@
 
 1. **Git for Windows**
 2. **Node.js 22.x**（推荐 `22.17.1`）与 `npm`
-3. **Python 3.13**（推荐 `3.13.5`）
+3. **Python 3.13**（用于打包、权重下载及旧版回归测试）
 4. **Rust 工具链 + MSVC Build Tools**（仅在源码开发 `tauri dev` 或重新打包 `.exe` 时需要）
 5. **FFmpeg**（用于同局 MP4 录制与打包，可从 [Gyan FFmpeg Builds](https://www.gyan.dev/ffmpeg/builds/) 安装并加入 `PATH`）
 6. **WSL2（Ubuntu）+ NVIDIA CUDA 驱动**（仅在本机托管运行 Lumine 2 服务端时需要；建议在 `%USERPROFILE%\.wslconfig` 开启 `networkingMode=mirrored`）
@@ -32,7 +32,7 @@
 克隆本仓库后，在仓库根目录运行 PowerShell：
 
 ```powershell
-# 最小开发初始化（克隆固定版本 Lumine2 + 安装全部 Node/Python 依赖 + 构建 CLI/MCP）
+# 最小开发初始化（克隆固定版本 Lumine2、安装 Node 依赖并构建原生执行端）
 powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Verify
 ```
 
@@ -42,7 +42,7 @@ powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Verify
 # 全量初始化：同时下载并 SHA-256 校验 18GB 模型权重 + 安装 WSL2 推理环境 + 打 Windows 安装包/便携包
 powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -DownloadModel -InstallWslServer -BuildPackage
 
-# 仅打包 Windows 桌面便携包与 NSIS 安装包（自动下载嵌入式 Python 3.13.5，限制 Cargo 并行度避免卡顿）
+# 打包 Windows 桌面便携包和 NSIS 安装包，限制 Cargo 并行度
 powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -BuildPackage -CargoJobs 2
 
 # 如果 Lumine 2 部署在远端服务器，不需要本机克隆上游仓库

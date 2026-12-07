@@ -166,13 +166,13 @@ impl ControlState {
         }
     }
 
-    /// Tell the executor to release inputs before the overlay takes focus.
-    pub fn focus_pause(&self) -> bool {
+    /// Fence input while the overlay acquires focus, then let the watchdog track foreground normally.
+    pub fn focus_transition(&self, active: bool) -> bool {
         let Some(ready) = self.try_ready() else {
             return false;
         };
-        let value = self.rpc_ready(&ready, "focus_pause", json!({}), Duration::from_secs(3));
-        value.get("ok").and_then(Value::as_bool).unwrap_or(false)
+        let value = self.rpc_ready(&ready, "focus_transition", json!({ "active": active }), Duration::from_secs(3));
+        value["ok"] == true && value["result"]["released"] == true
     }
 
     /// Global Ctrl+F12 stop. Uses a short timeout so a wedged service cannot
@@ -524,8 +524,11 @@ fn agent() -> ureq::Agent {
 }
 
 fn data_dir(app: &AppHandle) -> Option<PathBuf> {
-    if let Some(data) = std::env::var_os("LUMINE_STUDIO_DATA") {
+    if let Some(data) = std::env::var_os("LUMINE_STUDIO_DATA").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(data));
+    }
+    if let Ok(home) = app.path().home_dir() {
+        return Some(home.join(".lumine-play-studio"));
     }
     app.path()
         .local_data_dir()
@@ -542,12 +545,49 @@ fn node_path(root: &Path) -> PathBuf {
     }
 }
 
+pub fn run_headless() -> Result<std::process::ExitStatus, String> {
+    let data = std::env::var_os("LUMINE_STUDIO_DATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("--headless 需要通过 LUMINE_STUDIO_DATA 指定绝对数据目录")?;
+    let root = find_root(None)?;
+    let mut command = Command::new(node_path(&root));
+    command.arg(root.join("services/control/main.mjs"))
+        .current_dir(&root)
+        .env_remove("LUMINE_UI_TOKEN")
+        .env("LUMINE_CONTROL_PARENT", "1")
+        .env("LUMINE_STUDIO_ROOT", &root)
+        .env("LUMINE_STUDIO_DATA", data);
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command.spawn().map_err(|error| format!("无法启动无头 Control：{error}"))?;
+    #[cfg(windows)]
+    let _job = make_job().inspect(|job| assign_job(job, &child));
+    child.wait().map_err(|error| format!("等待无头 Control 退出失败：{error}"))
+}
+
 /// Resolve the repository root in development and the Tauri resource root in a
 /// packaged install. `LUMINE_STUDIO_ROOT` is the explicit override.
 pub fn resolve_root(app: &AppHandle) -> Result<PathBuf, String> {
+    find_root(app.path().resource_dir().ok())
+}
+
+fn find_root(resource: Option<PathBuf>) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
     if let Some(root) = std::env::var_os("LUMINE_STUDIO_ROOT") {
         candidates.push(PathBuf::from(root));
+    }
+    // A release launched from this checkout must load the corresponding Control source.
+    let build_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let (Ok(bin), Ok(release)) = (exe.canonicalize(), build_root.join("target/release").canonicalize()) {
+            if bin.parent() == Some(release.as_path()) {
+                candidates.push(build_root.join("../.."));
+            }
+        }
     }
     #[cfg(debug_assertions)]
     candidates.push(
@@ -555,7 +595,7 @@ pub fn resolve_root(app: &AppHandle) -> Result<PathBuf, String> {
             .join("..")
             .join(".."),
     );
-    if let Ok(resource) = app.path().resource_dir() {
+    if let Some(resource) = resource {
         candidates.push(resource);
     }
     if let Ok(exe) = std::env::current_exe() {

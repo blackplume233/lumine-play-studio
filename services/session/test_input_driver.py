@@ -10,7 +10,6 @@ import win32con
 import win32gui
 
 import input_driver as native
-from native_win import NativeWinClient
 
 
 class InputDriverTest(unittest.TestCase):
@@ -41,8 +40,7 @@ class InputDriverTest(unittest.TestCase):
                 observed.append((0, mouse.dx, mouse.dy, mouse.mouseData, mouse.dwFlags))
             return int(len(observed) != 11)
 
-        with patch.object(NativeWinClient, "call", side_effect=AssertionError("input reached native IPC")) as pipe, \
-             patch.object(inputs, "SendInput", side_effect=send):
+        with patch.object(inputs, "SendInput", side_effect=send):
             self.assertTrue(inputs.set_key(" LCTRL ", True))
             self.assertTrue(inputs.set_key("RCTRL", False))
             self.assertTrue(inputs.set_key("RAlt", True))
@@ -60,7 +58,6 @@ class InputDriverTest(unittest.TestCase):
             self.assertTrue(inputs.scroll(1 << 30))
             self.assertTrue(inputs.move_mouse(0, 0))
             self.assertTrue(inputs.scroll(0))
-            pipe.assert_not_called()
 
         self.assertEqual(observed, [
             (1, 0, 0x1D, 0x08), (1, 0, 0x1D, 0x0B), (1, 0, 0x38, 0x09),

@@ -2,18 +2,19 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lumine_play_studio_lib::native::obs_capture::{CaptureManager, CaptureSample, CaptureTarget, JpegEncoder};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-use super::{record_sample, update, Frame, FrameMetadata, RawFrame, SessionClock, Shared, ARCHIVE_INTERVAL};
+use super::{cursor, record_sample, update, Frame, FrameMetadata, RawFrame, SessionClock, Shared, ARCHIVE_INTERVAL};
 
 const READBACK_RETRY: Duration = Duration::from_millis(1);
 const TARGET_STATUS_INTERVAL: Duration = Duration::from_millis(250);
@@ -181,9 +182,25 @@ fn signature(bgra: &[u8], width: u32, height: u32) -> u64 {
     hash.finish()
 }
 
-struct Encoded {
-    raw: Arc<RawFrame>,
-    frame: Arc<Frame>,
+pub(super) fn annotated_snapshot(
+    frame: &Frame,
+    bounds: (u32, u32),
+    cursor: bool,
+    grid: bool,
+) -> Result<Option<(Vec<u8>, Option<[u32; 2]>)>, String> {
+    let physical = if cursor {
+        let mut point = POINT::default();
+        // OBS opts into per-monitor DPI awareness before starting its HTTP threads.
+        unsafe { GetCursorPos(&mut point) }.ok().map(|_| [point.x, point.y])
+    } else {
+        None
+    };
+    let Some((image, cursor_frame)) = cursor::render_snapshot(frame, physical, grid) else {
+        return Ok(None);
+    };
+    let _apartment = Apartment::open()?;
+    let (_, _, jpeg) = JpegEncoder::new()?.encode(&image, bounds.0, bounds.1)?;
+    Ok(Some((jpeg, cursor_frame)))
 }
 
 pub(super) fn encode(
@@ -195,12 +212,12 @@ pub(super) fn encode(
 ) -> Result<(), String> {
     let _apartment = Apartment::open()?;
     let encoder = JpegEncoder::new()?;
-    let mut cached: Option<Encoded> = None;
+    let mut cached: Option<Arc<Frame>> = None;
     let mut cadence = Cadence::new(ARCHIVE_INTERVAL);
     let mut last_archived = frame_id;
     let mut connected = true;
     loop {
-        let (raw, verified, archive_due, sampled) = {
+        let (raw, verified, archive_due, send_archive, sampled) = {
             let mut state = shared.0.lock().unwrap();
             loop {
                 if state.ended {
@@ -208,13 +225,32 @@ pub(super) fn encode(
                 }
                 let now = Instant::now();
                 let archive_due = cadence.take_tick(now) && connected;
-                if let Some(raw) = state.live_raw(now) {
-                    let new = cached.as_ref().map_or(true, |previous| !Arc::ptr_eq(&previous.raw, raw));
-                    if archive_due || (state.preview_clients != 0 && new) || state.snapshot_requested {
-                        break (Arc::clone(raw), state.verified.unwrap_or(raw.captured), archive_due, now);
+                if let Some(raw) = state.live_raw(now).cloned() {
+                    let new = cached.as_ref().map_or(true, |previous| !Arc::ptr_eq(&previous.raw, &raw));
+                    let wants_evidence = state.wants_evidence(now);
+                    if state.evidence_requested && (!connected || !wants_evidence) {
+                        state.evidence_requested = false;
+                        shared.1.notify_all();
                     }
-                } else if state.snapshot_requested {
+                    let need_evidence = state.evidence_requested
+                        && connected
+                        && wants_evidence
+                        && cached.as_ref().map_or(true, |previous| {
+                            !Arc::ptr_eq(&previous.raw, &raw) || previous.meta.frame_id > last_archived
+                        });
+                    if archive_due || need_evidence || (state.preview_clients != 0 && new) || state.snapshot_requested {
+                        let verified = state.verified.unwrap_or(raw.captured);
+                        break (
+                            raw,
+                            verified,
+                            archive_due,
+                            archive_due || need_evidence,
+                            now,
+                        );
+                    }
+                } else if state.snapshot_requested || state.evidence_requested {
                     state.snapshot_requested = false;
+                    state.evidence_requested = false;
                     shared.1.notify_all();
                 }
                 state = shared.1.wait_timeout(state, cadence.next.saturating_duration_since(now)).unwrap().0;
@@ -222,17 +258,18 @@ pub(super) fn encode(
         };
 
         let same = cached.as_ref().filter(|previous| Arc::ptr_eq(&previous.raw, &raw));
-        let frame = if let Some(previous) = same.filter(|previous| !archive_due || previous.frame.meta.frame_id > last_archived) {
-            Arc::clone(&previous.frame)
+        let frame = if let Some(previous) = same.filter(|previous| !archive_due || previous.meta.frame_id > last_archived) {
+            Arc::clone(previous)
         } else {
             let (width, height, jpeg, observed) = if let Some(previous) = same {
-                (previous.frame.meta.width, previous.frame.meta.height, Arc::clone(&previous.frame.jpeg), verified)
+                (previous.meta.width, previous.meta.height, Arc::clone(&previous.jpeg), verified)
             } else {
                 match encoder.encode(&raw.image, bounds.0, bounds.1) {
                     Ok((width, height, jpeg)) => (width, height, Arc::new(jpeg), raw.captured),
                     Err(error) => {
                         update(shared, |state| {
                             state.snapshot_requested = false;
+                            state.evidence_requested = false;
                             state.encode_error = Some(error);
                         });
                         // Wait for a new sample or the next archive tick before trying JPEG again.
@@ -246,20 +283,21 @@ pub(super) fn encode(
             };
             frame_id += 1;
             let timeline = if same.is_some() { sampled } else { observed };
+            clock.sync(SystemTime::now(), Instant::now());
             let (elapsed, captured_at) = clock.timestamp(observed, timeline);
             Arc::new(Frame {
                 meta: FrameMetadata {
                     frame_id, elapsed, width, height, client_bbox: raw.client_bbox,
                     captured_at, bytes: jpeg.len(), file: None,
                 },
-                jpeg, epoch: raw.epoch, observed,
+                jpeg, raw, observed,
             })
         };
-        cached = Some(Encoded { raw, frame: Arc::clone(&frame) });
+        cached = Some(Arc::clone(&frame));
         let valid = {
             let mut state = shared.0.lock().unwrap();
             let now = Instant::now();
-            if state.live_raw(now).map_or(true, |raw| raw.epoch != frame.epoch) {
+            if state.live_raw(now).map_or(true, |raw| raw.epoch != frame.raw.epoch) {
                 false
             } else {
                 state.snapshot_requested = false;
@@ -272,17 +310,21 @@ pub(super) fn encode(
             }
         };
         shared.1.notify_all();
-        if valid && archive_due {
-            last_archived = frame.meta.frame_id;
+        if valid && send_archive {
+            let sent_id = frame.meta.frame_id;
             match archive.try_send(frame) {
-                Err(TrySendError::Full(_)) => update(shared, |state| state.dropped_archive_frames += 1),
+                Err(TrySendError::Full(_)) => update(shared, |state| {
+                    state.evidence_requested = false;
+                    state.dropped_archive_frames += 1;
+                }),
                 Err(TrySendError::Disconnected(_)) => {
                     connected = false;
                     update(shared, |state| {
+                        state.evidence_requested = false;
                         state.archive_error.get_or_insert_with(|| "Frame archive stopped".into());
                     });
                 }
-                Ok(()) => {}
+                Ok(()) => last_archived = sent_id,
             }
         }
     }
@@ -305,5 +347,56 @@ mod tests {
         assert_eq!(cadence.take_ticks(stalled), 4);
         assert!(!cadence.take_tick(stalled));
         assert!(cadence.take_tick(start + Duration::from_millis(70)));
+    }
+
+    #[test]
+    fn on_demand_evidence_request_dispatches_new_raw_frame_before_archive_cadence() {
+        use super::super::{State, ARCHIVE_QUEUE};
+        use lumine_play_studio_lib::native::obs_capture::BgraFrame;
+        use std::sync::{mpsc, Condvar, Mutex};
+        use std::time::UNIX_EPOCH;
+
+        let shared: Shared = Arc::new((Mutex::new(State::new("fixture".into(), 30)), Condvar::new()));
+        let (tx, rx) = mpsc::sync_channel(ARCHIVE_QUEUE);
+        let started = Instant::now();
+        let clock = SessionClock { started, unix: 100.0, origin: 100.0, elapsed_floor: 0.0 };
+        let encoder_state = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || encode(&encoder_state, tx, clock, 0, (128, 128)));
+
+        // Consume the initial cadence tick frame (taken immediately on Cadence::new).
+        let first_now = Instant::now();
+        update(&shared, |state| {
+            state.publish_raw(RawFrame {
+                image: BgraFrame::new(4, 4, vec![42; 64]),
+                client_bbox: [0, 0, 4, 4], backend: "wgc", captured: first_now, epoch: 0,
+            }, 1, first_now);
+        });
+        let first = rx.recv_timeout(Duration::from_millis(100)).unwrap();
+        update(&shared, |state| state.latest_evidence = Some(first));
+
+        // Publish a newer raw frame right after the cadence tick and request on-demand evidence.
+        let second_now = Instant::now();
+        update(&shared, |state| {
+            state.publish_raw(RawFrame {
+                image: BgraFrame::new(4, 4, vec![99; 64]),
+                client_bbox: [0, 0, 4, 4], backend: "wgc", captured: second_now, epoch: 0,
+            }, 2, second_now);
+            state.evidence_requested = true;
+        });
+        let fast = rx.recv_timeout(Duration::from_millis(100))
+            .expect("on-demand evidence frame should arrive well before 200ms ARCHIVE_INTERVAL");
+        assert_eq!(fast.meta.frame_id, 2);
+
+        // When latest_evidence already points to the current raw frame, no extra frame is queued early.
+        update(&shared, |state| {
+            state.latest_evidence = Some(fast);
+            state.evidence_requested = true;
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+        assert!(!shared.0.lock().unwrap().evidence_requested);
+
+        update(&shared, |state| state.ended = true);
+        handle.join().unwrap().unwrap();
+        let _ = UNIX_EPOCH;
     }
 }

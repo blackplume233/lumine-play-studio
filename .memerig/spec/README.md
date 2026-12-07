@@ -6,22 +6,27 @@ check each task, so what is written here is what gets followed.
 
 ## 项目目标入口
 
-- [产品目标](../../goal.md)：产品范围、约束与整体验收依据。
-- [实施计划](../../plan.md)：阶段顺序、依赖与验收证据。
+- [产品目标](../../docs/goal.md) 记录产品范围、约束与整体验收依据。
+- [实施计划](../../docs/plan.md) 记录阶段顺序、依赖与验收证据。
+- [技术架构规划](../../docs/architecture.md) 记录 AgentBrain、SubBrain、共享游戏会话、外部 Agent 操作与架构审视。
 - 开发前读取以上文档；区分计划要求、文档记载的历史验证与本次实际验证，不把目标描述当作已实现能力。
 - [Windows 运行与会话协议](windows-runtime.md) 记录独立打包、WSL 进程状态、键鼠决策和录像对时。
 - [发布脱敏、版权与第三方引用标注规范](publishing-and-attribution.md) 记录上传 GitHub 前的脱敏红线、历史清理检查、开源协议与第三方引用标注契约（**所有上传与引用均须遵守**）。
 - [控制内核与游戏进程控制规范](control/index.md) 记录当前控制中枢与 Windows 执行端的双层安全边界、接口契约与测试入口。
 - [AI 友好模块化架构检查清单](guides/ai-friendly-architecture.md) 提供跨层边界与可扩展性自检要点。
-- [Repository attractor](attractor.md) 记录已确认的长期演进方向（模块化重构、游戏执行端纯化、Lumine2 SDK TypeScript 内化）及未决提案。
+- [Repository attractor](attractor.md) 记录已确认的长期演进方向，包括大小脑协作、大脑上下文管理、按游戏装配能力、小脑自主执行，以及模块化重构、游戏执行端纯化和 Lumine2 SDK TypeScript 内化。
 
 ## Studio E2E 验收
 
-每个 Studio E2E 场景从启动真实的 Lumine Play Studio 开始。在工作台聊天中直接向本次启动的 Studio 内部 Agent 提交任务，或在 CI 中通过受支持的对话入口向同一个内部 Agent 提交任务。QA 给出目标与可观察的完成条件，由内部 Agent 自己决定如何推进并调用内部 Runner。需要验证工作台交互的场景，从相应的真实界面操作入口进行验证。
+每个 Studio E2E 场景从启动真实的 Lumine Play Studio 开始。在工作台聊天中直接向本次启动的 AgentBrain 提交任务，或在 CI 中通过受支持的对话入口向同一个 AgentBrain 提交任务。QA 给出目标与可观察的完成条件，由 AgentBrain 自己决定如何推进并委托 SubBrain。需要验证工作台交互的场景，从相应的真实界面操作入口进行验证。
 
-从提交任务开始，观察内部 Agent 的进展、工具调用和 Runner 回执，直至任务完成、失败或明确等待审批或交接。用同一会话的实际状态、游戏画面或其他可观察证据核对结果。Agent 声称完成、只测聊天回复、由脚本代做任务步骤或只调用底层 RPC 的结果均不可计为 Studio E2E 通过。
+从提交任务开始，观察 AgentBrain 的进展、工具调用和 SubBrain 回执，直至任务完成、失败或明确等待审批或交接。用同一会话的实际状态、游戏画面或其他可观察证据核对结果。Agent 声称完成、只测聊天回复、由脚本代做任务步骤或只调用底层 RPC 的结果均不可计为 Studio E2E 通过。
 
-QA 操作步骤见 [Studio QA 技能](../../.agents/skills/studio-qa/SKILL.md)。外部 Agent、内部 Agent 和内部 Runner 的架构及 CI 覆盖要求见 [长期设计方向](attractor.md#design-qualities)。
+开发期用同一个用户级目标反复验证产品。例如只提交「完成《星布谷地》今天的日常」。Pi（AgentBrain）负责拆解、委派与调整，Runner（SubBrain）负责执行并回报。验收者观察这条链路，将点位、按键、路线、任务顺序和工具选择留给产品。定向输入测试可以用来定位故障，其证据只支持对应的输入能力。
+
+每轮记录目标原文、起始与终止画面、总耗时、Pi 的委派与工具回执，以及首个阻断或异常等待。决策或游戏知识有误时改产品提示词或游戏适配，工具缺能力或回执误导时改工具契约，时序、授权或输入有误时改对应代码。先验证修复，再用同一个用户级目标重跑。以游戏实际完成状态和端到端耗时判断完成效果与速度。
+
+QA 操作步骤见 [Studio QA 技能](../../.agents/skills/studio-qa/SKILL.md)。外部 Agent 直控 SubBrain 和适配游戏的能力，以及对应的独立验收场景，见 [技术架构规划](../../docs/architecture.md)。
 
 ## 协作约定
 

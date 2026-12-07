@@ -20,14 +20,11 @@ export function ApprovalGate({ approval }: ApprovalGateProps) {
     setBusy(approved ? 'approve' : 'deny');
     setError(null);
     try {
+      // An explicit approval hands the foreground back before arming the grant.
+      if (approved) await overlayFocus(false);
       await client.rpc('resolve_approval', { id: approval.id, approved }, { timeoutMs: 45_000 });
       setResolved(approved ? 'approved' : 'declined');
       if (approved) {
-        try {
-          await overlayFocus(false);
-        } catch {
-          /* The native shell may not be in overlay mode; the approval itself stands. */
-        }
         notify('审批通过：已授予这一次前台键鼠执行权。', 'success');
       } else {
         notify('已拒绝本次执行，保持零键鼠发送。', 'neutral');

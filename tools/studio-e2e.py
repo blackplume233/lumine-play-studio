@@ -37,7 +37,7 @@ def verify_viewport(browser, address, width, height, session_id, evidence):
         page.get_by_test_id("edge-expand-overlay").click()
         expect(stream).to_be_visible()
         page.get_by_test_id("overlay-to-studio").click()
-        expect(page.get_by_role("heading", name="任务与取证时间轴")).to_be_visible()
+        expect(page.get_by_label("游戏实况与回放视口")).to_be_visible()
         assert_layout(page, width)
 
         if session_id:

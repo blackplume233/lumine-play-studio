@@ -1,5 +1,7 @@
 #[path = "archive.rs"]
 mod archive;
+#[path = "cursor.rs"]
+mod cursor;
 #[path = "http.rs"]
 mod http;
 #[path = "pipeline.rs"]
@@ -96,7 +98,7 @@ struct FrameMetadata {
 struct Frame {
     meta: FrameMetadata,
     jpeg: Arc<Vec<u8>>,
-    epoch: u64,
+    raw: Arc<RawFrame>,
     observed: Instant,
 }
 
@@ -117,6 +119,7 @@ struct State {
     preview: Option<Arc<Frame>>,
     preview_clients: usize,
     snapshot_requested: bool,
+    evidence_requested: bool,
     latest_evidence: Option<Arc<Frame>>,
     target: Value,
     target_fps: u32,
@@ -139,7 +142,7 @@ impl State {
     fn new(session_id: String, target_fps: u32) -> Self {
         Self {
             session_id, target_fps, ended: false, raw: None, verified: None, epoch: 0,
-            preview: None, preview_clients: 0, snapshot_requested: false, latest_evidence: None,
+            preview: None, preview_clients: 0, snapshot_requested: false, evidence_requested: false, latest_evidence: None,
             target: Value::Null, samples: VecDeque::new(), source_samples: VecDeque::new(),
             capture_backend: None, unique_frames: 0, last_hash: None, last_changed: None,
             last_source_frame: None, last_error: None, archive_error: None, encode_error: None,
@@ -153,6 +156,7 @@ impl State {
         }
         self.verified = None;
         self.preview = None;
+        self.evidence_requested = false;
         self.latest_evidence = None;
         self.last_hash = None;
         self.samples.clear();
@@ -194,21 +198,29 @@ impl State {
         })
     }
 
+    fn frame_is_live(&self, frame: &Frame) -> bool {
+        self.live_raw(Instant::now()).is_some_and(|raw| {
+            frame.raw.epoch == raw.epoch && frame.observed.elapsed() < FRAME_FRESHNESS
+        })
+    }
+
     fn live(&self) -> Option<&Arc<Frame>> {
-        let raw = self.live_raw(Instant::now())?;
-        self.preview.as_ref().filter(|frame| frame.epoch == raw.epoch && frame.observed.elapsed() < FRAME_FRESHNESS)
+        self.preview.as_ref().filter(|frame| self.frame_is_live(frame))
     }
 
     fn evidence(&self) -> Option<&Arc<Frame>> {
-        let raw = self.live_raw(Instant::now())?;
-        self.latest_evidence.as_ref().filter(|frame| {
-            frame.epoch == raw.epoch && frame.observed.elapsed() < FRAME_FRESHNESS
-        })
+        self.latest_evidence.as_ref().filter(|frame| self.frame_is_live(frame))
     }
 
     fn wants_snapshot(&self) -> bool {
         self.live_raw(Instant::now()).is_some_and(|raw| {
             self.live().map_or(true, |jpeg| jpeg.observed < raw.captured)
+        })
+    }
+
+    fn wants_evidence(&self, now: Instant) -> bool {
+        self.live_raw(now).is_some_and(|raw| {
+            self.evidence().map_or(true, |frame| !Arc::ptr_eq(&frame.raw, raw))
         })
     }
 
@@ -269,6 +281,15 @@ impl SessionClock {
         self.unix + offset
     }
 
+    fn sync(&mut self, wall: SystemTime, now: Instant) {
+        if let Ok(actual) = wall.duration_since(UNIX_EPOCH).map(|duration| duration.as_secs_f64()) {
+            let estimated = self.unix_at(now);
+            if (actual - estimated).abs() > 0.1 {
+                self.unix += actual - estimated;
+            }
+        }
+    }
+
     fn timestamp(&mut self, captured: Instant, sample: Instant) -> (f64, f64) {
         let captured_at = self.unix_at(captured);
         let sample_at = if sample == captured { captured_at } else { self.unix_at(sample) };
@@ -326,7 +347,7 @@ pub(super) fn run() -> Result<(), String> {
 
     let shared_http = Arc::clone(&shared);
     let token = config.token;
-    let server = thread::spawn(move || http::serve(listener, port, token.as_bytes(), &shared_http));
+    let server = thread::spawn(move || http::serve(listener, port, token.as_bytes(), &shared_http, bounds));
     let (frame_tx, frame_rx) = mpsc::sync_channel(ARCHIVE_QUEUE);
     let shared_archive = Arc::clone(&shared);
     let ffmpeg = config.ffmpeg;
@@ -337,6 +358,7 @@ pub(super) fn run() -> Result<(), String> {
             update(&encode_state, |state| {
                 state.encode_error = Some(error);
                 state.snapshot_requested = false;
+                state.evidence_requested = false;
             });
         }
     });
@@ -425,5 +447,55 @@ mod tests {
         let next = clock.timestamp(started, started + ARCHIVE_INTERVAL);
         assert_eq!(first, (0.0, 100.0));
         assert_eq!(next, (0.2, 100.0));
+    }
+
+    #[test]
+    fn sync_reanchors_drifted_unix_while_preserving_monotonic_elapsed() {
+        let started = Instant::now();
+        let mut clock = SessionClock { started, unix: 100.0, origin: 100.0, elapsed_floor: 5.0 };
+        clock.sync(UNIX_EPOCH + Duration::from_secs(200), started);
+        let (elapsed, captured_at) = clock.timestamp(started, started);
+        assert!(captured_at >= 199.9 && captured_at <= 200.1);
+        assert!(elapsed >= 99.9);
+        clock.sync(UNIX_EPOCH + Duration::from_secs(90), started);
+        let (back_elapsed, back_captured) = clock.timestamp(started, started);
+        assert!(back_captured >= 89.9 && back_captured <= 90.1);
+        assert!(back_elapsed >= elapsed);
+    }
+
+    #[test]
+    fn wants_evidence_tracks_newer_live_raw_and_stays_idle_when_unchanged() {
+        let mut state = State::new("fixture".into(), 30);
+        let now = Instant::now();
+        assert!(!state.wants_evidence(now));
+
+        let bounds = [0, 0, 2, 2];
+        state.publish_raw(RawFrame {
+            image: BgraFrame::new(2, 2, vec![10; 16]),
+            client_bbox: bounds, backend: "wgc", captured: now, epoch: 0,
+        }, 1, now);
+        assert!(state.wants_evidence(now));
+
+        let raw = Arc::clone(state.raw.as_ref().unwrap());
+        state.latest_evidence = Some(Arc::new(Frame {
+            meta: FrameMetadata {
+                frame_id: 1, elapsed: 0.0, width: 2, height: 2, client_bbox: bounds,
+                captured_at: 100.0, bytes: 4, file: Some("frames/00000001.jpg".into()),
+            },
+            jpeg: Arc::new(vec![0xff, 0xd8, 0xff, 0xd9]),
+            raw,
+            observed: now,
+        }));
+        assert!(!state.wants_evidence(now));
+
+        state.validate_unchanged(bounds, "wgc", now + Duration::from_millis(33));
+        assert!(!state.wants_evidence(now + Duration::from_millis(33)));
+
+        let later = now + Duration::from_millis(40);
+        state.publish_raw(RawFrame {
+            image: BgraFrame::new(2, 2, vec![20; 16]),
+            client_bbox: bounds, backend: "wgc", captured: later, epoch: 0,
+        }, 2, later);
+        assert!(state.wants_evidence(later));
     }
 }

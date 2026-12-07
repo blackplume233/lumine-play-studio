@@ -136,7 +136,7 @@ class GameContextTests(unittest.TestCase):
 
     def test_petit_planet_policy(self):
         data = load_extension(_EXTENSIONS / "petit-planet.json")["profiles"][0]["game_context"]
-        self.assertEqual(data["cursor_unlock"], {"mode": "hold", "key": "ctrl", "settle_ms": 70})
+        self.assertEqual(data["cursor_unlock"], {"mode": "hold", "key": "alt", "settle_ms": 70})
         self.assertEqual(data["semantic_bindings"]["choice_keys"], ["1", "2", "3", "4"])
         self.assertIn("login", data["safety_fences"]["forbidden_intents"])
 
@@ -223,6 +223,9 @@ class SemanticActionTests(unittest.TestCase):
             ("ui_tap_key", {"choice": True}, {}, "invalid_semantic_action"),
             ("ui_tap_key", {"intent": "purchase"}, {}, "forbidden_intent"),
             ("ui_type_text", {"target": _TARGET, "text": "word\n"}, {}, "invalid_semantic_action"),
+            ("ui_type_text", {"target": _TARGET, "text": "word\x85"}, {}, "invalid_semantic_action"),
+            ("ui_type_text", {"target": _TARGET, "text": "word\ud83d"}, {}, "invalid_semantic_action"),
+            ("ui_type_text", {"target": _TARGET, "text": "word\ude00"}, {}, "invalid_semantic_action"),
             ("ui_type_text", {"target": _TARGET, "text": "word", "submit": True},
              {"semantic_bindings": {"confirm_keys": []}}, "missing_binding"),
             ("ui_scroll", {"delta": True}, {}, "invalid_semantic_action"),
@@ -253,16 +256,17 @@ class SemanticActionTests(unittest.TestCase):
 
     def test_text_focus_clear_unicode_clipboard_fallback_and_submit(self):
         scenario = _Scenario(["black", "gray", "black", "white", "blue"])
-        scenario.driver.reject = ("unicode", "星布谷地")
+        text = "星布😀谷地"
+        scenario.driver.reject = ("unicode", text)
         result = scenario.run("ui_type_text", {
-            "target": _TARGET, "text": "星布谷地", "clear_first": True, "submit": True,
+            "target": _TARGET, "text": text, "clear_first": True, "submit": True,
         })
         self.assertTrue(result["input_sent"])
         self.assertEqual(scenario.driver.events, [
             ("move", -20, 1025), ("mouse", "left", True), ("mouse", "left", False),
             ("key", "ctrl", True), ("key", "a", True), ("key", "a", False), ("key", "ctrl", False),
             ("key", "backspace", True), ("key", "backspace", False),
-            ("unicode", "星布谷地"), ("paste", "星布谷地"), ("key", "enter", True), ("key", "enter", False),
+            ("unicode", text), ("paste", text), ("key", "enter", True), ("key", "enter", False),
             ("release_all",),
         ])
 

@@ -11,6 +11,14 @@ default-run = "lumine-play-studio"
 name = "lumine_play_studio_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "lumine-obs"
+path = "src/bin/lumine-obs.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "=2.7.4", features = [] }
 
@@ -34,7 +42,9 @@ windows = { version = "=0.62.2", features = [
   "Win32_Storage_Xps",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
+  "Win32_System_DataExchange",
   "Win32_System_JobObjects",
+  "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_Performance",
   "Win32_System_Threading",

@@ -3,6 +3,7 @@
 ## 1. 范围
 
 Control 管理会话和原生进程生命周期。`lumine-obs` 只负责捕获、实时图像与归档。`lumine-win` 管理物理窗口、输入租约和语义事务。Node 读取 OBS 中的帧并运行 Pi、SASH、预设与会话回放。Windows 产品包使用 Node、两个原生 EXE 和 FFmpeg。Python 工具用于打包及旧版行为回归。
+- `src/bin/` 只存放可执行入口。OBS 的支持模块位于 `src/obs/`，因为 Tauri 2.13 会把 `src/bin/` 下的目录也视为要打包的可执行文件。
 
 ## 2. 接口
 
@@ -12,6 +13,7 @@ Control 管理会话和原生进程生命周期。`lumine-obs` 只负责捕获�
 - `target_fps` 是 1–60 的整数，默认 30。`max_width`、`max_height` 是 1–4096 的整数，默认 1280 和 720。输出保持宽高比，小于上限时保留原尺寸。
 - `GET http://127.0.0.1:<port>/stream?token=…` 返回 `multipart/x-mixed-replace` JPEG。工作台直接消费稳定的流地址。
 - `GET /latest.jpg?token=…` 返回当前 JPEG。`evidence=1` 选择已有有效落盘引用的内存 JPEG。`X-Lumine-Frame` 含 `frame_id`、`elapsed`、`width`、`height`、`client_bbox`、`captured_at`，取证帧附带 `file`。
+- `GET /latest.jpg?token=…&evidence=1&cursor=1` 在同一取证帧的临时 BGRA 副本上绘制鼠标标记。使用该帧的物理 `client_bbox` 将当前桌面指针投影到帧坐标，指针位于客户区时在 `X-Lumine-Frame` 附 `cursor_frame:[x,y]`。流、取证归档和录像使用干净图像。
 - `GET /status?token=…` 返回 `session_id`、`target`、`target_fps`、`capture_backend`、`fps`、`preview_fps`、`unique_frames`、`frame_hash_changed`、`frozen_ms`、`frame_age_ms`、完整性级别、归档计数或错误及最近取证帧元数据。显示器目标返回设备、物理边界、有效采集区域信息，目标进程完整性级别为空。
 - `POST /rpc` 的 `{ "operation": "diag_snapshot", "args": {} }`、MCP `diag_snapshot` 和 `lumine-cli diag --lock <runtime.json> --json` 共用只读契约。返回 `target`、`integrity`、`obs`、`planner`、`motor`、`input_lease`、`world_epoch`、`session_error` 与 `logs`。
 - Control `observe_game({ session_id? })` 返回带预览 JPEG、`file`、`frame_id`、`captured_at` 与 `frame_age_ms` 的同会话取证帧。`frame_age_ms` 为响应时距 `captured_at` 的毫秒数。
@@ -56,7 +58,8 @@ Control 管理会话和原生进程生命周期。`lumine-obs` 只负责捕获�
 ## 6. 验证入口
 
 - `cargo test --manifest-path app/src-tauri/Cargo.toml` 覆盖原生输入租约、物理坐标、文本校验、OBS 取证来源与画面区域比较。
-- `python app/src-tauri/src/bin/obs/windows-capture-smoke.py --baseline <旧版EXE> --obs <新版EXE>` 使用真实动态窗口验证两个捕获目标、token、MJPEG、JPEG 取证、5 Hz 归档和 MP4 解码。输出对照采样和延迟分位。
+- OBS Cursor 单测验证缩放投影、客户区外的指针、边缘裁剪和原始像素的隔离。Node OBS 测试验证仅在请求标记时携带 `cursor=1` 并读取帧坐标。
+- `python app/src-tauri/src/obs/windows-capture-smoke.py --baseline <旧版EXE> --obs <新版EXE>` 使用真实动态窗口验证两个捕获目标、token、MJPEG、JPEG 取证、5 Hz 归档和 MP4 解码。输出对照采样和延迟分位。
 - 实测脚本要求源 FPS 和预览 FPS 中位数达到配置值，MJPEG 逐秒中位数和全段均值距配置值不超过 1 FPS，三项吞吐的 P05 至少为目标的 80%。源帧龄 P95 在两个目标帧周期加 10 ms 内。
 - `node --test services/control/control.test.mjs` 覆盖只读诊断、真实 Planner 错误透传、调用来源、授权和时间轴。
 - `node --test services/control/obs-bridge.test.mjs services/planner/latest-context.test.mjs` 覆盖等待归档、取消、过期取证和同代次丢帧恢复。

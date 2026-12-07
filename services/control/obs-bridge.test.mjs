@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evidenceWriterActive, frameAgeMs, waitForEvidence } from './obs-bridge.mjs';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ObsBridge, evidenceWriterActive, frameAgeMs, waitForEvidence } from './obs-bridge.mjs';
 
 const sessionId = '34'.repeat(16);
 
@@ -15,6 +19,69 @@ test('frame age uses the same wall clock as captured_at and never goes negative'
   assert.equal(frameAgeMs(100, 100_250), 250);
   assert.equal(frameAgeMs(101, 100_000), 0);
   assert.equal(frameAgeMs(undefined, 100_000), null);
+});
+
+test('only cursor evidence uses the marked response and it keeps the original archive reference', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'lumine-obs-'));
+  const bridge = new ObsBridge(directory);
+  t.after(async () => {
+    await bridge.stop();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const file = 'frames/00000023.jpg';
+  await mkdir(join(directory, 'frames'));
+  await writeFile(join(directory, file), 'clean JPEG');
+  const preload = join(directory, 'obs-fixture.cjs');
+  await writeFile(preload, `
+const { createServer } = require('node:http');
+const { createInterface } = require('node:readline');
+const input = createInterface({ input: process.stdin });
+process.stdin.once('end', () => process.exit(0));
+input.once('line', (line) => {
+  const config = JSON.parse(line);
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    if (url.searchParams.get('token') !== config.token) return response.writeHead(403).end();
+    if (url.pathname === '/status') return response.end(JSON.stringify({ session_id: config.session_id }));
+    if (url.pathname !== '/latest.jpg' || url.searchParams.get('evidence') !== '1') return response.writeHead(400).end();
+    const frame = { frame_id: 23, elapsed: 1, captured_at: Date.now() / 1000, file: 'frames/00000023.jpg' };
+    const cursor = url.searchParams.get('cursor') === '1';
+    const grid = url.searchParams.get('grid') === '1';
+    if (cursor) frame.cursor_frame = [30, 12];
+    response.setHeader('X-Lumine-Frame', JSON.stringify(frame));
+    response.end((cursor ? 'marked' : 'clean') + (grid ? '+grid' : '') + ' JPEG');
+  });
+  server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ port: server.address().port })));
+});
+`);
+  const ready = once(bridge, 'source', { signal: AbortSignal.timeout(5000) });
+  const previous = { LUMINE_OBS_BIN: process.env.LUMINE_OBS_BIN, NODE_OPTIONS: process.env.NODE_OPTIONS };
+  try {
+    process.env.LUMINE_OBS_BIN = process.execPath;
+    process.env.NODE_OPTIONS = `--require=${JSON.stringify(preload.replaceAll('\\', '/'))}`;
+    bridge.bind({ session_id: sessionId, directory });
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  const [, source] = await ready;
+  assert.equal(new URL(source).searchParams.has('cursor'), false);
+  const clean = await bridge.evidence(sessionId);
+  const marked = await bridge.evidence(sessionId, { cursor: true, grid: true });
+  const gridded = await bridge.evidence(sessionId, { grid: true });
+  assert.equal(clean.cursor_frame, undefined);
+  assert.deepEqual(marked.cursor_frame, [30, 12]);
+  assert.equal(gridded.cursor_frame, undefined);
+  assert.equal(marked.session_id, sessionId);
+  assert.equal(marked.frame_id, clean.frame_id);
+  assert.equal(marked.file, file);
+  assert.equal(Buffer.from(clean.image, 'base64').toString(), 'clean JPEG');
+  assert.equal(Buffer.from(marked.image, 'base64').toString(), 'marked+grid JPEG');
+  assert.equal(Buffer.from(gridded.image, 'base64').toString(), 'clean+grid JPEG');
+  assert.equal(await readFile(join(directory, file), 'utf8'), 'clean JPEG');
+  await assert.rejects(bridge.evidence(sessionId, { cursor: true, signal: AbortSignal.abort() }), { name: 'AbortError' });
 });
 
 test('waits only while the evidence writer is still producing fresh frames', () => {

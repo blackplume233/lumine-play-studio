@@ -44,6 +44,10 @@ export function useStudioState<T>(selector: (state: StudioState) => T, equals?: 
   return useSnapshot((snapshot) => selector(snapshot.state), equals);
 }
 
+export function useRunTrace(): ControlSnapshot['runTrace'] {
+  return useSnapshot((snapshot) => snapshot.runTrace);
+}
+
 export function useConnection(): ControlSnapshot['connection'] {
   return useSnapshot((snapshot) => snapshot.connection);
 }

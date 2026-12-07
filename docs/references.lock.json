@@ -22,9 +22,6 @@
     }
   },
   "windows_packaging_runtime": {
-    "python_embed_version": "3.13.5",
-    "python_embed_url": "https://www.python.org/ftp/python/3.13.5/python-3.13.5-embed-amd64.zip",
-    "python_embed_local_path": ".local/python-3.13.5-embed-amd64.zip",
     "node_recommended": "22.17.1",
     "ffmpeg_source": "https://www.gyan.dev/ffmpeg/builds/"
   },
