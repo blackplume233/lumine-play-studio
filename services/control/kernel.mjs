@@ -19,6 +19,10 @@ const ZERO = { keys: [], dx: 0, dy: 0, wheel: 0, accepted: false };
 const TOOLS = new Set(['observe_game', 'execute_subgoal', 'stop_execution', 'request_handoff',
   'wait_and_observe', 'focus_game', 'get_studio_context', 'inspect_recent_decisions', ...GAME_TOOL_NAMES]);
 const GOAL_TOOLS = new Set(['goal_checkpoint', 'set_timer', 'cancel_timer', 'watch_game', 'list_tasks', 'task_status', 'cancel_task']);
+const WAKE_POLLING_GUARD = new Set(['observe_game', 'wait_and_observe', 'update_goal', 'execute_subgoal', 'start_motor',
+  'perform_action', 'ui_click', 'ui_tap_key', 'ui_type_text', 'ui_hold_keys', 'ui_sequence']);
+const TURN_SOFT_MS = 6 * 60_000;
+const TURN_SOFT_CALLS = 28;
 const WAKE_CONDITIONS = new Set(['task', 'any_task', 'world_epoch', 'state']);
 const QUIET_OPS = new Set(['state', 'get_logs', 'get_goal_status', 'diag_snapshot', 'list_goals', 'goal_status', 'list_tasks', 'task_status']);
 const EXTERNAL = new Set(['cli', 'mcp']);
@@ -1896,6 +1900,9 @@ export class Kernel extends EventEmitter {
       }
       let prompt = text;
       while (!run.cancelled) {
+        run.turnStarted = performance.now();
+        run.turnCalls = 0;
+        run.turnWakeTask = undefined;
         const context = await this.#gameContext(run.id, 'pi');
         if (run.cancelled) break;
         result = await this.planner.request('prompt', { text: prompt, context: this.#safe(context), run_id: run.events.runId }, 12 * 60_000);
@@ -1957,7 +1964,10 @@ export class Kernel extends EventEmitter {
       if (task.goal_id !== run.goalId || (name === 'cancel_timer' && task.type !== 'timer')) {
         throw new ControlError('task_not_found', '找不到当前目标的后台任务', 404);
       }
-      return name === 'task_status' ? task : this.#tasks.cancel(task.task_id, '大脑取消后台任务');
+      if (name === 'task_status') return task;
+      const cancelled = await this.#tasks.cancel(task.task_id, '大脑取消后台任务');
+      if (run.turnWakeTask === task.task_id) run.turnWakeTask = undefined;
+      return cancelled;
     }
     if (name === 'goal_checkpoint') {
       const patch = {};
@@ -2015,7 +2025,13 @@ export class Kernel extends EventEmitter {
     if (run.cancelled || run.goalEnd || run !== this.#activeRun) throw denied('当前目标已请求结束');
     const options = { goal_id: run.goalId, session_id: run.id, seconds, prompt: this.#safe(prompt), condition,
       task_id: task?.task_id, world_epoch };
-    return watcher ? this.#tasks.watcher(options) : this.#tasks.timer(options);
+    const scheduled = watcher ? this.#tasks.watcher(options) : this.#tasks.timer(options);
+    run.turnWakeTask = scheduled.task_id;
+    return {
+      ...scheduled,
+      turn_end_required: true,
+      note: '已登记后台唤醒，请立刻结束本轮等待系统唤醒，不要在同一轮继续调用 observe_game 或 update_goal（如需放弃等待请先 cancel_task）。',
+    };
   }
 
   #ask(run, toolId, instruction) {
@@ -2032,6 +2048,18 @@ export class Kernel extends EventEmitter {
 
   async #plannerTool(run, name, args, approved, trace) {
     const signal = run.controller.signal;
+    run.turnStarted ??= performance.now();
+    run.turnCalls = (run.turnCalls ?? 0) + 1;
+    if (WAKE_POLLING_GUARD.has(name)) {
+      if (run.turnWakeTask && this.#tasks.get(run.turnWakeTask)?.status === 'running') {
+        throw new ControlError('busy', `已登记后台唤醒（task_id=${run.turnWakeTask}），请先结束本轮等待系统唤醒，不要在同一轮继续轮询（如需改派请先调用 cancel_task）。`, 409);
+      }
+      const turnCalls = run.turnCalls;
+      const turnElapsed = performance.now() - run.turnStarted;
+      if (turnCalls > TURN_SOFT_CALLS || turnElapsed > TURN_SOFT_MS) {
+        throw new ControlError('turn_rotation_required', '本轮已持续推进较久（超过 6 分钟或 28 次工具调用），请先调用不带 finish 的 goal_checkpoint 保存进度，再调用 set_timer({ seconds: 1 }) 并结束本轮，以便新回合立即接续。', 409);
+      }
+    }
     if (GOAL_TOOLS.has(name)) return this.#goalTool(run, name, args);
     if (run.goalEnd && (name === 'execute_subgoal' || GAME_INPUT.has(name) || name === 'focus_game')) {
       throw denied('当前目标已请求结束');

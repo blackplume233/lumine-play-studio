@@ -1742,3 +1742,27 @@ test('strategic_brain start_motor motor_stalled and ui_mode_entered skip tactica
   assert.equal((await call('task_status', { task_id: motor.result.motor_id }, ui)).body.result.status, 'completed');
   pi.finish({ text: 'Recovering calmly' });
 });
+
+test('watch_game blocks same-turn polling and long turns emit turn_rotation_required for clean handoff', { timeout: 5000 }, async (t) => {
+  const { data, call, secret, service } = await setup(t);
+  const session = await fakeSession(t, { data, service });
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  await call('delegate_goal', { text: 'Explore beach without infinite turn loops' }, ui);
+  await pi.prompted;
+  const scheduled = await pi.tool('watch_game', { condition: 'state', seconds: 10 });
+  assert.equal(scheduled.result.turn_end_required, true);
+  assert.equal((await pi.tool('observe_game', {})).code, 'busy');
+  assert.equal((await pi.tool('cancel_task', { task_id: scheduled.result.task_id })).result.status, 'cancelled');
+  for (let i = 0; i < 25; i += 1) {
+    const obs = await pi.tool('observe_game', {});
+    assert.ok(obs.result.frame_id >= 1);
+  }
+  const rotated = await pi.tool('observe_game', {});
+  assert.equal(rotated.code, 'turn_rotation_required');
+  const timer = await pi.tool('set_timer', { seconds: 1 });
+  assert.equal(timer.result.turn_end_required, true);
+  pi.finish({ text: 'Rotating turn cleanly' });
+});

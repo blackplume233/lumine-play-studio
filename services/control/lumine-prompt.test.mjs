@@ -8,7 +8,7 @@ test('compiles the installed Petit Planet profile and active objective into the 
   const library = new Library(fileURLToPath(new URL('../../extensions/', import.meta.url)));
   const preset = await library.resolve({ extension_id: 'petit-planet', profile_id: 'pc-cn' });
   const prompt = compileLuminePrompt({ ...preset, instruction: '打开「络米足迹」，面板出现即停。', historyRounds: 9 });
-  assert.equal(preset.extension.version, '1.7.0');
+  assert.equal(preset.extension.version, '1.7.1');
   assert.match(prompt, /\*\*当前进行的游戏\*\*\n星布谷地（Petit Planet）/);
   assert.match(prompt, /打开地图: m/);
   assert.match(prompt, /按住 alt 显示鼠标。/);

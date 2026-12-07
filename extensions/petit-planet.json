@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "extension_id": "petit-planet",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "target_id": "petit-planet",
   "label": "星布谷地",
   "profiles": [
@@ -9,7 +9,7 @@
       "profile_id": "pc-cn",
       "label": "PC 国服 · 键鼠",
       "executable": "PetitPlanet.exe",
-      "pi_prompt": "把找日常、推进各项玩法、领奖等全局路线写入 goal_checkpoint 的 subgoals。每次只按最新画面委派一个语义明确的单阶段目标：连续探索、沿标记寻路、靠近 NPC/制作台用 start_motor 配合 watch_game；开启足迹(open_footprints)/背包(open_bag)/活动(open_activity)、面前交互(interact)、快进无分支普通对白(advance_dialogue)、取消返回(cancel) 优先使用 perform_action（由程序拆解执行）。对弹窗确认或明确界面按钮可委派 execute_subgoal（adaptive 模式，带准星），复杂多列表核对点击可用 ui_click。见到新阶段先核对画面；日常所需且已核实的普通游戏币可使用；登录、更新、真实充值、删号、高稀有资源不可逆消耗或重置设置前交接。",
+      "pi_prompt": "把找日常、推进各项玩法、领奖与主线制作写入 goal_checkpoint 的 subgoals。每次只按最新画面委派一个语义明确的单阶段目标：连续探索、沿标记寻路、靠近 NPC/制作台用 start_motor 配合 watch_game（发出后立刻结束本轮等待唤醒，不要频繁调 update_goal 打断小脑）；开启足迹(open_footprints)/背包(open_bag)/活动(open_activity)、面前交互(interact)、快进无分支普通对白(advance_dialogue)、取消返回(cancel) 优先使用 perform_action（由程序拆解执行）。对弹窗确认或明确界面按钮可委派 execute_subgoal（adaptive 模式，带准星），复杂多列表核对点击可用 ui_click。若既有今日日常/足迹领奖或易准备物品，又有稀有采集卡点（如某特定昆虫连续 3–4 轮未捕获），优先清掉可拿到的日常/奖励与易完成项再回头攻坚，不要单一难抓目标死磕。日常所需且已核实的普通游戏币可使用；登录、更新、真实充值、删号、高稀有资源不可逆消耗或重置设置前交接。",
       "lumine_prompt": "以最新画面为准，只执行当前目标。看见约定的停止画面时保持空动作。需要点 UI 时，把黄色十字中心移到可见目标，等下一帧确认对准后发送一次 LB；观察生效再继续。使用相对 dx/dy 和真实鼠标键完成操作。",
       "controls": "W/A/S/D 移动，Space 跳跃，Shift 奔跑，F 交互，LB 左键点击，RB 右键返回或取消。按住 Alt 显示鼠标。L 打开络米足迹，E 打开背包，M 打开地图，Esc 打开菜单或返回。",
       "lumine_profile": {
