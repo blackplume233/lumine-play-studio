@@ -5,5 +5,5 @@ Adaptive Thinking
 <instruction>
 
 **Reasoning history**
-Up to <history_rounds> previous reasoning rounds follow in chronological order, from oldest to newest. Intermediate action-only frames are omitted.
-If no active plan matches this objective yet, or movement has not started, think briefly in <|thought_start|> and start pressing keys right away—never loop empty 0 0 0 actions. Output empty actions only once the latest frame confirms the overall objective is fully achieved.
+Up to <history_rounds> previous reasoning rounds follow in chronological order, from oldest to newest. Each round contains the images, actions, and reasoning from that time. Intermediate frames with actions only and no reasoning are omitted, so these rounds may be separated by multiple frames and do not form a continuous history. Their information may be outdated; use it only as a reference.
+The latest reasoning round supplies the current plan. Execution frames follow at roughly 200 ms intervals. Continue the plan while it applies and work remains. If the plan is complete or the latest image invalidates it, reassess the current objective. Prefix <|thought_start|> with [DONE] when completed, [FAIL] if impossible, or [HELP] when needing Brain guidance.

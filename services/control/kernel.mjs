@@ -1230,10 +1230,72 @@ export class Kernel extends EventEmitter {
     };
   }
 
+  #findReadyQueuedIndex(motor, extraCompletedId = null) {
+    return motor.queue.findIndex((item) =>
+      (item.depends_on ?? []).every((dep) => dep === extraCompletedId || motor.nodes.get(dep)?.status === 'completed'));
+  }
+
+  async #completeActiveAndAdvance(motor, { frameId, summary, requirePrecondition = false }) {
+    if (!this.#motorCurrent(motor)) return false;
+    if (motor.queue.length > 0 && requirePrecondition) {
+      const readyIndex = this.#findReadyQueuedIndex(motor, motor.activeGoalId);
+      if (readyIndex < 0) return false;
+      const candidate = motor.queue[readyIndex];
+      if (!candidate?.precondition) return false;
+      const context = await this.#gameContext(motor.session, motor.caller).catch(() => null);
+      if (!context || !this.#motorCurrent(motor)) return false;
+      if (!evaluateGoalPrecondition(candidate.precondition, context).ok) return false;
+    }
+    const doneNode = motor.nodes.get(motor.activeGoalId);
+    if (doneNode) doneNode.status = 'completed';
+    motor.history.push({
+      goal_id: motor.activeGoalId, instruction: motor.currentInstruction, status: 'completed',
+      frame_id: frameId ?? null, summary, completed_at: Date.now(),
+    });
+    if (motor.history.length > 16) motor.history.shift();
+    if (motor.queue.length > 0) {
+      if (motor.advancing) return true;
+      const readyIndex = this.#findReadyQueuedIndex(motor);
+      if (readyIndex < 0) {
+        void this.#failGoalSequence(motor, motor.queue[0], 'dependency_blocked',
+          '后续排队目标存在未完成或不可达的前置依赖', frameId);
+        return true;
+      }
+      motor.advancing = true;
+      const [next] = motor.queue.splice(readyIndex, 1);
+      void this.#advanceQueuedGoal(motor, next, frameId).finally(() => {
+        if (this.#motor === motor) motor.advancing = false;
+      }).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  async #handleHtnIdleStall(motor, frameId) {
+    if (!motor || motor.failingSequence || motor.advancing || !this.#motorCurrent(motor)) return;
+    const goalInputs = Math.max(0, (this.#lastMotor?.input_steps ?? 0) - (motor.goalInputBase ?? 0));
+    if (goalInputs > 0 && motor.queue.length > 0) {
+      const advanced = await this.#completeActiveAndAdvance(motor, {
+        frameId,
+        summary: `活跃输入 ${goalInputs} 步后停手，后续前置条件已满足并自动推进`,
+        requirePrecondition: true,
+      });
+      if (advanced) return;
+    }
+    const reason = goalInputs > 0
+      ? `当前子目标已执行 ${goalInputs} 步输入后停手（未满足下阶段前置或无后续队列），唤醒大脑核验`
+      : '小脑连续多步无有效输入，当前目标序列失败并唤醒大脑重新规划';
+    await this.#failGoalSequence(motor, motor.nodes.get(motor.activeGoalId), 'motor_stalled', reason, frameId);
+  }
+
   #onCerebellumSignal(record) {
     const motor = this.#motor;
     if (!motor || record.session_id !== motor.session || record.motor_id !== motor.id || !this.#motorCurrent(motor)) return;
     if (record.signal?.kind === 'goal_done') {
+      if (motor.queue.length > 0) {
+        void this.#completeActiveAndAdvance(motor, { frameId: record.frame_id, summary: record.signal.message });
+        return;
+      }
       const doneNode = motor.nodes.get(motor.activeGoalId);
       if (doneNode) doneNode.status = 'completed';
       motor.history.push({
@@ -1241,22 +1303,6 @@ export class Kernel extends EventEmitter {
         frame_id: record.frame_id ?? null, summary: record.signal.message, completed_at: Date.now(),
       });
       if (motor.history.length > 16) motor.history.shift();
-      if (motor.queue.length > 0) {
-        if (motor.advancing) return;
-        const readyIndex = motor.queue.findIndex((item) =>
-          (item.depends_on ?? []).every((dep) => motor.nodes.get(dep)?.status === 'completed'));
-        if (readyIndex < 0) {
-          void this.#failGoalSequence(motor, motor.queue[0], 'dependency_blocked',
-            '后续排队目标存在未完成或不可达的前置依赖', record.frame_id);
-          return;
-        }
-        motor.advancing = true;
-        const [next] = motor.queue.splice(readyIndex, 1);
-        void this.#advanceQueuedGoal(motor, next, record.frame_id).finally(() => {
-          if (this.#motor === motor) motor.advancing = false;
-        }).catch(() => {});
-        return;
-      }
       if (motor.lastDoneNotifiedGoalId === motor.activeGoalId) return;
       motor.lastDoneNotifiedGoalId = motor.activeGoalId;
       this.#timeline('control', { type: 'cerebellum_goal_done', source: 'strategic_goal', motor_id: motor.id,
@@ -1698,7 +1744,7 @@ export class Kernel extends EventEmitter {
       ? {
           id: trace.motor_id ?? randomUUID(), authority, session, caller, signal, trace, source, ready: false,
           allowUi: Boolean(fields.allow_ui), activeGoalId: options.goalNodeId ?? randomUUID(), currentInstruction: fields.instruction,
-          goalStartedAt: Date.now(), queue: [], nodes: new Map(), history: [], thoughts: [], helpRequest: null, paused: false,
+          goalStartedAt: Date.now(), goalInputBase: 0, queue: [], nodes: new Map(), history: [], thoughts: [], helpRequest: null, paused: false,
           advancing: false, failingSequence: false, htnManaged: Boolean(options.htnManaged),
         }
       : this.#motor;
@@ -1801,6 +1847,7 @@ export class Kernel extends EventEmitter {
         }
         motor.currentInstruction = fields.instruction;
         motor.goalStartedAt = Date.now();
+        motor.goalInputBase = this.#lastMotor?.motor_id === motor.id ? (this.#lastMotor.input_steps ?? 0) : 0;
         motor.helpRequest = null;
         this.#cerebellumHelp = null;
         if (fields.clear_queue === true) {
@@ -1984,8 +2031,7 @@ export class Kernel extends EventEmitter {
       } else if (event === 'motor_stalled' && reason === 'no_input' && (this.#motor.allowUi || this.#motor.htnManaged)) {
         const motor = this.#motor;
         if (motor.htnManaged) {
-          void this.#failGoalSequence(motor, motor.nodes.get(motor.activeGoalId), 'motor_stalled',
-            '小脑连续多步无有效输入，当前目标序列失败并唤醒大脑重新规划', frame_id);
+          void this.#handleHtnIdleStall(motor, frame_id);
           return;
         }
         const help = {

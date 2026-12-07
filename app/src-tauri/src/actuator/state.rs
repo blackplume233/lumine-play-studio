@@ -10,7 +10,7 @@ const ONCE_ARM: Duration = Duration::from_secs(30);
 const ONCE_MAX_MS: u64 = 3_600_000;
 const SLICE_TIMEOUT: Duration = Duration::from_millis(250);
 const BRIDGE_GRACE: Duration = Duration::from_millis(66);
-const COLD_IDLE_STEPS: usize = 12;
+const COLD_IDLE_STEPS: usize = 20;
 const ACTIVE_IDLE_STEPS: usize = 4;
 const VISIBLE_UI_IDLE_STEPS: usize = 2;
 const RELEASE_FAILED: &str = "系统没有释放全部输入";
@@ -851,6 +851,10 @@ impl State {
                     let goal = self.context.goal.next(record)?;
                     if self.arbiter.semantic.is_none() { self.release_or_revoke()?; }
                     self.bridge = None;
+                    self.motor.idle_steps = 0;
+                    self.motor.activity_seen = false;
+                    self.motor.stalled = false;
+                    self.motor.static_frames = 0;
                     self.context.goal = goal;
                 }
                 let mut event = serde_json::to_value(&self.context.goal).unwrap();
@@ -1741,9 +1745,9 @@ mod tests {
     }
 
     #[test]
-    fn motor_tolerates_eleven_cold_idle_batches_then_emits_one_stall() {
+    fn motor_tolerates_cold_idle_batches_then_emits_one_stall() {
         let mut motor = Motor::default();
-        for _ in 0..11 { assert!(!motor.step(true, false)); }
+        for _ in 0..19 { assert!(!motor.step(true, false)); }
         assert!(motor.step(true, false));
         assert!(!motor.step(true, false));
     }

@@ -6,13 +6,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lumine_play_studio_lib::native::obs_capture::{CaptureManager, CaptureSample, CaptureTarget, JpegEncoder};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO};
 
 use super::{cursor, record_sample, update, Frame, FrameMetadata, RawFrame, SessionClock, Shared, ARCHIVE_INTERVAL};
 
@@ -189,9 +189,15 @@ pub(super) fn annotated_snapshot(
     grid: bool,
 ) -> Result<Option<(Vec<u8>, Option<[u32; 2]>)>, String> {
     let physical = if cursor {
-        let mut point = POINT::default();
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
         // OBS opts into per-monitor DPI awareness before starting its HTTP threads.
-        unsafe { GetCursorPos(&mut point) }.ok().map(|_| [point.x, point.y])
+        unsafe { GetCursorInfo(&mut info) }
+            .ok()
+            .filter(|_| info.flags.0 & 1 != 0)
+            .map(|_| [info.ptScreenPos.x, info.ptScreenPos.y])
     } else {
         None
     };

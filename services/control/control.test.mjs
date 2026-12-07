@@ -2117,3 +2117,73 @@ test('batch add_goal enforces DAG dependencies, precondition guards, cycle check
   assert.match(wakeText, /dropped_goals/);
   assert.equal((await call('get_cerebellum_status')).body.result.executor.state, 'failed');
 });
+
+test('HTN motor_stalled advances after active input when next precondition passes, and fails fast on cold stall', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  session.interactionMode = 'ui_cursor_free';
+  session.cursorVisible = true;
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  await call('delegate_goal', { text: 'Quiescence advance test' }, ui);
+  await pi.prompted;
+
+  const batch = await pi.tool('add_goal', {
+    goals: [
+      { id: 'g1', instruction: 'Close panel', precondition: { mode: 'ui' } },
+      { id: 'g2', instruction: 'Explore 3D', depends_on: ['g1'], precondition: { mode: '3d' } },
+      { id: 'g3', instruction: 'Interact', depends_on: ['g2'], precondition: { mode: '3d' } },
+    ],
+  });
+  const motorId = batch.result.motor_id;
+
+  // Simulate active inputs executed during g1, then transition to 3d_camera and silent stop
+  service.kernel.session.emit('record', {
+    type: 'decision',
+    request_id: `${motorId}:1`,
+    session_id: sessionId,
+    motor_id: motorId,
+    steps_executed: 6,
+    input_steps: 5,
+    thought_count: 0,
+    input_sent: false,
+  });
+  session.interactionMode = '3d_camera';
+  service.kernel.session.emit('record', {
+    type: 'game_event',
+    session_id: sessionId,
+    event: 'motor_stalled',
+    reason: 'no_input',
+    interaction_mode: '3d_camera',
+    world_epoch: 3,
+    frame_id: 2,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.ok(session.requests.some(({ op, instruction }) => op === 'update_goal' && instruction === 'Explore 3D'));
+  assert.equal((await call('get_cerebellum_status')).body.result.executor.active_goal.instruction, 'Explore 3D');
+
+  // Now g2 has zero inputs for its own goal (input_steps unchanged at 5) -> cold stall must fail-fast
+  const failWake = new Promise((resolve) => {
+    const origRequest = service.kernel.planner.request.bind(service.kernel.planner);
+    t.mock.method(service.kernel.planner, 'request', async (op, args) => {
+      if (op === 'prompt' && String(args?.text ?? '').includes('cerebellum_goal_failed')) resolve(args.text);
+      return origRequest(op, args);
+    });
+  });
+  pi.finish({ text: 'Monitoring g2' });
+  service.kernel.session.emit('record', {
+    type: 'game_event',
+    session_id: sessionId,
+    event: 'motor_stalled',
+    reason: 'no_input',
+    interaction_mode: '3d_camera',
+    world_epoch: 3,
+    frame_id: 4,
+  });
+  const wakeText = await failWake;
+  assert.match(wakeText, /cerebellum_goal_failed/);
+  assert.equal((await call('get_cerebellum_status')).body.result.executor.state, 'failed');
+});
