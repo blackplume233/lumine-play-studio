@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { isRecord } from "./json.js";
 
@@ -135,9 +136,10 @@ export function normalizeBaseUrl(raw: string): string {
 /** Lock discovery order shared with the desktop shell and documentation. */
 export function lockCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
   const paths: string[] = [];
-  if (env.LUMINE_CONTROL_LOCK) paths.push(resolve(env.LUMINE_CONTROL_LOCK));
-  if (env.LUMINE_STUDIO_DATA) paths.push(join(resolve(env.LUMINE_STUDIO_DATA), "runtime.json"));
-  if (env.LOCALAPPDATA) paths.push(join(env.LOCALAPPDATA, "LuminePlayStudio", "runtime.json"));
+  if (env.LUMINE_CONTROL_LOCK?.trim()) paths.push(resolve(env.LUMINE_CONTROL_LOCK.trim()));
+  if (env.LUMINE_STUDIO_DATA?.trim()) paths.push(join(resolve(env.LUMINE_STUDIO_DATA.trim()), "runtime.json"));
+  const home = env.USERPROFILE?.trim() || env.HOME?.trim() || homedir();
+  if (home) paths.push(join(resolve(home), ".lumine-play-studio", "runtime.json"));
   return [...new Set(paths)];
 }
 
@@ -172,7 +174,7 @@ async function readLock(path: string, tokenOverride?: string): Promise<ControlEn
  *
  * Explicit `url`/`token` (flags or LUMINE_CONTROL_URL/LUMINE_CONTROL_TOKEN) win,
  * then LUMINE_CONTROL_LOCK, LUMINE_STUDIO_DATA/runtime.json, and finally
- * %LOCALAPPDATA%/LuminePlayStudio/runtime.json. The private Tauri UI token is
+ * ~/.lumine-play-studio/runtime.json. The private Tauri UI token is
  * intentionally never consulted here: CLI and MCP remain external callers.
  */
 export async function discoverControl(options: ControlClientOptions = {}): Promise<ControlEndpoint> {

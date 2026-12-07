@@ -3,7 +3,7 @@ import { UsageError } from "./cli-args.js";
 import type { RpcCatalog, RpcOperationSpec, RpcParamSpec } from "./control.js";
 import { isRecord } from "./json.js";
 
-function parseJsonObject(raw: string, source: string): Record<string, unknown> {
+export function parseJsonObject(raw: string, source: string): Record<string, unknown> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -37,7 +37,7 @@ function resolveParamKey(flag: string, spec?: RpcOperationSpec): { key: string; 
   throw new UsageError(`RPC ${spec.operation} 不支持参数 --${flag}（可执行 rpc describe ${spec.operation} 查看参数）`);
 }
 
-function coerceParamValue(raw: string, key: string, schema?: RpcParamSpec): unknown {
+export function coerceParamValue(raw: string, key: string, schema?: RpcParamSpec): unknown {
   const kind = schema?.type;
   let value: unknown = raw;
   if (kind === "boolean") {

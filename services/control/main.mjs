@@ -91,8 +91,10 @@ async function claimLock(path, information) {
 
 export async function startControl({ root, data, lock, port = 0, uiToken } = {}) {
   root ??= process.env.LUMINE_STUDIO_ROOT || fileURLToPath(new URL('../../', import.meta.url));
-  data = resolve(data ?? process.env.LUMINE_STUDIO_DATA ?? join(process.env.LOCALAPPDATA ?? homedir(), 'LuminePlayStudio'));
-  lock = resolve(lock ?? process.env.LUMINE_CONTROL_LOCK ?? join(data, 'runtime.json'));
+  const envData = process.env.LUMINE_STUDIO_DATA?.trim();
+  const envLock = process.env.LUMINE_CONTROL_LOCK?.trim();
+  data = resolve(data ?? (envData || join(homedir(), '.lumine-play-studio')));
+  lock = resolve(lock ?? (envLock || join(data, 'runtime.json')));
   const keys = { ui: uiToken, token: randomBytes(32).toString('hex') };
   let kernel;
   let claimed = false;

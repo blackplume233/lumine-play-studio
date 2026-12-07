@@ -78,7 +78,7 @@ function help(): string {
     "",
     "连接控制服务：",
     "  依次读取 LUMINE_CONTROL_LOCK、LUMINE_STUDIO_DATA/runtime.json、",
-    "  %LOCALAPPDATA%/LuminePlayStudio/runtime.json；也可用 LUMINE_CONTROL_URL",
+    "  ~/.lumine-play-studio/runtime.json；也可用 LUMINE_CONTROL_URL",
     "  与 LUMINE_CONTROL_TOKEN 覆盖。CLI/MCP 始终以外部调用方身份访问控制服务。",
     "",
     "HTTP 安全：仅绑定 127.0.0.1，校验 Host/Origin，只接受本机回环来源。",

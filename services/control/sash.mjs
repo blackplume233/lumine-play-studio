@@ -433,7 +433,7 @@ export class SashRunner {
   }
 
   async #frame(run, deadline, previous, afterElapsed, signal, forModel = true) {
-    const options = forModel && run.api.protocol === 'lumine_sash' ? { cursor: true } : undefined;
+    const options = forModel ? { ...(run.api.protocol === 'lumine_sash' && { cursor: true }), grid: true } : undefined;
     while (performance.now() < deadline) {
       signal.throwIfAborted();
       const timeout = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - performance.now())));
@@ -787,8 +787,10 @@ export class SashRunner {
           signal.throwIfAborted();
           remaining(deadline);
           const proposedInput = step.actions.some(([motion, keys]) => keys.length || motion.some(Boolean));
+          const cursorMove = !continuous && Boolean(before.cursor_frame)
+            && step.actions.some(([motion]) => motion[0] !== 0 || motion[1] !== 0);
           const idleLimit = activitySeen ? ACTIVE_IDLE_STEPS : COLD_IDLE_STEPS;
-          const startPrefetch = run.diagnostic || (!continuous && number >= run.maxSteps) ? undefined : (first) => {
+          const startPrefetch = run.diagnostic || cursorMove || (!continuous && number >= run.maxSteps) ? undefined : (first) => {
             if (performance.now() >= deadline || (!continuous && idleSteps + 1 >= idleLimit
               && !proposedInput && !parsed.thought && !first.input_sent)) return;
             const timing = this.#timing(run);

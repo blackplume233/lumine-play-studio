@@ -295,8 +295,8 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   assert.match(slowPrompt, /start_motor.*watch_game/);
   assert.match(slowPrompt, /perform_action.*自动拆解/);
   assert.match(slowPrompt, /早期 no_input 不构成 stop_motor.*last_motor\.input_steps/);
-  assert.match(slowPrompt, /execute_subgoal（默认 adaptive.*打开面板\/点击 UI\/选择对话\/找目标必须使用 adaptive；instant 仅用于/);
-  assert.match(slowPrompt, /小脑未命中具体控件时.*ui_click/);
+  assert.match(slowPrompt, /execute_subgoal（默认 adaptive.*instant 仅用于/);
+  assert.match(slowPrompt, /归一化规划坐标网格.*ui_click/);
   const executeTool = slow.tools.find(({ function: tool }) => tool.name === 'execute_subgoal').function;
   assert.match(executeTool.description, /默认 adaptive.*打开面板、点击 UI、选择对话选项、寻找目标必须使用 adaptive.*instant 仅用于/);
   assert.ok(!executeTool.parameters.required.includes('thinking_mode'));

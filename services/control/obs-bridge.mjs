@@ -201,7 +201,7 @@ export class ObsBridge extends EventEmitter {
     run.poll = setTimeout(() => void this.#poll(run), POLL_MS).unref();
   }
 
-  async evidence(sessionId, { signal, waitMs = 0, cursor = false } = {}) {
+  async evidence(sessionId, { signal, waitMs = 0, cursor = false, grid = false } = {}) {
     if (this.#binding?.session_id !== sessionId) throw staleObservation('观察请求已过期');
     const run = this.#run;
     if (!run || run.config.session_id !== sessionId || this.#binding !== run.config) {
@@ -211,7 +211,7 @@ export class ObsBridge extends EventEmitter {
     try {
       return await waitForEvidence({
         sessionId, signal, waitMs,
-        read: () => this.#readEvidence(run, sessionId, signal, cursor),
+        read: () => this.#readEvidence(run, sessionId, signal, { cursor, grid }),
         inspect: () => this.#inspectEvidence(run, sessionId, signal),
       });
     } catch (error) {
@@ -230,10 +230,10 @@ export class ObsBridge extends EventEmitter {
     return observationUnavailable(parts.join('；'));
   }
 
-  async #readEvidence(run, sessionId, signal, cursor) {
+  async #readEvidence(run, sessionId, signal, { cursor = false, grid = false } = {}) {
     const deadline = AbortSignal.timeout(EVIDENCE_TIMEOUT_MS);
     try {
-      const query = cursor ? { evidence: '1', cursor: '1' } : { evidence: '1' };
+      const query = { evidence: '1', ...(cursor && { cursor: '1' }), ...(grid && { grid: '1' }) };
       const response = await fetch(this.#url(run, '/latest.jpg', query), {
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline, redirect: 'error',
       });

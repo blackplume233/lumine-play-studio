@@ -162,7 +162,12 @@ export class SessionRuntime extends EventEmitter {
     if (op === 'import') return this.library.importFile(fields.path);
     if (op === 'history') return listSessions(this.data);
     if (op === 'replay') return readReplay(this.data, fields.session_id);
-    if (op === 'observe') return this.observe(fields.session_id, { signal: fields.signal, waitMs: fields.wait_ms });
+    if (op === 'observe') return this.observe(fields.session_id, {
+      signal: fields.signal,
+      waitMs: fields.wait_ms,
+      ...(typeof fields.cursor === 'boolean' && { cursor: fields.cursor }),
+      ...(typeof fields.grid === 'boolean' && { grid: fields.grid }),
+    });
     if (['windows', 'attach', 'launch'].includes(op)) {
       const binding = await this.library.resolve(fields);
       if (op === 'attach') return this.#attach(binding, fields.hwnd, timeout);

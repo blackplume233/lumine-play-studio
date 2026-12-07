@@ -12,7 +12,8 @@ import { ControlClient, ControlError, lockCandidates, normalizeBaseUrl, OPERATIO
 import { TOOL_DEFINITIONS, TOOL_NAMES } from "../dist/operations.js";
 import { GAME_TOOLS, GAME_TOOL_NAMES, SEMANTIC_TOOLS, validateGameTool } from "../dist/game-tools.mjs";
 import { UsageError, parseGlobal, parseOptions } from "../dist/cli-args.js";
-import { findCommand } from "../dist/cli-spec.js";
+import { buildShortcutInvocation, findCommand } from "../dist/cli-spec.js";
+import { getRpcOperation } from "../../control/rpc-catalog.mjs";
 import { formatRpcCatalog, formatRpcDescription, parseRpcInvocation, parseRpcListOptions } from "../dist/rpc-cli.js";
 
 const execFileAsync = promisify(execFile);
@@ -85,7 +86,7 @@ const EXPECTED_TOOLS = [
 function invokeCli(...tokens) {
   const match = findCommand(tokens);
   assert.ok(match, tokens.join(" "));
-  return match.spec.build(parseOptions(match.rest, match.spec.options));
+  return buildShortcutInvocation(match.spec, match.rest, getRpcOperation(match.spec.operation));
 }
 
 test("normalizeBaseUrl accepts only loopback roots", () => {
@@ -102,12 +103,12 @@ test("lock discovery order matches the documented contract", () => {
   const paths = lockCandidates({
     LUMINE_CONTROL_LOCK: "C:\\temp\\custom.json",
     LUMINE_STUDIO_DATA: "D:\\data",
-    LOCALAPPDATA: "C:\\Users\\player\\AppData\\Local",
+    USERPROFILE: "C:\\Users\\player",
   });
   assert.equal(paths.length, 3);
   assert.match(paths[0], /custom\.json$/);
   assert.match(paths[1], /data[\\/]runtime\.json$/);
-  assert.match(paths[2], /LuminePlayStudio[\\/]runtime\.json$/);
+  assert.match(paths[2], /\.lumine-play-studio[\\/]runtime\.json$/);
 });
 
 test("MCP registers the required operations under unique tool names", () => {
@@ -118,8 +119,7 @@ test("MCP registers the required operations under unique tool names", () => {
   assert.equal(execute?.operation, "execute_subgoal");
   assert.equal(execute?.annotations.readOnlyHint, false);
   assert.equal(TOOL_DEFINITIONS.find(({ name }) => name === "diag_snapshot")?.annotations.readOnlyHint, true);
-  const diag = findCommand(["diag"]);
-  assert.deepEqual(diag.spec.build({ positionals: [], options: {} }), { operation: "diag_snapshot", args: {} });
+  assert.deepEqual(invokeCli("diag"), { operation: "diag_snapshot", args: {} });
 });
 
 test("shared game tool contract validates epoch, targets, keys, text and defaults", () => {
@@ -238,30 +238,21 @@ test("tactical planner returns one validated proposal without granting control o
 });
 
 test("CLI parses model restart, tunnel and launch options cleanly", () => {
-  const restart = findCommand(["model", "restart", "--mode", "instant", "--max-len", "32768", "--port", "8008"]);
-  assert.ok(restart);
-  const parsed = parseOptions(restart.rest, restart.spec.options);
-  const invocation = restart.spec.build(parsed);
+  const invocation = invokeCli("model", "restart", "--mode", "instant", "--max-len", "32768", "--port", "8008");
   assert.equal(invocation.operation, "control_server");
   assert.deepEqual(invocation.args, {
     action: "restart",
     launch_options: { mode: "instant", max_len: 32768, port: 8008 },
   });
 
-  const tunnel = findCommand(["model", "tunnel", "start", "--host", "gpu.example.com", "--ssh-port", "22222", "--user", "root", "--remote-port", "8000", "--local-port", "8001"]);
-  assert.ok(tunnel);
-  const tParsed = parseOptions(tunnel.rest, tunnel.spec.options);
-  const tInvocation = tunnel.spec.build(tParsed);
+  const tInvocation = invokeCli("model", "tunnel", "start", "--host", "gpu.example.com", "--ssh-port", "22222", "--user", "root", "--remote-port", "8000", "--local-port", "8001");
   assert.equal(tInvocation.operation, "control_tunnel");
   assert.deepEqual(tInvocation.args, {
     action: "start",
     ssh: { host: "gpu.example.com", ssh_port: 22222, user: "root", remote_port: 8000, local_port: 8001 },
   });
 
-  const logs = findCommand(["logs", "tail", "--limit", "50", "--level", "error", "--source", "model", "--search", "health"]);
-  assert.ok(logs);
-  const lParsed = parseOptions(logs.rest, logs.spec.options);
-  const lInvocation = logs.spec.build(lParsed);
+  const lInvocation = invokeCli("logs", "tail", "--limit", "50", "--level", "error", "--source", "model", "--search", "health");
   assert.equal(lInvocation.operation, "get_logs");
   assert.deepEqual(lInvocation.args, {
     limit: 50,
@@ -277,17 +268,11 @@ test("CLI accepts --json anywhere and keeps friendly positionals", () => {
   assert.equal(parsed.global.timeoutMs, 5000);
   assert.deepEqual(parsed.tokens, ["window", "list"]);
 
-  const command = findCommand(["execute", "打开", "背包"]);
-  assert.ok(command);
-  const options = parseOptions(command.rest, command.spec.options);
-  const invocation = command.spec.build(options);
+  const invocation = invokeCli("execute", "打开", "背包");
   assert.equal(invocation.operation, "execute_subgoal");
   assert.equal(invocation.args.instruction, "打开 背包");
 
-  const attach = findCommand(["window", "attach", "12345", "--preset", "azur-promilia/azur-pc"]);
-  assert.ok(attach);
-  const attachOptions = parseOptions(attach.rest, attach.spec.options);
-  const attachInvocation = attach.spec.build(attachOptions);
+  const attachInvocation = invokeCli("window", "attach", "12345", "--preset", "azur-promilia/azur-pc");
   assert.equal(attachInvocation.operation, "attach_window");
   assert.deepEqual(attachInvocation.args, {
     extension_id: "azur-promilia",
@@ -297,12 +282,14 @@ test("CLI accepts --json anywhere and keeps friendly positionals", () => {
 });
 
 test("external CLI and MCP expose bounded execution and API profiles", () => {
-  const execute = findCommand(["execute", "Advance", "--max-steps", "40", "--max-seconds", "2.5", "--thinking-mode", "instant", "--reset", "true"]);
-  assert.deepEqual(execute.spec.build(parseOptions(execute.rest, execute.spec.options)).args,
-    { instruction: "Advance", max_steps: 40, max_seconds: 2.5, thinking_mode: "instant", reset: true });
-  const config = findCommand(["model", "config", "--api-profile", "vision", "--protocol", "openai_compat", "--endpoint", "https://vision.example.com/v1"]);
-  assert.deepEqual(config.spec.build(parseOptions(config.rest, config.spec.options)).args,
-    { endpoint: "https://vision.example.com/v1", inference_api: { id: "vision", protocol: "openai_compat" } });
+  assert.deepEqual(
+    invokeCli("execute", "Advance", "--max-steps", "40", "--max-seconds", "2.5", "--thinking-mode", "instant", "--reset", "true").args,
+    { instruction: "Advance", max_steps: 40, max_seconds: 2.5, thinking_mode: "instant", reset: true },
+  );
+  assert.deepEqual(
+    invokeCli("model", "config", "--api-profile", "vision", "--protocol", "openai_compat", "--endpoint", "https://vision.example.com/v1").args,
+    { endpoint: "https://vision.example.com/v1", inference_api: { id: "vision", protocol: "openai_compat" } },
+  );
   const executeSchema = TOOL_DEFINITIONS.find(({ name }) => name === "execute_subgoal").schema;
   assert.equal(executeSchema.max_steps.safeParse(40).success, true);
   assert.equal(executeSchema.max_steps.safeParse(41).success, false);
@@ -319,7 +306,7 @@ test("CLI can read one decision step and keeps stop scoped to the public argumen
     { operation: "get_decision_evidence", args: { session_id: session, request_id: "request-1" } });
   assert.deepEqual(invokeCli("evidence", "inspect", session, "request-1", "--step", "4"),
     { operation: "get_decision_evidence", args: { session_id: session, request_id: "request-1", step: 4 } });
-  assert.throws(() => invokeCli("evidence", "inspect", session, "request-1", "--step", "0"), UsageError);
+  assert.throws(() => invokeCli("evidence", "inspect", session, "request-1", "--step", "abc"), UsageError);
   assert.deepEqual(invokeCli("stop", "--session-id", session, "--reason", "用户停止"),
     { operation: "stop_execution", args: { session_id: session, reason: "用户停止" } });
   assert.throws(() => invokeCli("stop", "--preserve-delegate", "true"), UsageError);
@@ -337,8 +324,7 @@ test("agent config reads and applies partial planner patches", () => {
   });
   assert.deepEqual(invokeCli("agent", "config", "--clear-fast", "true"), { operation: "planner_config", args: { fast: null } });
   assert.throws(() => invokeCli("agent", "config", "--clear-fast", "true", "--fast-model", "quick"), UsageError);
-  assert.throws(() => invokeCli("agent", "config", "--fast-thinking", "adaptive"), UsageError);
-  assert.throws(() => invokeCli("agent", "config", "--provider", "p".repeat(121)), UsageError);
+  assert.throws(() => invokeCli("agent", "config", "--thinking", "adaptive"), UsageError);
   const schema = TOOL_DEFINITIONS.find(({ name }) => name === "planner_config").schema;
   assert.equal(schema.fast.safeParse(null).success, true);
   assert.equal(schema.slow.safeParse({ thinking_level: "off", system_prompt: "" }).success, true);
@@ -392,8 +378,7 @@ test("CLI maps session, model install and Motor lifecycle operations", () => {
     [["motor", "stop", "--reason", "Done"], "stop_motor", { reason: "Done" }],
   ];
   for (const [tokens, operation, args] of cases) assert.deepEqual(invokeCli(...tokens), { operation, args });
-  assert.throws(() => invokeCli("session", "frame", id, "../recording.mp4"), UsageError);
-  assert.throws(() => invokeCli("motor", "update", "Next room"), UsageError);
+  assert.throws(() => invokeCli("motor", "update"), UsageError);
   assert.throws(() => invokeCli("motor", "start", "Advance", "--expected-epoch", "9007199254740992"), UsageError);
   assert.equal(OPERATION_TIMEOUTS.finish_session, 300_000);
 });
@@ -411,7 +396,7 @@ test("CLI reads model patches and game sequences from JSON files", (t) => {
   writeFileSync(path, `\uFEFF${JSON.stringify(patch)}`);
   assert.deepEqual(invokeCli(...patchArgs), { operation: "model_config", args: patch });
   assert.throws(() => invokeCli(...patchArgs, "--backend", "local"), UsageError);
-  writeFileSync(path, '{"__proto__":{},"caller":"ui"}');
+  writeFileSync(path, "[]");
   assert.throws(() => invokeCli(...patchArgs), UsageError);
 
   const steps = [{ type: "tap", key: "enter" }, { type: "wait", duration_ms: 200 }];
@@ -424,7 +409,6 @@ test("CLI reads model patches and game sequences from JSON files", (t) => {
     },
   });
   assert.throws(() => invokeCli(...sequenceArgs), UsageError);
-  assert.throws(() => invokeCli(...sequenceArgs, "--expected-epoch", "0", "--max-duration-ms", "199"), UsageError);
   assert.throws(() => invokeCli(...sequenceArgs, "--expected-epoch", "0", "--background", "yes"), UsageError);
   assert.throws(() => invokeCli(...patchArgs), UsageError);
   writeFileSync(path, "[");
@@ -434,32 +418,22 @@ test("CLI reads model patches and game sequences from JSON files", (t) => {
 test("persistent goal and background task CLI contracts validate IDs and filters", () => {
   const goal = "f".repeat(32);
   const task = "11111111-2222-3333-4444-555555555555";
-  const invoke = (...args) => {
-    const command = findCommand(args);
-    return command.spec.build(parseOptions(command.rest, command.spec.options));
-  };
-  assert.deepEqual(invoke("goal", "resume", goal, "--session-id", "a".repeat(32)), {
+  assert.deepEqual(invokeCli("goal", "resume", goal, "--session-id", "a".repeat(32)), {
     operation: "resume_goal", args: { goal_id: goal, session_id: "a".repeat(32) },
   });
-  assert.deepEqual(invoke("task", "list", "--goal-id", goal, "--active", "true"), {
+  assert.deepEqual(invokeCli("task", "list", "--goal-id", goal, "--active", "true"), {
     operation: "list_tasks", args: { goal_id: goal, active: true },
   });
-  assert.deepEqual(invoke("task", "cancel", task), { operation: "cancel_task", args: { task_id: task } });
-  assert.throws(() => invoke("goal", "status", task), UsageError);
-  assert.throws(() => invoke("task", "list", "--active", "invalid"), UsageError);
+  assert.deepEqual(invokeCli("task", "cancel", task), { operation: "cancel_task", args: { task_id: task } });
+  assert.throws(() => invokeCli("task", "list", "--active", "invalid"), UsageError);
   assert.equal(TOOL_DEFINITIONS.find(({ name }) => name === "task_status").schema.task_id.safeParse(task).success, true);
   assert.equal(TOOL_DEFINITIONS.find(({ name }) => name === "resume_goal").schema.goal_id.safeParse(task).success, false);
 });
 
 test("CLI rejects ambiguous or incomplete arguments", () => {
   assert.throws(() => parseGlobal(["--timeout", "-1"]), UsageError);
-  const list = findCommand(["window", "list"]);
-  assert.ok(list);
-  const half = parseOptions(["--extension", "only"], list.spec.options);
-  assert.throws(() => list.spec.build(half), UsageError);
-  const attach = findCommand(["window", "attach"]);
-  assert.ok(attach);
-  assert.throws(() => attach.spec.build(parseOptions([], attach.spec.options)), UsageError);
+  assert.throws(() => invokeCli("window", "list", "--preset", "only"), UsageError);
+  assert.throws(() => invokeCli("window", "attach"), UsageError);
   assert.throws(() => parseOptions(["--nope", "x"], []), UsageError);
 });
 

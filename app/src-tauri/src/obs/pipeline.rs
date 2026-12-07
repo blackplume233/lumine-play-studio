@@ -182,13 +182,20 @@ fn signature(bgra: &[u8], width: u32, height: u32) -> u64 {
     hash.finish()
 }
 
-pub(super) fn cursor_snapshot(frame: &Frame, bounds: (u32, u32)) -> Result<Option<(Vec<u8>, [u32; 2])>, String> {
-    let mut point = POINT::default();
-    // OBS opts into per-monitor DPI awareness before starting its HTTP threads.
-    if unsafe { GetCursorPos(&mut point) }.is_err() {
-        return Ok(None);
-    }
-    let Some((image, cursor_frame)) = cursor::render(frame, [point.x, point.y]) else {
+pub(super) fn annotated_snapshot(
+    frame: &Frame,
+    bounds: (u32, u32),
+    cursor: bool,
+    grid: bool,
+) -> Result<Option<(Vec<u8>, Option<[u32; 2]>)>, String> {
+    let physical = if cursor {
+        let mut point = POINT::default();
+        // OBS opts into per-monitor DPI awareness before starting its HTTP threads.
+        unsafe { GetCursorPos(&mut point) }.ok().map(|_| [point.x, point.y])
+    } else {
+        None
+    };
+    let Some((image, cursor_frame)) = cursor::render_snapshot(frame, physical, grid) else {
         return Ok(None);
     };
     let _apartment = Apartment::open()?;

@@ -184,6 +184,7 @@ async function fixture(t, reply, { protocol = 'lumine_sash', observe, serializeR
       const observation = { session_id: SESSION, frame_id, elapsed: native.elapsed(),
         file: `frames/${frame_id}.jpg`, image: 'anBlZw==', width: 40, height: 30 };
       if (options?.cursor) observation.cursor_frame = [20, 15];
+      if (options?.grid) observation.grid = true;
       observations.push(observation);
       return observation;
     }),
@@ -269,7 +270,9 @@ test('SASH holds the same objective prefix, refreshes it for a new objective, an
     assert.equal('action_only' in body, false);
   }
   assert.deepEqual(observations[0].cursor_frame, [20, 15]);
+  assert.equal(observations[0].grid, true, 'the model frame requests the planning coordinate grid');
   assert.equal(observations.at(-1).cursor_frame, undefined, 'the after frame is clean');
+  assert.equal(observations.at(-1).grid, undefined, 'the after frame omits grid overlay');
   assert.equal(turns.at(-1).auth, `Bearer ${TEST_BEARER}`);
   assert.equal(decisions.filter(({ phase }) => phase === 'response').length, 2);
   assert.equal(records.filter(({ type, state }) => type === 'telemetry' && state === 'slice').length, 84);

@@ -8,7 +8,7 @@ In Instant mode, always output actions only. In Adaptive Thinking mode, default 
 When thinking, prefix the action block with <|thought_start|>thought<|thought_end|>. Output the protocol string without newlines, quotes, or commentary.
 
 Start the action block with three integers for relative mouse movement and scrolling. Positive dx moves right, positive dy moves down, and positive wheel scrolls up. Then supply six groups of space-separated keys. Repeat a held key in every applicable slice. Put a tap in a single slice. Keep separators even when slices are empty.
-When a yellow crosshair and black ring appear, their center marks the current cursor. Aim at the visible control, click with LB, then check the result.
+When a yellow crosshair and black ring appear, their center marks the current cursor. Use the 0.1 normalized grid overlay (major ticks at 0.2/0.4/0.6/0.8) to judge relative dx/dy distance, aim at the target, click with LB, then check the result.
 
 **Valid keys**
 - Mouse: LB RB MB

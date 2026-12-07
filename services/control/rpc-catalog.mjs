@@ -224,9 +224,12 @@ export const RPC_CATALOG = [
   rpc('focus_game', 'execution', '尝试将当前附加的游戏窗口切换至前台', {
     session_id: SESSION_PARAM,
   }, { timeoutMs: 15_000 }),
-  rpc('execute_subgoal', 'execution', '委派小脑执行一个 1–8 步有界战术子目标', {
+  rpc('execute_subgoal', 'execution', '委派小脑执行一个有界战术子目标', {
     instruction: param('string', '有界战术子目标指令', { required: true }),
-    max_steps: param('integer', '最大执行步数（1–8，默认 4）'),
+    max_steps: param('integer', '最大执行步数（1–40）'),
+    max_seconds: param('number', '最长耗时（秒）'),
+    thinking_mode: param('string', '推理思考模式', { enum: ['adaptive', 'instant'] }),
+    reset: param('boolean', '是否重置上下文'),
     session_id: SESSION_PARAM,
   }, { timeoutMs: 180_000 }),
   rpc('stop_execution', 'execution', '停止当前执行并释放游戏输入', {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { UsageError, parseGlobal, parseOptions, type GlobalOptions, type ParsedGlobal } from "./cli-args.js";
-import { commandHelp, findCommand, groupCommands, groupHelp, topHelp, type Invocation } from "./cli-spec.js";
+import { UsageError, parseGlobal, type GlobalOptions, type ParsedGlobal } from "./cli-args.js";
+import { buildShortcutInvocation, commandHelp, findCommand, groupCommands, groupHelp, topHelp } from "./cli-spec.js";
 import { ControlClient, ControlError, type RpcOperationSpec } from "./control.js";
 import { redact } from "./redact.js";
 import {
@@ -135,24 +135,18 @@ async function main(argv: string[]): Promise<void> {
 
   const match = findCommand(commandTokens);
   if (match) {
+    const client = createClient(global);
     if (global.help || explicitHelp) {
-      process.stdout.write(`${commandHelp(match.spec)}\n`);
+      const rpcSpec = await lookupRpc(client, match.spec.operation, global).catch(() => undefined);
+      process.stdout.write(`${commandHelp(match.spec, rpcSpec)}\n`);
       return;
     }
-    const parsedOptions = parseOptions(match.rest, match.spec.options);
-    let invocation: Invocation;
-    try {
-      invocation = match.spec.build(parsedOptions);
-    } catch (error) {
-      if (error instanceof UsageError && !error.usage) {
-        error.usage = match.spec.usage;
-      }
-      throw error;
-    }
-    const result = await createClient(global).call(invocation.operation, invocation.args, {
-      timeoutMs: global.timeoutMs,
+    const rpcSpec = await lookupRpc(client, match.spec.operation, global);
+    const invocation = buildShortcutInvocation(match.spec, match.rest, rpcSpec);
+    const result = await client.call(invocation.operation, invocation.args, {
+      timeoutMs: global.timeoutMs ?? rpcSpec?.timeout_ms,
     });
-    emitResult(global.json, result, match.spec.format);
+    emitResult(global.json, result);
     return;
   }
 

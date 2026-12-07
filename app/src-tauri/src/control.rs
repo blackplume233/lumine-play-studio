@@ -524,8 +524,11 @@ fn agent() -> ureq::Agent {
 }
 
 fn data_dir(app: &AppHandle) -> Option<PathBuf> {
-    if let Some(data) = std::env::var_os("LUMINE_STUDIO_DATA") {
+    if let Some(data) = std::env::var_os("LUMINE_STUDIO_DATA").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(data));
+    }
+    if let Ok(home) = app.path().home_dir() {
+        return Some(home.join(".lumine-play-studio"));
     }
     app.path()
         .local_data_dir()

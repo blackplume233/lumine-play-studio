@@ -11,14 +11,139 @@ const RING_INNER_SQ: i32 = 11 * 11;
 const RING_OUTER_SQ: i32 = 13 * 13;
 const YELLOW: [u8; 4] = [0, 255, 255, 255];
 const BLACK: [u8; 4] = [0, 0, 0, 255];
+const GRID_MAJOR: [u8; 3] = [255, 240, 120];
+const GRID_MINOR: [u8; 3] = [255, 232, 160];
 
 pub(super) fn render(frame: &Frame, physical: [i32; 2]) -> Option<(BgraFrame, [u32; 2])> {
+    let (image, cursor) = render_snapshot(frame, Some(physical), false)?;
+    Some((image, cursor?))
+}
+
+pub(super) fn render_snapshot(frame: &Frame, physical: Option<[i32; 2]>, grid: bool) -> Option<(BgraFrame, Option<[u32; 2]>)> {
     let source = &frame.raw.image;
     let size = [frame.meta.width, frame.meta.height];
-    let cursor = project_cursor(physical, frame.meta.client_bbox, size)?;
+    let cursor = physical.and_then(|point| project_cursor(point, frame.meta.client_bbox, size));
+    if !grid && cursor.is_none() {
+        return None;
+    }
     let mut image = BgraFrame::new(source.width, source.height, source.bytes.clone());
-    draw_marker(&mut image, size, cursor);
+    if grid {
+        draw_planning_grid(&mut image);
+    }
+    if let Some(point) = cursor {
+        draw_marker(&mut image, size, point);
+    }
     Some((image, cursor))
+}
+
+fn blend_pixel(image: &mut BgraFrame, x: i32, y: i32, color: [u8; 3], alpha: u32) {
+    if x < 0 || y < 0 || x as u32 >= image.width || y as u32 >= image.height {
+        return;
+    }
+    let offset = (y as usize * image.width as usize + x as usize) * 4;
+    let inv = 256 - alpha;
+    for channel in 0..3 {
+        image.bytes[offset + channel] =
+            ((u32::from(image.bytes[offset + channel]) * inv + u32::from(color[channel]) * alpha) >> 8) as u8;
+    }
+    image.bytes[offset + 3] = 255;
+}
+
+fn glyph_bits(ch: char) -> Option<[u8; 5]> {
+    Some(match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        ',' => [0b000, 0b000, 0b000, 0b010, 0b100],
+        _ => return None,
+    })
+}
+
+fn draw_tag(image: &mut BgraFrame, x: i32, y: i32, text: &str, scale: i32, bg_alpha: u32, fg_alpha: u32) {
+    let chars: Vec<[u8; 5]> = text.chars().filter_map(glyph_bits).collect();
+    if chars.is_empty() {
+        return;
+    }
+    let width = chars.len() as i32 * 4 * scale - scale + 2 * scale;
+    let height = 5 * scale + 2 * scale;
+    for dy in 0..height {
+        for dx in 0..width {
+            blend_pixel(image, x + dx, y + dy, [0, 0, 0], bg_alpha);
+        }
+    }
+    for (idx, bits) in chars.iter().enumerate() {
+        let gx = x + scale + idx as i32 * 4 * scale;
+        let gy = y + scale;
+        for (row, &mask) in bits.iter().enumerate() {
+            for col in 0..3 {
+                if (mask >> (2 - col)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            blend_pixel(image, gx + col * scale + sx, gy + row as i32 * scale + sy, GRID_MAJOR, fg_alpha);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn draw_planning_grid(image: &mut BgraFrame) {
+    let w = image.width as i32;
+    let h = image.height as i32;
+    if w < 10 || h < 10 {
+        return;
+    }
+    for step in 1..=9 {
+        let x = (step * image.width as usize / 10) as i32;
+        let y = (step * image.height as usize / 10) as i32;
+        let major = step % 2 == 0;
+        for row in 0..h {
+            if major {
+                blend_pixel(image, x - 1, row, [0, 0, 0], 56);
+                blend_pixel(image, x, row, GRID_MAJOR, 120);
+            } else if (row / 4) % 2 == 0 {
+                blend_pixel(image, x, row, GRID_MINOR, 64);
+            }
+        }
+        for col in 0..w {
+            if major {
+                blend_pixel(image, col, y - 1, [0, 0, 0], 56);
+                blend_pixel(image, col, y, GRID_MAJOR, 120);
+            } else if (col / 4) % 2 == 0 {
+                blend_pixel(image, col, y, GRID_MINOR, 64);
+            }
+        }
+    }
+    if image.width < 200 || image.height < 120 {
+        return;
+    }
+    let scale = if image.height >= 480 { 2 } else { 1 };
+    for step in 1..=9 {
+        let x = (step * image.width as usize / 10) as i32;
+        let y = (step * image.height as usize / 10) as i32;
+        let label = format!("0.{step}");
+        draw_tag(image, x + 3, 4, &label, scale, 108, 224);
+        draw_tag(image, 4, y + 3, &label, scale, 108, 224);
+    }
+    if image.width >= 640 && image.height >= 360 {
+        for sy in [2, 4, 6, 8] {
+            let y = (sy * image.height as usize / 10) as i32;
+            for sx in [2, 4, 6, 8] {
+                let x = (sx * image.width as usize / 10) as i32;
+                let tag = format!(".{sx},.{sy}");
+                draw_tag(image, x + 4, y + 4, &tag, 1, 96, 200);
+            }
+        }
+    }
 }
 
 fn project_cursor([x, y]: [i32; 2], [left, top, right, bottom]: [i32; 4], [width, height]: [u32; 2]) -> Option<[u32; 2]> {
@@ -156,5 +281,15 @@ mod tests {
         assert_eq!(pixel(&raw.image, 40, 40), BACKGROUND);
         assert_eq!(archived.jpeg.as_slice(), &[1, 2, 3]);
         assert!(render(archived, [-220, 140]).is_none());
+
+        let (both, both_cursor) = render_snapshot(archived, Some([-260, 140]), true).unwrap();
+        assert_eq!(both_cursor, Some([20, 20]));
+        assert_eq!(pixel(&both, 40, 40), YELLOW);
+        assert_ne!(pixel(&both, 16, 0), BACKGROUND);
+        assert_eq!(pixel(&raw.image, 16, 0), BACKGROUND);
+
+        let (grid_only, none_cursor) = render_snapshot(archived, Some([-220, 140]), true).unwrap();
+        assert_eq!(none_cursor, None);
+        assert_ne!(pixel(&grid_only, 16, 0), BACKGROUND);
     }
 }

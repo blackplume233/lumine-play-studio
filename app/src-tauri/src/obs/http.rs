@@ -104,6 +104,7 @@ fn handle(
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut evidence = false;
     let mut cursor = false;
+    let mut grid = false;
     let mut authorized = None;
     for param in query.split('&') {
         match param.split_once('=') {
@@ -113,6 +114,7 @@ fn handle(
             Some(("token", _)) => authorized = Some(false),
             Some(("evidence", "1")) => evidence = true,
             Some(("cursor", "1")) => cursor = true,
+            Some(("grid", "1")) => grid = true,
             _ => {}
         }
     }
@@ -164,14 +166,17 @@ fn handle(
                 }
             };
             let Some(frame) = frame else { return frame_unavailable(&mut socket) };
-            if cursor {
-                match pipeline::cursor_snapshot(&frame, bounds) {
+            if cursor || grid {
+                match pipeline::annotated_snapshot(&frame, bounds, cursor, grid) {
                     Ok(Some((jpeg, cursor_frame))) => {
                         if !state.0.lock().unwrap().frame_is_live(&frame) {
                             return frame_unavailable(&mut socket);
                         }
                         let meta = FrameMetadata { bytes: jpeg.len(), ..frame.meta.clone() };
-                        let header = frame_header(&CursorMetadata { meta, cursor_frame })?;
+                        let header = match cursor_frame {
+                            Some(cursor_frame) => frame_header(&CursorMetadata { meta, cursor_frame })?,
+                            None => frame_header(&meta)?,
+                        };
                         return reply(&mut socket, "200 OK", "image/jpeg", &jpeg, Some(&header));
                     }
                     Ok(None) => {}

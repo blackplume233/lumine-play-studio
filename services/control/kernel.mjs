@@ -1574,7 +1574,7 @@ export class Kernel extends EventEmitter {
       ? result.after_frame_id : undefined;
     if (result.code === 'frame_unavailable' && result.input_sent === true && afterId === undefined) {
       try {
-        const obs = await this.session.request('observe', { session_id: id, caller: 'system', wait_ms: 800 }, 1500);
+        const obs = await this.session.request('observe', { session_id: id, caller: 'system', wait_ms: 800, grid: true }, 1500);
         if (obs && Number.isSafeInteger(obs.frame_id) && obs.frame_id >= 0 && typeof obs.file === 'string' && obs.file) {
           this.#acceptObservation(id, obs);
           const file = obs.file.replaceAll('\\', '/');
@@ -2527,7 +2527,7 @@ export class Kernel extends EventEmitter {
         let observation;
         try {
           observation = await this.session.request('observe', { session_id, caller,
-            wait_ms: OBSERVE_WAIT_MS, ...(signal ? { signal } : {}) });
+            wait_ms: OBSERVE_WAIT_MS, grid: true, ...(signal ? { signal } : {}) });
         } catch (error) {
           if (error?.name === 'AbortError' || signal?.aborted) throw error;
           if (error?.code === 'stale_session') throw new ControlError('stale_session', error.message, 409);
