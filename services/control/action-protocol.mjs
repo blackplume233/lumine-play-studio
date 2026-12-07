@@ -76,6 +76,8 @@ export function parseCerebellumSignal(thought) {
   if (typeof thought !== 'string') return null;
   const text = thought.trim();
   if (!text) return null;
+  const fail = text.match(/^(?:\[\s*(?:FAIL|失败)\s*\]|(?:FAIL|失败)\s*[:：])\s*(.*)$/is);
+  if (fail) return { kind: 'goal_failed', message: (fail[1] || text).trim().slice(0, 500) };
   const help = text.match(/^(?:\[\s*(?:HELP|求助)\s*\]|(?:HELP|求助)\s*[:：])\s*(.*)$/is);
   if (help) return { kind: 'help_request', message: (help[1] || text).trim().slice(0, 500) };
   const done = text.match(/^(?:\[\s*(?:DONE|已完成)\s*\]|(?:DONE|已完成)\s*[:：])\s*(.*)$/is);

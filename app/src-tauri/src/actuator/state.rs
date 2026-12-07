@@ -1050,7 +1050,7 @@ impl State {
             run.lease_revision = self.arbiter.revision;
         }
         let visible_ui = self.context.visible && self.context.mode == Mode::UiCursorFree;
-        if continuous && current && record.get("idle").is_some() && self.motor.step(idle, visible_ui) {
+        if continuous && current && record.get("idle").is_some() && self.motor.step(idle, visible_ui && !self.motor.allow_ui) {
             let frame_id = record["frame_id"].as_u64();
             if visible_ui && !self.motor.allow_ui {
                 self.context.mode = Mode::ModalDialogue;

@@ -48,6 +48,24 @@ const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const GAME_INPUT = new Set([...MOTOR_COMMANDS, ...SEMANTIC_TOOLS]);
 const MAX_HELPER_HISTORY = 24;
 
+function evaluateGoalPrecondition(precondition, context) {
+  if (!precondition) return { ok: true };
+  const mode = context?.runtime?.interaction_mode;
+  const visible = context?.runtime?.cursor_state?.visible;
+  if (precondition.mode && precondition.mode !== 'any') {
+    if (precondition.mode === 'ui' && mode !== 'ui_cursor_free') {
+      return { ok: false, reason: `前置条件不满足：期望界面模式 ui_cursor_free，当前为 ${mode ?? 'unknown'}` };
+    }
+    if (precondition.mode === '3d' && mode !== '3d_camera') {
+      return { ok: false, reason: `前置条件不满足：期望大世界模式 3d_camera，当前为 ${mode ?? 'unknown'}` };
+    }
+  }
+  if (typeof precondition.cursor_visible === 'boolean' && visible !== precondition.cursor_visible) {
+    return { ok: false, reason: `前置条件不满足：期望鼠标可见性=${precondition.cursor_visible}，当前=${visible}` };
+  }
+  return { ok: true };
+}
+
 function validateGameOperation(operation, args) {
   try { return validateGameTool(operation, args); }
   catch (error) { throw new ControlError('invalid_argument', error.message); }
@@ -1216,6 +1234,8 @@ export class Kernel extends EventEmitter {
     const motor = this.#motor;
     if (!motor || record.session_id !== motor.session || record.motor_id !== motor.id || !this.#motorCurrent(motor)) return;
     if (record.signal?.kind === 'goal_done') {
+      const doneNode = motor.nodes.get(motor.activeGoalId);
+      if (doneNode) doneNode.status = 'completed';
       motor.history.push({
         goal_id: motor.activeGoalId, instruction: motor.currentInstruction, status: 'completed',
         frame_id: record.frame_id ?? null, summary: record.signal.message, completed_at: Date.now(),
@@ -1223,9 +1243,16 @@ export class Kernel extends EventEmitter {
       if (motor.history.length > 16) motor.history.shift();
       if (motor.queue.length > 0) {
         if (motor.advancing) return;
+        const readyIndex = motor.queue.findIndex((item) =>
+          (item.depends_on ?? []).every((dep) => motor.nodes.get(dep)?.status === 'completed'));
+        if (readyIndex < 0) {
+          void this.#failGoalSequence(motor, motor.queue[0], 'dependency_blocked',
+            '后续排队目标存在未完成或不可达的前置依赖', record.frame_id);
+          return;
+        }
         motor.advancing = true;
-        const next = motor.queue.shift();
-        void this.#advanceQueuedGoal(motor, next).finally(() => {
+        const [next] = motor.queue.splice(readyIndex, 1);
+        void this.#advanceQueuedGoal(motor, next, record.frame_id).finally(() => {
           if (this.#motor === motor) motor.advancing = false;
         }).catch(() => {});
         return;
@@ -1240,6 +1267,13 @@ export class Kernel extends EventEmitter {
       this.#tasks.signal({ type: 'state', session_id: motor.session, event: 'cerebellum_goal_done',
         reason: record.signal.message, frame_id: record.frame_id });
       this.#publishLatest(motor.session);
+      return;
+    }
+    if (record.signal?.kind === 'goal_failed') {
+      const failedNode = motor.nodes.get(motor.activeGoalId) ?? {
+        goal_id: motor.activeGoalId, instruction: motor.currentInstruction, status: 'failed',
+      };
+      void this.#failGoalSequence(motor, failedNode, 'goal_failed', record.signal.message || '小脑报告子目标执行失败', record.frame_id);
       return;
     }
     if (record.signal?.kind === 'help_request') {
@@ -1259,23 +1293,106 @@ export class Kernel extends EventEmitter {
     }
   }
 
-  async #advanceQueuedGoal(motor, next) {
+  async #failGoalSequence(motor, failedGoal, code, reason, frameId) {
+    if (!motor || motor.failingSequence || !this.#motorCurrent(motor)) return;
+    motor.failingSequence = true;
+    try {
+      const dropped = motor.queue.splice(0).map((item) => {
+        item.status = 'cancelled';
+        return { goal_id: item.goal_id, instruction: item.instruction, status: 'cancelled' };
+      });
+      if (failedGoal) {
+        failedGoal.status = 'failed';
+        const stored = motor.nodes.get(failedGoal.goal_id);
+        if (stored) stored.status = 'failed';
+      }
+      const failedSummary = {
+        goal_id: failedGoal?.goal_id ?? motor.activeGoalId,
+        instruction: failedGoal?.instruction ?? motor.currentInstruction,
+        status: 'failed',
+        reason,
+        frame_id: frameId ?? null,
+        ended_at: Date.now(),
+      };
+      motor.history.push(failedSummary);
+      if (motor.history.length > 16) motor.history.shift();
+      this.#timeline('control', {
+        type: 'cerebellum_sequence_failed', source: 'strategic_goal', motor_id: motor.id,
+        code, reason, failed_goal: failedSummary, dropped_count: dropped.length, frame_id: frameId ?? null,
+      }, motor.session);
+      if (motor.submitted) {
+        await this.#motorRequest('stop_motor', motor, { caller: motor.caller, source: motor.source, reason }).catch(() => {});
+      }
+      if (this.#motor === motor) this.#clearMotor(motor, 'failed', { stop_reason: code, reason });
+      const payload = {
+        type: 'cerebellum_goal_failed',
+        session_id: motor.session,
+        goal_id: motor.trace?.goal_id,
+        motor_id: motor.id,
+        code,
+        reason,
+        failed_goal: failedSummary,
+        dropped_goals: dropped,
+        frame_id: frameId ?? null,
+      };
+      this.#wakeGoal(this.#safe(payload));
+      this.#tasks.signal({ type: 'state', session_id: motor.session, event: 'cerebellum_goal_failed', reason, frame_id: frameId ?? null });
+      this.#publishLatest(motor.session);
+    } finally {
+      motor.failingSequence = false;
+    }
+  }
+
+  async #advanceQueuedGoal(motor, next, frameId) {
     try {
       const context = await this.#gameContext(motor.session, motor.caller);
       if (!this.#motorCurrent(motor)) return;
+      const precheck = evaluateGoalPrecondition(next.precondition, context);
+      if (!precheck.ok) {
+        await this.#failGoalSequence(motor, next, 'precondition_failed', precheck.reason, frameId);
+        return;
+      }
       await this.#gameOperation('update_goal', {
         session_id: motor.session,
         instruction: next.instruction,
         expected_epoch: context.runtime.world_epoch,
         clear_queue: false,
-      }, motor.caller, motor.signal, { source: motor.source, goalId: motor.trace?.goal_id, trace: motor.trace });
+      }, motor.caller, motor.signal, { source: motor.source, goalId: motor.trace?.goal_id, trace: motor.trace, goalNodeId: next.goal_id, advancingFromDone: true });
       if (!this.#motorCurrent(motor)) return;
+      next.status = 'active';
       this.#timeline('control', { type: 'cerebellum_goal_advanced', source: 'strategic_goal', motor_id: motor.id,
         goal_id: next.goal_id, instruction: next.instruction, remaining: motor.queue.length }, motor.session);
       this.#publishLatest(motor.session);
-    } catch {
-      if (this.#motorCurrent(motor)) motor.queue.unshift(next);
+    } catch (error) {
+      if (this.#motorCurrent(motor)) {
+        await this.#failGoalSequence(motor, next, error?.code ?? 'advance_failed', error?.message ?? '连续目标推进失败', frameId);
+      }
     }
+  }
+
+  #buildGoalNodes(fields, anchorId) {
+    const raw = fields.goals?.length
+      ? fields.goals
+      : [{ instruction: fields.instruction }];
+    const nodes = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      const item = raw[i];
+      const goal_id = item.id ?? randomUUID();
+      const deps = item.depends_on !== undefined
+        ? [...item.depends_on]
+        : (i === 0 ? (anchorId ? [anchorId] : []) : [nodes[i - 1].goal_id]);
+      nodes.push({
+        goal_id,
+        instruction: item.instruction,
+        depends_on: deps,
+        ...(item.precondition && { precondition: item.precondition }),
+        status: 'pending',
+        position: fields.position ?? 'back',
+        ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
+        added_at: Date.now(),
+      });
+    }
+    return nodes;
   }
 
   async #addGoal(args, caller, signal, options = {}) {
@@ -1283,18 +1400,39 @@ export class Kernel extends EventEmitter {
     const session = this.#sessionMatch(fields.session_id);
     const source = options.source ?? 'strategic_brain';
     if (!this.#motor) {
+      const nodes = this.#buildGoalNodes(fields, null);
+      const [first, ...rest] = nodes;
+      if (first.precondition) {
+        const context = await this.#gameContext(session, caller);
+        const precheck = evaluateGoalPrecondition(first.precondition, context);
+        if (!precheck.ok) {
+          throw new ControlError('precondition_failed', precheck.reason, 409);
+        }
+      }
       const started = await this.#gameOperation('start_motor', {
         session_id: session,
-        instruction: fields.instruction,
+        instruction: first.instruction,
         allow_ui: fields.allow_ui ?? true,
         ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
         ...(fields.expected_epoch !== undefined && { expected_epoch: fields.expected_epoch }),
-      }, caller, signal, { ...options, source, htnManaged: true });
+      }, caller, signal, { ...options, source, htnManaged: true, goalNodeId: first.goal_id });
+      if (this.#motor) {
+        first.status = 'active';
+        this.#motor.nodes.set(first.goal_id, first);
+        for (const node of rest) {
+          if (this.#motor.nodes.has(node.goal_id)) {
+            throw new ControlError('invalid_argument', `重复目标标识：${node.goal_id}`);
+          }
+          this.#motor.nodes.set(node.goal_id, node);
+          this.#motor.queue.push(node);
+        }
+      }
       return {
         ...started,
         queued: false,
-        queue: [],
-        active_goal: this.#motor ? { goal_id: this.#motor.activeGoalId, instruction: fields.instruction } : null,
+        added: nodes.map((n) => ({ ...n })),
+        queue: rest.map((n) => ({ ...n })),
+        active_goal: this.#motor ? { goal_id: first.goal_id, instruction: first.instruction } : null,
       };
     }
     await this.#ensureDelegate(caller, session);
@@ -1302,27 +1440,48 @@ export class Kernel extends EventEmitter {
     if (!this.#motorCurrent(motor)) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
     if (fields.allow_ui !== undefined) motor.allowUi = fields.allow_ui;
     motor.htnManaged = true;
-    if (fields.position === 'replace') {
-      return this.#resetGoal({ ...fields, clear_queue: false }, caller, signal, options);
+    const nodes = this.#buildGoalNodes(fields, fields.position === 'back' ? (motor.queue.at(-1)?.goal_id ?? motor.activeGoalId) : null);
+    for (const node of nodes) {
+      if (motor.nodes.has(node.goal_id)) {
+        throw new ControlError('invalid_argument', `目标标识已存在：${node.goal_id}`);
+      }
+      for (const dep of node.depends_on) {
+        if (motor.nodes.get(dep)?.status === 'failed') {
+          throw new ControlError('precondition_failed', `前置依赖目标 ${dep} 已失败，无法追加`, 409);
+        }
+      }
     }
-    const item = {
-      goal_id: randomUUID(),
-      instruction: fields.instruction,
-      status: 'pending',
-      position: fields.position ?? 'back',
-      ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
-      added_at: Date.now(),
-    };
-    if (item.position === 'front') motor.queue.unshift(item);
-    else motor.queue.push(item);
+    if (fields.position === 'replace') {
+      const [first, ...rest] = nodes;
+      first.depends_on = [];
+      const res = await this.#resetGoal({
+        session_id: session,
+        instruction: first.instruction,
+        clear_queue: true,
+        allow_ui: fields.allow_ui,
+        thinking_mode: fields.thinking_mode,
+      }, caller, signal, { ...options, goalNodeId: first.goal_id });
+      if (this.#motor === motor) {
+        for (const node of rest) {
+          motor.nodes.set(node.goal_id, node);
+          motor.queue.push(node);
+        }
+      }
+      return { ...res, added: nodes.map((n) => ({ ...n })), queue: motor.queue.map((q) => ({ ...q })) };
+    }
+    for (const node of nodes) motor.nodes.set(node.goal_id, node);
+    if (fields.position === 'front') motor.queue.unshift(...nodes);
+    else motor.queue.push(...nodes);
     this.#timeline('control', { type: 'add_goal', source: 'strategic_goal', motor_id: motor.id,
-      ...item, queue_length: motor.queue.length }, session);
+      goal_id: nodes[0].goal_id, instruction: nodes.map((n) => n.instruction).join(' -> '),
+      added_count: nodes.length, queue_length: motor.queue.length }, session);
     this.#publishLatest(session);
     return {
       motor_id: motor.id,
       state: motor.paused ? 'paused' : 'running',
       queued: true,
-      goal: item,
+      goal: nodes[0],
+      added: nodes.map((n) => ({ ...n })),
       queue: motor.queue.map((q) => ({ ...q })),
       input_sent: false,
     };
@@ -1538,9 +1697,9 @@ export class Kernel extends EventEmitter {
     const motor = operation === 'start_motor'
       ? {
           id: trace.motor_id ?? randomUUID(), authority, session, caller, signal, trace, source, ready: false,
-          allowUi: Boolean(fields.allow_ui), activeGoalId: randomUUID(), currentInstruction: fields.instruction,
-          goalStartedAt: Date.now(), queue: [], history: [], thoughts: [], helpRequest: null, paused: false, advancing: false,
-          htnManaged: Boolean(options.htnManaged),
+          allowUi: Boolean(fields.allow_ui), activeGoalId: options.goalNodeId ?? randomUUID(), currentInstruction: fields.instruction,
+          goalStartedAt: Date.now(), queue: [], nodes: new Map(), history: [], thoughts: [], helpRequest: null, paused: false,
+          advancing: false, failingSequence: false, htnManaged: Boolean(options.htnManaged),
         }
       : this.#motor;
     if (MOTOR_COMMANDS.has(operation) && !motor) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
@@ -1625,17 +1784,28 @@ export class Kernel extends EventEmitter {
         }
       }
       if (operation === 'update_goal' && this.#motorCurrent(motor)) {
-        motor.history.push({
-          goal_id: motor.activeGoalId, instruction: motor.currentInstruction,
-          status: 'replaced', ended_at: Date.now(),
-        });
-        if (motor.history.length > 16) motor.history.shift();
-        motor.activeGoalId = randomUUID();
+        if (!options.advancingFromDone) {
+          const prev = motor.nodes.get(motor.activeGoalId);
+          if (prev && prev.status === 'active') prev.status = 'replaced';
+          motor.history.push({
+            goal_id: motor.activeGoalId, instruction: motor.currentInstruction,
+            status: 'replaced', ended_at: Date.now(),
+          });
+          if (motor.history.length > 16) motor.history.shift();
+        }
+        motor.activeGoalId = options.goalNodeId ?? randomUUID();
+        if (!motor.nodes.has(motor.activeGoalId)) {
+          motor.nodes.set(motor.activeGoalId, { goal_id: motor.activeGoalId, instruction: fields.instruction, status: 'active' });
+        } else {
+          motor.nodes.get(motor.activeGoalId).status = 'active';
+        }
         motor.currentInstruction = fields.instruction;
         motor.goalStartedAt = Date.now();
         motor.helpRequest = null;
         this.#cerebellumHelp = null;
-        if (fields.clear_queue === true) motor.queue = [];
+        if (fields.clear_queue === true) {
+          for (const item of motor.queue.splice(0)) { item.status = 'cancelled'; }
+        }
         if (this.#lastMotor?.motor_id === motor.id) {
           this.#lastMotor.instruction = fields.instruction;
         }
@@ -1813,6 +1983,11 @@ export class Kernel extends EventEmitter {
           .catch(() => {});
       } else if (event === 'motor_stalled' && reason === 'no_input' && (this.#motor.allowUi || this.#motor.htnManaged)) {
         const motor = this.#motor;
+        if (motor.htnManaged) {
+          void this.#failGoalSequence(motor, motor.nodes.get(motor.activeGoalId), 'motor_stalled',
+            '小脑连续多步无有效输入，当前目标序列失败并唤醒大脑重新规划', frame_id);
+          return;
+        }
         const help = {
           id: randomUUID(), kind: 'stalled',
           message: '小脑连续多步无有效输入，请求大脑协助确认或调整目标',

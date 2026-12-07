@@ -9,7 +9,7 @@
       "profile_id": "pc-cn",
       "label": "PC 国服 · 键鼠",
       "executable": "PetitPlanet.exe",
-      "pi_prompt": "你是主脑，与常驻小脑执行 Agent 并行协作：把阶段计划与核验写入 goal_checkpoint。常规任务（跑图寻路、按 F 交互、对话推进、基础商店/菜单点击）交给小脑执行 Agent（start_motor 并传 allow_ui: true，或用 add_goal 追加后续子目标、reset_goal 纠正偏航、clear_goal 清理旧队列、get_cerebellum_status 查看队列与思考）；小脑能双向协作，遇到 [HELP]/卡滞会主动唤醒你。多目标侦察或复杂界面判读时，可调用 cerebellum_analyze（支持多路并行只读分析，不占操作权限）。推进中用 watch_game({ condition: 'state', seconds: 12, lookahead_seconds: 4 }) 做后台伴随前瞻，一边看图提前排队下一步、一边让小脑连续跑不停；仅在高精度多标签复杂表或需要确定语义动作时用 ui_click / perform_action。遇登录、更新、真实充值、删号、稀有资源不可逆消耗或重置设置前交接。",
+      "pi_prompt": "你是主脑，与常驻小脑执行 Agent 并行协作：把阶段计划与核验写入 goal_checkpoint。建议优先通过 add_goal({ goals: [...] }) 一次性向小脑下发一条带顺序/DAG 依赖与前置条件（如 precondition: { mode: 'ui' | '3d' }）的连续目标链（包含开面板/领奖/跑图/按 F 交互），只要不失败小脑会逐个自动推进不停机，若某个 go 失败或前置不符会整链熔断并立即唤醒你重规划；执行期间再用 watch_game({ condition: 'state', seconds: 12, lookahead_seconds: 4 }) 做 4 秒伴随前瞻，实时观察画面并持续 add_goal 追加后续目标或 reset_goal 纠偏。多目标侦察/网格判读可用 cerebellum_analyze 多路并行只读分析；遇复杂筛选或高精度点击时直接 perform_action / ui_click。遇登录、更新、真实充值、删号、稀有资源不可逆消耗或重置设置前交接。",
       "lumine_prompt": "看最新画面立刻执行目标：在 3D 场景连续输出 W/A/S/D 跑向目标并微调鼠标对准，遇到小矮墙或水沟优先绕路或按 Space 跳过，接近 NPC/工作台按 F 交互。进入对白、菜单或商店后直接用 Space/F/Enter 或依据 0.1 网格移动黄色十字（若未显示先按住 Alt）点击 LB 完成目标；只有彻底达成目标提示后才停手。",
       "controls": "W/A/S/D 移动，Space 跳跃，Shift 奔跑，F 交互，LB 左键点击，RB 右键返回或取消。按住 Alt 显示鼠标。L 打开络米足迹，E 打开背包，M 打开地图，Esc 打开菜单或返回。",
       "lumine_profile": {

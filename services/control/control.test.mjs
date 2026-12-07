@@ -128,7 +128,10 @@ async function fakeSession(t, { data, service }) {
         input_sent: false,
       };
       case 'get_game_context': return { session_id: sessionId, static: {}, capabilities: {},
-        runtime: { world_epoch: fixture.worldEpoch }, motor: motor ? { state: 'running', request_id: motor } : { state: 'stopped' } };
+        runtime: { world_epoch: fixture.worldEpoch,
+          ...(fixture.interactionMode && { interaction_mode: fixture.interactionMode }),
+          ...(fixture.cursorVisible !== undefined && { cursor_state: { visible: fixture.cursorVisible } }) },
+        motor: motor ? { state: 'running', request_id: motor } : { state: 'stopped' } };
       case 'start_motor':
       case 'update_goal':
       case 'pause_motor':
@@ -2041,4 +2044,76 @@ test('HTN Cerebellum agent supports allow_ui, add_goal/reset_goal/clear_goal, tw
   pi.finish({ text: 'Yielding for lookahead' });
   const wakePrompt = await wakePromise;
   assert.match(wakePrompt, /lookahead/);
+});
+
+test('batch add_goal enforces DAG dependencies, precondition guards, cycle checks, and fail-fast cancellation', { timeout: 5000 }, async (t) => {
+  const { validateGameTool } = await import('./game-tools.mjs');
+  assert.throws(() => validateGameTool('add_goal', {
+    goals: [
+      { id: 'a', instruction: 'Step A', depends_on: ['b'] },
+      { id: 'b', instruction: 'Step B', depends_on: ['a'] },
+    ],
+  }), /环|自环/);
+
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  session.interactionMode = 'ui_cursor_free';
+  session.cursorVisible = true;
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  await call('delegate_goal', { text: 'Batch DAG mission' }, ui);
+  await pi.prompted;
+
+  // Launch batch DAG: g1 (ui) -> g2 (expects 3d_camera) -> g3 (depends on g2)
+  const batch = await pi.tool('add_goal', {
+    goals: [
+      { id: 'g1', instruction: 'Close panel', precondition: { mode: 'ui', cursor_visible: true } },
+      { id: 'g2', instruction: 'Walk to NPC', depends_on: ['g1'], precondition: { mode: '3d' } },
+      { id: 'g3', instruction: 'Interact with NPC', depends_on: ['g2'] },
+    ],
+  });
+  assert.equal(batch.result.added.length, 3);
+  assert.equal(batch.result.queue.length, 2);
+  const motorId = batch.result.motor_id;
+
+  // Transition to 3D mode -> g1 completes -> g2 precondition passes and advances automatically
+  session.interactionMode = '3d_camera';
+  service.kernel.session.emit('record', {
+    type: 'cerebellum_signal',
+    session_id: sessionId,
+    motor_id: motorId,
+    goal_epoch: 1,
+    frame_id: 2,
+    signal: { kind: 'goal_done', message: 'Panel closed' },
+    thought: '[DONE] Panel closed',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(session.requests.some(({ op, instruction }) => op === 'update_goal' && instruction === 'Walk to NPC'));
+
+  // Dynamically append g4 while g2 is executing, then signal [FAIL] on g2 -> whole remaining chain drops & wakes Brain
+  await pi.tool('add_goal', { goals: [{ id: 'g4', instruction: 'Celebrate', depends_on: ['g3'] }] });
+  const failWake = new Promise((resolve) => {
+    const origRequest = service.kernel.planner.request.bind(service.kernel.planner);
+    t.mock.method(service.kernel.planner, 'request', async (op, args) => {
+      if (op === 'prompt' && String(args?.text ?? '').includes('cerebellum_goal_failed')) resolve(args.text);
+      return origRequest(op, args);
+    });
+  });
+  pi.finish({ text: 'Waiting for DAG' });
+  service.kernel.session.emit('record', {
+    type: 'cerebellum_signal',
+    session_id: sessionId,
+    motor_id: motorId,
+    goal_epoch: 2,
+    frame_id: 3,
+    signal: { kind: 'goal_failed', message: 'NPC unreachable' },
+    thought: '[FAIL] NPC unreachable',
+  });
+  const wakeText = await failWake;
+  assert.match(wakeText, /cerebellum_goal_failed/);
+  assert.match(wakeText, /dropped_goals/);
+  assert.equal((await call('get_cerebellum_status')).body.result.executor.state, 'failed');
 });

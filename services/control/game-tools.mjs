@@ -120,13 +120,41 @@ export const GAME_TOOLS = [
     thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
     allow_ui: { type: 'boolean', description: '是否允许小脑在界面模式（ui_cursor_free）下继续自主移动并点击界面（默认 false）。' },
   }, ['instruction']),
-  gameTool('add_goal', '向常驻小脑执行 Agent 的 HTN 目标队列追加或插队子目标；若小脑尚未启动则自动以该目标启动（默认 allow_ui:true）。支持持续排队与无缝接续执行。', {
+  gameTool('add_goal', '向常驻小脑执行 Agent 批量下发连续 HTN 目标或单个子目标（支持 goals DAG 依赖图与 precondition 前置预设判断）。执行器会按依赖图连续迭代执行不中断；任一 go 失败或前置不满足时整体熔断并唤醒大脑。未启动时自动以首个 go 启动（默认 allow_ui:true）。', {
     instruction,
+    goals: {
+      type: 'array', minItems: 1, maxItems: 16,
+      description: '批量连续子目标 DAG 列表（默认按数组顺序依赖前一节点，也可显式指定 id、depends_on 与 precondition 提前预设判断）',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', minLength: 1, maxLength: 64, description: '可选：节点标识，供后续节点 depends_on 引用' },
+          instruction: { type: 'string', minLength: 1, maxLength: 2000, description: '该阶段小脑执行指令' },
+          depends_on: {
+            type: 'array', minItems: 0, maxItems: 8,
+            items: { type: 'string', minLength: 1, maxLength: 64 },
+            description: '依赖的前置 go id；省略时在批量列表中默认依赖上一项',
+          },
+          precondition: {
+            type: 'object',
+            description: '进入该 go 前的程序前置预设判断，不满足则触发整链失败并唤醒大脑',
+            properties: {
+              mode: { type: 'string', enum: ['ui', '3d', 'any'], description: '要求游戏处于界面模式 ui、大世界 3D 模式 3d 或任意 any' },
+              cursor_visible: { type: 'boolean', description: '要求当前鼠标光标是否可见' },
+            },
+            required: [],
+            additionalProperties: false,
+          },
+        },
+        required: ['instruction'],
+        additionalProperties: false,
+      },
+    },
     position: { type: 'string', enum: ['back', 'front', 'replace'], default: 'back', description: 'back 追加到队尾（默认），front 插到队首（下一阶段执行），replace 立即替换当前目标' },
     expected_epoch: expectedEpoch,
     thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
     allow_ui: { type: 'boolean', description: '是否允许小脑自主处理 UI（仅自动启动小脑时生效，默认 true）' },
-  }, ['instruction']),
+  }),
   gameTool('reset_goal', '立即重设常驻小脑执行 Agent 当前目标（默认同时清空旧待办队列），用于伴随前瞻纠正偏航或响应小脑求助；小脑未启动时自动启动。expected_epoch 可选。', {
     instruction,
     clear_queue: { type: 'boolean', default: true, description: '重设当前目标时是否清空待执行队列（默认 true）' },
@@ -186,7 +214,7 @@ function validateObject(schema, value, path) {
     const field = Object.hasOwn(value, name) ? value[name] : undefined;
     const fieldPath = `${path}.${name}`;
     if (field !== undefined) result[name] = validateValue(property, field, fieldPath);
-    else if (schema.required.includes(name)) throw new TypeError(`${fieldPath} 为必填参数`);
+    else if (schema.required?.includes(name)) throw new TypeError(`${fieldPath} 为必填参数`);
     else if (property.default !== undefined) result[name] = property.default;
   }
   return result;
@@ -239,6 +267,45 @@ export function validateGameTool(name, args) {
     if (validated[field] === undefined) continue;
     validated[field] = validated[field].trim();
     if (!validated[field]) throw new TypeError(`${name}.${field} 不能为空`);
+  }
+  if (name === 'add_goal') {
+    if (!validated.instruction && !validated.goals?.length) {
+      throw new TypeError('add_goal 需要至少提供 instruction 或 goals 之一');
+    }
+    if (validated.goals) {
+      const seen = new Set();
+      const edges = new Map();
+      for (const item of validated.goals) {
+        item.instruction = item.instruction.trim();
+        if (!item.instruction) throw new TypeError('add_goal.goals.instruction 不能为空');
+        if (item.id !== undefined) {
+          item.id = item.id.trim();
+          if (!item.id) throw new TypeError('add_goal.goals.id 不能为空');
+          if (seen.has(item.id)) throw new TypeError(`add_goal.goals.id 重复：${item.id}`);
+          seen.add(item.id);
+          edges.set(item.id, (item.depends_on ?? []).map((dep) => dep.trim()).filter(Boolean));
+        }
+        if (item.depends_on) {
+          item.depends_on = item.depends_on.map((dep) => dep.trim());
+          if (item.depends_on.some((dep) => !dep)) throw new TypeError('add_goal.goals.depends_on 不能包含空字符串');
+        }
+      }
+      const visit = new Map();
+      const hasCycle = (node) => {
+        const state = visit.get(node);
+        if (state === 1) return true;
+        if (state === 2 || !edges.has(node)) return false;
+        visit.set(node, 1);
+        for (const dep of edges.get(node)) {
+          if (hasCycle(dep)) return true;
+        }
+        visit.set(node, 2);
+        return false;
+      };
+      for (const id of edges.keys()) {
+        if (hasCycle(id)) throw new TypeError('add_goal.goals 依赖图包含环或自环');
+      }
+    }
   }
   if (name === 'cerebellum_analyze') {
     if (!validated.question && !validated.queries?.length) {
