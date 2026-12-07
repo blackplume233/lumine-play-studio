@@ -1,4 +1,4 @@
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{io::Read, sync::Arc, time::{Duration, Instant}};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,11 +27,12 @@ pub(super) struct Metadata {
 
 pub(super) struct Frame {
     pub meta: Metadata,
+    pub fetched_at: Instant,
     pixels: Vec<u8>,
 }
 
 impl Frame {
-    pub fn fresh(&self) -> bool { (0.0..=FRESH_SECONDS).contains(&(unix_seconds() - self.meta.captured_at)) }
+    pub fn fresh(&self) -> bool { (-0.25..=FRESH_SECONDS).contains(&(unix_seconds() - self.meta.captured_at)) }
 
     fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
         let offset = (y as usize * self.meta.width as usize + x as usize) * 3;
@@ -110,7 +111,7 @@ impl Reader {
         let height = meta.height as usize;
         let [left, top, right, bottom] = meta.client_bbox;
         if meta.frame_id <= after || !meta.elapsed.is_finite() || meta.elapsed < 0.0
-            || !(0.0..=FRESH_SECONDS).contains(&(unix_seconds() - meta.captured_at))
+            || !(-0.25..=FRESH_SECONDS).contains(&(unix_seconds() - meta.captured_at))
             || !(1..=4096).contains(&width) || !(1..=4096).contains(&height)
             || width * height > MAX_PIXELS || right <= left || bottom <= top {
             return None;
@@ -135,7 +136,7 @@ impl Reader {
                 None, 0.0, WICBitmapPaletteTypeCustom)?;
             let mut pixels = vec![0; w as usize * h as usize * 3];
             converter.CopyPixels(std::ptr::null(), w * 3, &mut pixels)?;
-            Ok(Frame { meta, pixels })
+            Ok(Frame { meta, fetched_at: Instant::now(), pixels })
         }
     }
 }
@@ -184,7 +185,7 @@ mod tests {
 
     fn frame(frame_id: u64) -> Frame {
         Frame { meta: Metadata { frame_id, elapsed: 0.0, captured_at: 0.0, width: 80, height: 60,
-            client_bbox: [-300, -200, -220, -140], file: String::new() }, pixels: vec![0; 80 * 60 * 3] }
+            client_bbox: [-300, -200, -220, -140], file: String::new() }, fetched_at: Instant::now(), pixels: vec![0; 80 * 60 * 3] }
     }
 
     #[test]

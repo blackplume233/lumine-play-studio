@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use state::State;
 
 const CHECK_PERIOD: Duration = Duration::from_millis(20);
-const EVIDENCE_POLL: Duration = Duration::from_millis(90);
+const EVIDENCE_POLL: Duration = Duration::from_millis(35);
 
 type Result<T, E = Fault> = std::result::Result<T, E>;
 

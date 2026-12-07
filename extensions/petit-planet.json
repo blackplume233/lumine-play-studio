@@ -65,8 +65,8 @@
         "select_choice": { "description": "选择可见列表中的第 1..N 个选项", "kind": "choice", "intent": "select_choice" }
       },
       "game_context": {
-        "cursor_unlock": { "mode": "hold", "key": "alt", "settle_ms": 40 },
-        "timing_hints": { "pre_hover_ms": 20, "click_hold_ms": 25, "post_action_settle_ms": 100 },
+        "cursor_unlock": { "mode": "hold", "key": "alt", "settle_ms": 50 },
+        "timing_hints": { "pre_hover_ms": 30, "click_hold_ms": 45, "post_action_settle_ms": 130 },
         "text_input": { "mode": "auto" },
         "semantic_bindings": {
           "dialogue_advance_keys": ["space", "f"],

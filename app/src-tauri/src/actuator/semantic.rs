@@ -6,7 +6,7 @@ use super::{clipboard::Paste, context::{self, CursorMode, Mode, StaticContext, T
     evidence::{self, Frame}, keys::{self, Button, Held, Key, UnicodeBatch},
     state::{SemContext, SemGuard}, window::{self, Geometry, PointerCheck}, flag, Fault, Result, Shared};
 
-const FRAME_WAIT: Duration = Duration::from_millis(650);
+const FRAME_WAIT: Duration = Duration::from_millis(950);
 const MAX_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy)]
@@ -210,13 +210,13 @@ impl Transaction<'_> {
         }
     }
 
-    fn frame(&self, after: Option<(u64, f64)>) -> Result<Arc<Frame>> {
+    fn frame(&self, after: Option<(u64, Instant)>) -> Result<Arc<Frame>> {
         let deadline = Instant::now() + FRAME_WAIT;
         let mut state = self.shared.lock();
         loop {
             state.semantic_guard(self.guard)?;
             if let Some(frame) = state.latest(self.guard) {
-                if after.map_or(true, |(id, time)| frame.meta.frame_id > id && frame.meta.captured_at >= time) { return Ok(frame); }
+                if after.map_or(true, |(id, time)| frame.meta.frame_id > id && frame.fetched_at >= time) { return Ok(frame); }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -230,7 +230,7 @@ impl Transaction<'_> {
         self.delay(delay)?;
         let threshold = self.shared.lock().latest(self.guard).map_or(previous.meta.frame_id,
             |frame| frame.meta.frame_id.max(previous.meta.frame_id));
-        self.frame(Some((threshold, super::unix_seconds())))
+        self.frame(Some((threshold, Instant::now())))
     }
 
     fn pressed<T>(&mut self, key: Key, name: &str, pointer: Option<PointerCheck>, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -549,11 +549,11 @@ pub(super) fn sequence_failure(record: &Value, started: Instant, error: Fault) -
     sequence_receipt(record, started, 0, false, true, Some(error))
 }
 
-fn sequence_after_frame(shared: &Shared, guard: &SemGuard, after_id: u64, after_time: f64) -> Option<Arc<Frame>> {
+fn sequence_after_frame(shared: &Shared, guard: &SemGuard, after_id: u64, after_time: Instant) -> Option<Arc<Frame>> {
     let deadline = Instant::now() + FRAME_WAIT;
     let mut state = shared.lock();
     while state.sequence_evidence_available(guard) {
-        if let Some(frame) = state.latest(guard).filter(|frame| frame.meta.frame_id > after_id && frame.meta.captured_at >= after_time) {
+        if let Some(frame) = state.latest(guard).filter(|frame| frame.meta.frame_id > after_id && frame.fetched_at >= after_time) {
             return Some(frame);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -586,7 +586,7 @@ pub(super) fn run_sequence(shared: &Shared, record: &Value, generation: u64, sta
     let outcome = outcome.and_then(|()| state.semantic_guard(&guard));
     let released = state.finish_sequence_input(&guard);
     let after_id = state.latest(&guard).as_ref().map_or(0, |frame| frame.meta.frame_id);
-    let after_time = super::unix_seconds();
+    let after_time = Instant::now();
     drop(state);
     let mut result = sequence_receipt(record, started, steps_executed, transaction.accepted != 0, released,
         outcome.err().or_else(|| (!released).then(input_failed)));

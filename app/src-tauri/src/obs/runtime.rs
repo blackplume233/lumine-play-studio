@@ -273,6 +273,15 @@ impl SessionClock {
         self.unix + offset
     }
 
+    fn sync(&mut self, wall: SystemTime, now: Instant) {
+        if let Ok(actual) = wall.duration_since(UNIX_EPOCH).map(|duration| duration.as_secs_f64()) {
+            let estimated = self.unix_at(now);
+            if (actual - estimated).abs() > 0.1 {
+                self.unix += actual - estimated;
+            }
+        }
+    }
+
     fn timestamp(&mut self, captured: Instant, sample: Instant) -> (f64, f64) {
         let captured_at = self.unix_at(captured);
         let sample_at = if sample == captured { captured_at } else { self.unix_at(sample) };
@@ -429,5 +438,19 @@ mod tests {
         let next = clock.timestamp(started, started + ARCHIVE_INTERVAL);
         assert_eq!(first, (0.0, 100.0));
         assert_eq!(next, (0.2, 100.0));
+    }
+
+    #[test]
+    fn sync_reanchors_drifted_unix_while_preserving_monotonic_elapsed() {
+        let started = Instant::now();
+        let mut clock = SessionClock { started, unix: 100.0, origin: 100.0, elapsed_floor: 5.0 };
+        clock.sync(UNIX_EPOCH + Duration::from_secs(200), started);
+        let (elapsed, captured_at) = clock.timestamp(started, started);
+        assert!(captured_at >= 199.9 && captured_at <= 200.1);
+        assert!(elapsed >= 99.9);
+        clock.sync(UNIX_EPOCH + Duration::from_secs(90), started);
+        let (back_elapsed, back_captured) = clock.timestamp(started, started);
+        assert!(back_captured >= 89.9 && back_captured <= 90.1);
+        assert!(back_elapsed >= elapsed);
     }
 }

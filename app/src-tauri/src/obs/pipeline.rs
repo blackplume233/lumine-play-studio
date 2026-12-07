@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lumine_play_studio_lib::native::obs_capture::{CaptureManager, CaptureSample, CaptureTarget, JpegEncoder};
 use windows::core::PCWSTR;
@@ -256,6 +256,7 @@ pub(super) fn encode(
             };
             frame_id += 1;
             let timeline = if same.is_some() { sampled } else { observed };
+            clock.sync(SystemTime::now(), Instant::now());
             let (elapsed, captured_at) = clock.timestamp(observed, timeline);
             Arc::new(Frame {
                 meta: FrameMetadata {
