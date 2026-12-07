@@ -29,6 +29,7 @@ impl Button {
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_TRANSITIONS: std::cell::RefCell<Option<Vec<(Key, bool)>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static TEST_MOVES: std::cell::RefCell<Option<Vec<[i32; 2]>>> = const { std::cell::RefCell::new(None) };
 }
 
 impl Key {
@@ -95,6 +96,13 @@ fn absolute(pixel: i32, start: i32, span: i32) -> i32 {
 }
 
 pub(super) fn move_absolute([x, y]: [i32; 2]) -> bool {
+    #[cfg(test)]
+    if TEST_MOVES.with(|trace| {
+        let mut trace = trace.borrow_mut();
+        let Some(moves) = trace.as_mut() else { return false; };
+        moves.push([x, y]);
+        true
+    }) { return true; }
     let (left, top, width, height) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
         GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
     if x < left || x >= left.saturating_add(width) || y < top || y >= top.saturating_add(height) { return false; }

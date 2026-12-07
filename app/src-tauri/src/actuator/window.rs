@@ -47,6 +47,9 @@ pub(super) struct Target {
     profile_id: Option<String>,
     #[serde(skip)]
     created: u64,
+    #[cfg(test)]
+    #[serde(skip)]
+    mock_geometry: Option<Geometry>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +143,8 @@ fn inspect(hwnd: HWND, profile: &Profile, self_integrity: Option<u32>) -> Option
             hwnd: hwnd.0 as isize, pid, started: (created as f64 / 10_000_000.0) - 11_644_473_600.0,
             title, executable: profile.executable.clone(), target_integrity, self_integrity, uipi_elevated,
             input_ready: false, extension_id: profile.extension_id.clone(), profile_id: profile.profile_id.clone(), created,
+            #[cfg(test)]
+            mock_geometry: None,
         };
         if !target.identity_valid() { return None; }
         target.input_ready = target.foreground() && target.integrity_ready();
@@ -185,6 +190,16 @@ fn focus_threads(current: u32, foreground: u32, target: u32) -> [Option<u32>; 2]
 }
 
 impl Target {
+    #[cfg(test)]
+    pub fn for_test(geometry: Geometry) -> Self {
+        Self {
+            hwnd: 1, pid: 1, started: 1.0, title: "test".into(), executable: "test.exe".into(),
+            target_integrity: Some(0x2000), self_integrity: Some(0x2000), uipi_elevated: false,
+            input_ready: true, extension_id: None, profile_id: None, created: 1,
+            mock_geometry: Some(geometry),
+        }
+    }
+
     pub fn bind(hwnd: isize, profile: &Profile) -> Result<Self> {
         inspect(HWND(hwnd as _), profile, integrity(unsafe { GetCurrentProcess() }))
             .ok_or_else(|| Fault::new("window_mismatch", "窗口不再匹配当前预设"))
@@ -193,12 +208,16 @@ impl Target {
     fn handle(&self) -> HWND { HWND(self.hwnd as _) }
 
     pub fn identity_valid(&self) -> bool {
+        #[cfg(test)]
+        if self.mock_geometry.is_some() { return true; }
         let hwnd = self.handle();
         if !unsafe { IsWindow(Some(hwnd)).as_bool() } || owner(hwnd) != Some(self.pid) { return false; }
         process(self.pid).and_then(|p| creation(p.0)) == Some(self.created) && owner(hwnd) == Some(self.pid)
     }
 
     pub fn foreground(&self) -> bool {
+        #[cfg(test)]
+        if self.mock_geometry.is_some() { return true; }
         let hwnd = self.handle();
         unsafe { GetForegroundWindow() == hwnd && IsWindowVisible(hwnd).as_bool()
             && !IsIconic(hwnd).as_bool() && self.identity_valid() && GetForegroundWindow() == hwnd }
@@ -209,6 +228,8 @@ impl Target {
     }
 
     pub fn geometry(&self) -> Option<Geometry> {
+        #[cfg(test)]
+        if let Some(geometry) = self.mock_geometry { return Some(geometry); }
         let hwnd = self.handle();
         unsafe {
             if IsIconic(hwnd).as_bool() { return None; }
@@ -235,6 +256,16 @@ impl Target {
     }
 
     pub fn pointer_ready(&self, geometry: Geometry, check: PointerCheck) -> bool {
+        #[cfg(test)]
+        if self.mock_geometry.is_some() {
+            let [left, top, right, bottom] = geometry.bbox;
+            return match check {
+                PointerCheck::Destination([x, y]) | PointerCheck::Current([x, y]) => {
+                    (left..right).contains(&x) && (top..bottom).contains(&y)
+                }
+                PointerCheck::Client => true,
+            };
+        }
         let point = if let PointerCheck::Destination([x, y]) = check { POINT { x, y } } else {
             let mut cursor = POINT::default();
             if unsafe { GetCursorPos(&mut cursor) }.is_err() { return false; }

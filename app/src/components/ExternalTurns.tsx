@@ -94,10 +94,21 @@ function ExternalToolCard({ tool, sessionId, active, onEvidence }: {
   const raw = result?.raw ?? {};
   const name = traceText(raw.name) || traceText(call?.raw.name) || '工具';
   const error = traceText(raw.error);
-  const failed = Boolean(error || raw.status === 'error' || raw.ok === false);
+  const softWarn = raw.input_sent === true && (
+    raw.code === 'action_unverified'
+    || raw.code === 'frame_unavailable'
+    || Boolean(raw.after_frame_error)
+  );
+  const failed = !softWarn && Boolean(error || raw.status === 'error' || raw.ok === false);
   const pending = !result && active;
-  const status = failed ? '失败' : result ? name === 'start_motor' ? '已启动' : '已完成' : pending ? '运行中' : '无回执';
-  const tone = failed ? 'red' : result ? 'green' : pending ? 'cyan' : 'grey';
+  const status = softWarn
+    ? '已发送 · 待核对'
+    : failed
+      ? '失败'
+      : result
+        ? name === 'start_motor' ? '已启动' : '已完成'
+        : pending ? '运行中' : '无回执';
+  const tone = softWarn ? 'amber' : failed ? 'red' : result ? 'green' : pending ? 'cyan' : 'grey';
   const duration = durationMsOf(raw) ?? (call && result ? Math.max(0, (result.elapsed - call.elapsed) * 1000) : undefined);
   const before = frameRef(raw, 'before');
   const after = preferFrame(frameRef(raw, 'after'), frameRef(raw));
@@ -119,7 +130,7 @@ function ExternalToolCard({ tool, sessionId, active, onEvidence }: {
         data-tool-name={name}
       >
         <summary className="tool-summary-row">
-          <span className={`tool-dot ${failed ? 'red' : pending ? 'cyan pulse' : 'green'}`} aria-hidden="true" />
+          <span className={`tool-dot ${softWarn ? 'amber' : failed ? 'red' : pending ? 'cyan pulse' : 'green'}`} aria-hidden="true" />
           <span className="tool-name">{name}</span>
           {compact.badge ? <span className="scope-tag mono">{compact.badge}</span> : null}
           <span className="tool-inline-summary" title={error || compact.text}>{error || compact.text}</span>

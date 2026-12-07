@@ -14,17 +14,19 @@ import { GAME_TOOL_NAMES, SEMANTIC_TOOLS, validateGameTool } from './game-tools.
 import { decomposeSemanticAction, semanticActionCatalog } from './semantic-actions.mjs';
 import { GoalStore } from './goal-store.mjs';
 import { BackgroundTasks } from './background-tasks.mjs';
+import { listRpcOperations } from './rpc-catalog.mjs';
 
 const ZERO = { keys: [], dx: 0, dy: 0, wheel: 0, accepted: false };
 const TOOLS = new Set(['observe_game', 'execute_subgoal', 'stop_execution', 'request_handoff',
-  'wait_and_observe', 'focus_game', 'get_studio_context', 'inspect_recent_decisions', ...GAME_TOOL_NAMES]);
+  'wait_and_observe', 'focus_game', 'get_studio_context', 'inspect_recent_decisions', 'claim_delegate', ...GAME_TOOL_NAMES]);
 const GOAL_TOOLS = new Set(['goal_checkpoint', 'set_timer', 'cancel_timer', 'watch_game', 'list_tasks', 'task_status', 'cancel_task']);
 const WAKE_POLLING_GUARD = new Set(['observe_game', 'wait_and_observe', 'update_goal', 'execute_subgoal', 'start_motor',
   'perform_action', 'ui_click', 'ui_tap_key', 'ui_type_text', 'ui_hold_keys', 'ui_sequence']);
 const TURN_SOFT_MS = 6 * 60_000;
 const TURN_SOFT_CALLS = 28;
 const WAKE_CONDITIONS = new Set(['task', 'any_task', 'world_epoch', 'state']);
-const QUIET_OPS = new Set(['state', 'get_logs', 'get_goal_status', 'diag_snapshot', 'list_goals', 'goal_status', 'list_tasks', 'task_status']);
+const QUIET_OPS = new Set(['state', 'list_rpc', 'get_logs', 'get_goal_status', 'diag_snapshot',
+  'list_goals', 'goal_status', 'list_tasks', 'task_status', 'get_studio_context', 'inspect_recent_decisions']);
 const EXTERNAL = new Set(['cli', 'mcp']);
 const AUTONOMY = new Set(['advise', 'approve', 'delegate']);
 const FOREGROUND_WAIT_MS = 30_000;
@@ -36,7 +38,8 @@ const MODEL_CONFIG_FIELDS = ['backend', 'active_model_dir', 'saved_models', 'sav
 const EXTERNAL_MUTATIONS = new Set(['attach_window', 'focus_game', 'select_preset', 'launch_game', 'import_extension', 'control_server',
   'repair_shard', 'test_single_frame', 'execute_subgoal', 'stop_execution', 'request_handoff', 'delegate_goal', 'abort_goal',
   'resume_goal', 'pause_goal', 'cancel_goal', 'cancel_task', 'planner_config', 'finish_session',
-  'set_autonomy', 'set_external_access', 'set_auto_focus', 'resolve_approval', 'focus_pause', 'focus_transition', 'resume', 'clear_logs']);
+  'set_autonomy', 'set_external_access', 'set_auto_focus', 'set_bypass_permissions', 'claim_delegate',
+  'resolve_approval', 'focus_pause', 'focus_transition', 'resume', 'clear_logs']);
 const TACTICAL_EVENTS = new Set(['ui_mode_entered', 'motor_stalled', 'cursor_visibility_changed', 'world_epoch_changed']);
 const MOTOR_COMMANDS = new Set(['start_motor', 'update_goal', 'pause_motor', 'stop_motor']);
 const PLANNER_FIELDS = ['provider', 'model', 'thinking_level', 'system_prompt'];
@@ -416,6 +419,7 @@ function readSettings(path, root) {
       autonomy: AUTONOMY.has(settings.autonomy) ? settings.autonomy : 'approve',
       allow_external: settings.allow_external === true,
       auto_focus: settings.auto_focus !== false,
+      bypass_permissions: settings.bypass_permissions === true,
       provider: typeof settings.provider === 'string' ? settings.provider : '',
       model: typeof settings.model === 'string' ? settings.model : '',
       ...savedPlannerFields(settings),
@@ -434,6 +438,7 @@ function readSettings(path, root) {
       autonomy: 'approve',
       allow_external: false,
       auto_focus: true,
+      bypass_permissions: false,
       provider: '',
       model: '',
       backend: 'local',
@@ -474,6 +479,7 @@ export class Kernel extends EventEmitter {
   #configuringApi = false;
   #configuringPlanner = false;
   #grantLoss = null;
+  #bypassBlockedByHotkey = false;
   #goals;
   #tasks = new BackgroundTasks();
   #resumingGoal = false;
@@ -497,7 +503,7 @@ export class Kernel extends EventEmitter {
     this.state = {
       owner: this.settings.autonomy === 'advise' ? 'advise' : 'player', autonomy: this.settings.autonomy,
       target: null, session_id: null, preset: this.settings.preset, allow_external: this.settings.allow_external,
-      auto_focus: this.settings.auto_focus,
+      auto_focus: this.settings.auto_focus, bypass_permissions: this.settings.bypass_permissions,
       obs: null, preview: null, telemetry: ZERO, sash: null, approval: null, agent: { status: 'idle' }, timeline: [], last_decision: null,
       planner: { provider: this.settings.provider, model: this.settings.model },
       model_config: this.#modelConfigSnapshot(),
@@ -627,6 +633,9 @@ export class Kernel extends EventEmitter {
       } else if (record.type === 'sash') this.#change({ sash: record.sash ?? null });
       else if (record.type === 'grant') {
         if (['expired', 'revoked'].includes(record.state) && record.reason) this.#grantLoss = record.reason;
+        if (record.state === 'revoked' && /Ctrl\+F12|玩家按.*接管/i.test(String(record.reason ?? ''))) {
+          this.#bypassBlockedByHotkey = true;
+        }
         const authority = this.#authority;
         if (authority?.grantId === record.grant_id) {
           if (record.state === 'active') {
@@ -879,6 +888,7 @@ export class Kernel extends EventEmitter {
     const { mode, allow_external: external = this.settings.allow_external } = args;
     if (!AUTONOMY.has(mode) || typeof external !== 'boolean') throw new ControlError('invalid_argument', '自主权挡位无效');
     if (this.#transition) throw denied('正在切换游戏会话');
+    if (caller === 'ui' && mode === 'delegate') this.#bypassBlockedByHotkey = false;
     const id = mode === 'delegate' ? this.#sessionMatch() : undefined;
     if (id && this.state.autonomy === 'delegate' && this.#authority?.session === id
         && this.#authority.armed && external === this.settings.allow_external) {
@@ -936,6 +946,69 @@ export class Kernel extends EventEmitter {
       this.#change({ auto_focus });
     }
     return { auto_focus };
+  }
+
+  #canBypass() {
+    return this.settings.bypass_permissions === true && !this.#bypassBlockedByHotkey;
+  }
+
+  async #setBypassPermissions(args, caller) {
+    if (typeof args.bypass !== 'boolean') throw new ControlError('invalid_argument', 'bypass 必须是布尔值');
+    const bypass = args.bypass;
+    if (!bypass || caller === 'ui') this.#bypassBlockedByHotkey = false;
+    if (this.settings.bypass_permissions !== bypass) {
+      this.settings.bypass_permissions = bypass;
+      this.#saveSettings();
+      this.#change({ bypass_permissions: bypass });
+      this.#timeline('control', { type: 'bypass_permissions', bypass_permissions: bypass, caller });
+    }
+    if (bypass && this.state.session_id && this.#canBypass()) {
+      await this.#setAutonomy({ mode: 'delegate', allow_external: true }, caller);
+    }
+    return {
+      bypass_permissions: this.settings.bypass_permissions,
+      autonomy: this.state.autonomy,
+      allow_external: this.state.allow_external,
+      owner: this.state.owner,
+    };
+  }
+
+  async #ensureDelegate(caller, requestedSessionId) {
+    if (!this.#canBypass()) return this.#requireDelegate(caller);
+    const id = this.#sessionMatch(requestedSessionId);
+    const authority = this.#authority;
+    if (this.state.autonomy === 'delegate' && authority?.session === id && authority.armed
+        && (caller === 'ui' || caller === 'pi' || (EXTERNAL.has(caller) && this.settings.allow_external))) {
+      return authority;
+    }
+    await this.#setAutonomy({ mode: 'delegate', allow_external: true }, caller);
+    if (caller === 'pi') {
+      if (!this.#authority || this.#authority.session !== id || !this.#authority.armed) {
+        throw denied('当前会话没有生效的委托授权');
+      }
+      return this.#authority;
+    }
+    return this.#requireDelegate(caller);
+  }
+
+  async #claimDelegate(args, caller) {
+    if (!this.settings.bypass_permissions) {
+      throw denied('未开启 Bypass 自动授权模式，无法通过 claim_delegate 获取委托权限');
+    }
+    if (this.#bypassBlockedByHotkey) {
+      throw denied('玩家已通过紧急接管暂停 Bypass 自动授权，请在工作台重新开启或发起新目标');
+    }
+    const session = this.#sessionMatch(args?.session_id);
+    const authority = await this.#ensureDelegate(caller, session);
+    if (this.state.owner !== 'agent') await this.#autoFocus(session, caller);
+    return {
+      granted: true,
+      autonomy: this.state.autonomy,
+      allow_external: this.state.allow_external,
+      owner: this.state.owner,
+      session_id: session,
+      grant_id: authority.grantId,
+    };
   }
 
   #autoFocus(session_id, caller) {
@@ -1011,7 +1084,7 @@ export class Kernel extends EventEmitter {
   }
 
   async #execute(args, caller, signal, oneShot = false, source = caller, trace = {}) {
-    const authority = oneShot ? undefined : this.#requireDelegate(caller);
+    const authority = oneShot ? undefined : await this.#ensureDelegate(caller, args.session_id);
     if (this.#transition || this.#execution || this.#configuringApi || this.#stoppingInputs) {
       throw new ControlError('busy', '另一个执行请求仍在处理', 409);
     }
@@ -1108,7 +1181,7 @@ export class Kernel extends EventEmitter {
     }
     if (operation === 'ui_sequence' && !sequence) return this.#sequence(args, caller, signal, options);
     const oneShot = approved && SEMANTIC_TOOLS.has(operation) && this.#canApprove(caller);
-    const authority = oneShot ? undefined : this.#requireDelegate(caller);
+    const authority = oneShot ? undefined : await this.#ensureDelegate(caller, args.session_id);
     const fields = sequence?.fields ?? validateGameOperation(operation, args);
     const session = this.#sessionMatch(args.session_id);
     const epoch = this.#epoch;
@@ -1249,10 +1322,10 @@ export class Kernel extends EventEmitter {
     }
   }
 
-  #sequence(args, caller, signal, options) {
+  async #sequence(args, caller, signal, options) {
     const fields = validateGameOperation('ui_sequence', args);
     const oneShot = options.approved && this.#canApprove(caller);
-    if (fields.background || !oneShot) this.#requireDelegate(caller);
+    if (fields.background || !oneShot) await this.#ensureDelegate(caller, fields.session_id);
     const session = this.#sessionMatch(fields.session_id);
     if (signal?.aborted) throw denied('操作授权已作废');
     const controller = new AbortController();
@@ -1497,8 +1570,30 @@ export class Kernel extends EventEmitter {
     }
     const unavailable = (reason) => ({ ...result, after_frame: null, after_frame_url: null,
       after_image: null, after_frame_error: reason });
-    const afterId = Number.isSafeInteger(result.after_frame_id) && result.after_frame_id >= 0
+    let afterId = Number.isSafeInteger(result.after_frame_id) && result.after_frame_id >= 0
       ? result.after_frame_id : undefined;
+    if (result.code === 'frame_unavailable' && result.input_sent === true && afterId === undefined) {
+      try {
+        const obs = await this.session.request('observe', { session_id: id, caller: 'system', wait_ms: 800 }, 1500);
+        if (obs && Number.isSafeInteger(obs.frame_id) && obs.frame_id >= 0 && typeof obs.file === 'string' && obs.file) {
+          this.#acceptObservation(id, obs);
+          const file = obs.file.replaceAll('\\', '/');
+          const url = localMedia(id, file);
+          let image = typeof obs.image === 'string' && obs.image ? obs.image : undefined;
+          if (!image) {
+            try {
+              const bytes = await readFile(await sessionFile(this.data, id, file));
+              if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) image = bytes.toString('base64');
+            } catch { /* ignore */ }
+          }
+          if (image) {
+            return { ...result, after_frame: file, after_frame_id: obs.frame_id, after_frame_url: url, after_image: image };
+          }
+          result = { ...result, after_frame: file, after_frame_id: obs.frame_id, after_frame_url: url };
+          afterId = obs.frame_id;
+        }
+      } catch { /* fall through to unavailable handling */ }
+    }
     const verifiedId = result.verification?.after_frame_id;
     if (afterId !== undefined && Number.isSafeInteger(verifiedId) && verifiedId !== afterId) {
       return unavailable('动作核验帧与动作后帧编号不一致');
@@ -1789,8 +1884,13 @@ export class Kernel extends EventEmitter {
     } finally { this.#configuringPlanner = false; }
   }
 
-  #delegate(args, caller, { existing, observation } = {}) {
-    this.#requireGoalAccess(caller);
+  async #delegate(args, caller, { existing, observation } = {}) {
+    if (caller === 'ui' && !existing) this.#bypassBlockedByHotkey = false;
+    if (this.#canBypass()) {
+      await this.#ensureDelegate(caller, args.session_id);
+    } else {
+      this.#requireGoalAccess(caller);
+    }
     const id = this.#sessionMatch(args.session_id);
     if (this.#activeRun || this.#transition || this.#configuringPlanner || (this.#resumingGoal && !existing)) {
       throw new ControlError('busy', '请先取消当前 Pi 目标', 409);
@@ -1823,7 +1923,12 @@ export class Kernel extends EventEmitter {
   }
 
   async #resumeGoal(args, caller, signal) {
-    this.#requireGoalAccess(caller);
+    if (caller === 'ui') this.#bypassBlockedByHotkey = false;
+    if (this.#canBypass()) {
+      await this.#ensureDelegate(caller, args.session_id);
+    } else {
+      this.#requireGoalAccess(caller);
+    }
     if (this.#activeRun || this.#transition || this.#configuringPlanner || this.#resumingGoal) throw new ControlError('busy', '另一个 Pi 目标正在运行或恢复', 409);
     const id = this.#sessionMatch(args.session_id);
     const goal = this.#getGoal(args.goal_id);
@@ -2072,8 +2177,12 @@ export class Kernel extends EventEmitter {
     if (name === 'execute_subgoal') return this.#execute(args, run.caller, signal, approved, 'pi', trace);
     if (GAME_INPUT.has(name)) return this.#gameOperation(name, args, run.caller, signal,
       { approved, source: 'strategic_brain', goalId: run.goalId, trace });
-    if (name === 'stop_execution' || name === 'request_handoff') this.#requireGoalAccess(run.caller);
+    if (name === 'stop_execution' || name === 'request_handoff') {
+      if (!this.#canBypass()) this.#requireGoalAccess(run.caller);
+    }
     switch (name) {
+      case 'claim_delegate':
+        return this.#claimDelegate(args, run.caller);
       case 'stop_execution':
         return this.#stopPlannerInputs(run.id, optional(args.reason, 'reason', 500) ?? 'Pi 停止执行', trace);
       case 'request_handoff': {
@@ -2100,34 +2209,10 @@ export class Kernel extends EventEmitter {
       }
       case 'focus_game':
         return this.#focusGame(args, run.caller, 'pi');
-      case 'get_studio_context': {
-        const { label, controls, scenario, playbook } = this.#binding.profile;
-        const { autonomy, owner, sash, allow_external, timeline } = this.state;
-        const semanticActions = semanticActionCatalog(this.#binding.profile);
-        return { preset: { label, controls, scenario, ...(playbook && { playbook }),
-          ...(semanticActions.length && { semantic_actions: semanticActions }) }, autonomy, owner, sash, allow_external,
-          last_motor: this.#lastMotor ? { ...this.#lastMotor } : null,
-          endpoint: this.#activeApi().base_url, timeline: timeline.slice(-8) };
-      }
-      case 'inspect_recent_decisions': {
-        const limit = args.limit === undefined ? 8 : intOption(args.limit, 'limit', 1, 32);
-        const decisions = this.state.timeline.filter((item) => item.type === 'decision'
-          && item.session_id === this.state.session_id
-          && (item.phase === 'response' || item.source === 'motor_slice')).slice(-limit);
-        return { decisions: decisions.map(({ request_id, phase, source, motor_id, step, instruction, thoughts,
-          thought, raw, request_ms, cursor_frame, run_id, tool_call_id, goal_id,
-          input_sent, steps_executed, error, duration, stop_reason, frame, frame_id, frame_url, after_frame,
-          after_frame_id, after_frame_url, after_frame_error, verification, actions, slices, diagnostic,
-          world_epoch, goal_epoch }) => ({
-          request_id, phase, source, motor_id, step, instruction, thoughts, thought, raw, request_ms, cursor_frame,
-          run_id, tool_call_id, goal_id, input_sent, steps_executed, error, duration, stop_reason,
-          frame, frame_id, frame_url, after_frame, after_frame_id, after_frame_url,
-          after_frame_error, verification, world_epoch, goal_epoch,
-          ...(Array.isArray(actions) ? { actions } : {}),
-          ...(Array.isArray(slices) ? { slices } : {}),
-          ...(typeof diagnostic === 'boolean' ? { diagnostic } : {}),
-        })) };
-      }
+      case 'get_studio_context':
+        return this.#studioContext();
+      case 'inspect_recent_decisions':
+        return this.#recentDecisions(args.limit);
       default: return this.#dispatch(name, args, 'pi', signal);
     }
   }
@@ -2157,6 +2242,9 @@ export class Kernel extends EventEmitter {
     try {
       if (run.goalEnd && writes) throw denied('当前目标已请求结束');
       let approved = false;
+      if ((name === 'execute_subgoal' || GAME_INPUT.has(name)) && this.#canBypass()) {
+        await this.#ensureDelegate(run.caller, session);
+      }
       if ((name === 'execute_subgoal' || SEMANTIC_TOOLS.has(name)) && this.#canApprove(run.caller)) {
         if (SEMANTIC_TOOLS.has(name)) validateGameOperation(name, args);
         const description = name === 'execute_subgoal' ? args.instruction : `${name} ${JSON.stringify(displayArgs)}`;
@@ -2196,6 +2284,51 @@ export class Kernel extends EventEmitter {
     this.planner.notify('tool_response', { tool_id: id, result: this.#safe(result), error, code, ...(error ? { input_sent: false } : {}) });
   }
 
+  #studioContext() {
+    const profile = this.#binding?.profile;
+    const semanticActions = profile ? semanticActionCatalog(profile) : [];
+    const { autonomy, owner, sash, allow_external, bypass_permissions, timeline } = this.state;
+    return {
+      preset: profile ? {
+        label: profile.label,
+        controls: profile.controls,
+        scenario: profile.scenario,
+        ...(profile.playbook && { playbook: profile.playbook }),
+        ...(semanticActions.length && { semantic_actions: semanticActions }),
+      } : null,
+      autonomy,
+      owner,
+      sash,
+      allow_external,
+      bypass_permissions,
+      last_motor: this.#lastMotor ? { ...this.#lastMotor } : null,
+      endpoint: this.#activeApi().base_url,
+      timeline: timeline.slice(-8),
+    };
+  }
+
+  #recentDecisions(rawLimit) {
+    const limit = rawLimit === undefined ? 8 : intOption(rawLimit, 'limit', 1, 32);
+    const decisions = this.state.timeline.filter((item) => item.type === 'decision'
+      && item.session_id === this.state.session_id
+      && (item.phase === 'response' || item.source === 'motor_slice')).slice(-limit);
+    return {
+      decisions: decisions.map(({ request_id, phase, source, motor_id, step, instruction, thoughts,
+        thought, raw, request_ms, cursor_frame, run_id, tool_call_id, goal_id,
+        input_sent, steps_executed, error, duration, stop_reason, frame, frame_id, frame_url, after_frame,
+        after_frame_id, after_frame_url, after_frame_error, verification, actions, slices, diagnostic,
+        world_epoch, goal_epoch }) => ({
+        request_id, phase, source, motor_id, step, instruction, thoughts, thought, raw, request_ms, cursor_frame,
+        run_id, tool_call_id, goal_id, input_sent, steps_executed, error, duration, stop_reason,
+        frame, frame_id, frame_url, after_frame, after_frame_id, after_frame_url,
+        after_frame_error, verification, world_epoch, goal_epoch,
+        ...(Array.isArray(actions) ? { actions } : {}),
+        ...(Array.isArray(slices) ? { slices } : {}),
+        ...(typeof diagnostic === 'boolean' ? { diagnostic } : {}),
+      })),
+    };
+  }
+
   #sourceFor(operation) {
     if (operation === 'control_tunnel') return 'tunnel';
     if (['control_server', 'model_job', 'model_config', 'model_health', 'verify_shards', 'repair_shard', 'test_single_frame'].includes(operation)) return 'model';
@@ -2206,7 +2339,7 @@ export class Kernel extends EventEmitter {
   }
 
   async #focusGame(args, caller, source = caller) {
-    if (caller !== 'ui') this.#requireDelegate(caller);
+    if (caller !== 'ui') await this.#ensureDelegate(caller, args.session_id);
     const result = await this.session.request('focus', { session_id: this.#sessionMatch(args.session_id), caller: source }, 5000);
     if (source === 'pi' && result?.focused === false) {
       throw denied('未能将已绑定游戏窗口切到前台（当前桌面可能已锁屏、在安全桌面或窗口处于不可激活状态）');
@@ -2301,8 +2434,15 @@ export class Kernel extends EventEmitter {
       return this.#gameContext(this.#sessionMatch(args.session_id), caller);
     }
     switch (operation) {
+      case 'list_rpc': return listRpcOperations({
+        category: optional(args.category, 'category', 32),
+        readOnly: typeof args.read_only === 'boolean' ? args.read_only : undefined,
+        search: optional(args.search, 'search', 100),
+      });
       case 'state': return this.state;
       case 'diag_snapshot': return this.#diagSnapshot();
+      case 'get_studio_context': return this.#studioContext();
+      case 'inspect_recent_decisions': return this.#recentDecisions(args.limit);
       case 'get_logs': return this.logger.query({
         limit: Number.isInteger(args.limit) ? args.limit : undefined,
         level: optional(args.level, 'level', 16),
@@ -2328,7 +2468,11 @@ export class Kernel extends EventEmitter {
       }
       case 'attach_window': {
         if (!Number.isSafeInteger(args.hwnd) || args.hwnd < 1) throw new ControlError('invalid_argument', 'HWND 无效');
-        return this.#rebind(async () => ({ binding: await this.#loadPreset(args), hwnd: args.hwnd }), caller);
+        const attached = await this.#rebind(async () => ({ binding: await this.#loadPreset(args), hwnd: args.hwnd }), caller);
+        if (attached?.session_id && this.#canBypass()) {
+          await this.#setAutonomy({ mode: 'delegate', allow_external: true }, caller);
+        }
+        return attached;
       }
       case 'select_preset': return this.#rebind(async (previous) => {
         const binding = await this.#loadPreset(args);
@@ -2404,6 +2548,7 @@ export class Kernel extends EventEmitter {
       case 'stop_execution':
       case 'request_handoff': {
         if (args.session_id !== undefined) this.#sessionMatch(args.session_id);
+        if (caller === 'ui') this.#bypassBlockedByHotkey = true;
         const reason = optional(args.reason, 'reason', 500) ?? (operation === 'request_handoff' ? '请求玩家接管' : '停止执行');
         const owner = operation === 'request_handoff' && /boss|首领/i.test(reason) ? 'boss' : undefined;
         const stopped = this.stop(reason, { caller, cancelRun: caller !== 'pi', owner, trace,
@@ -2422,6 +2567,8 @@ export class Kernel extends EventEmitter {
       case 'set_autonomy': return this.#setAutonomy(args, caller);
       case 'set_external_access': return this.#setExternalAccess(args.allow_external, caller);
       case 'set_auto_focus': return this.#setAutoFocus(args.auto_focus);
+      case 'set_bypass_permissions': return this.#setBypassPermissions(args, caller);
+      case 'claim_delegate': return this.#claimDelegate(args, caller);
       case 'resolve_approval': {
         const id = text(args.id, 'id', 200);
         if (typeof args.approved !== 'boolean') throw new ControlError('invalid_argument', '审批结论无效');
@@ -2444,6 +2591,7 @@ export class Kernel extends EventEmitter {
       case 'get_goal_status': return args.run_id && args.run_id !== this.state.agent.run_id ? { status: 'unknown' } : this.state.agent;
       case 'abort_goal':
         if (args.run_id && args.run_id !== this.state.agent.run_id) throw new ControlError('stale_run', 'Pi 目标已切换', 409);
+        if (caller === 'ui') this.#bypassBlockedByHotkey = true;
         await this.stop('已取消 Pi 目标', { caller, goalStatus: 'aborted' });
         return { cancelled: true };
       case 'finish_session':

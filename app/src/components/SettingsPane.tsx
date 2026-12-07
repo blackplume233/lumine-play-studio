@@ -37,7 +37,7 @@ const SETTINGS_CATEGORIES = [
   { id: 'all', label: '全部设置', keywords: '' },
   { id: 'api', label: '执行模型 API', keywords: 'lumine sash openai_compat thinking_mode adaptive instant base_url model bearer api_token 连接 地址 协议 思考 令牌 健康检查 RTT 延迟 单帧 首帧 测试' },
   { id: 'planner', label: '规划模型', keywords: 'pi omp planner provider model 目录 列表 手动 推荐 视觉' },
-  { id: 'access', label: '外部访问', keywords: 'allow_external auto_focus CLI MCP 外部执行 权限 安全 授权 自主权 仅建议 审批 委托 聚焦 前台' },
+  { id: 'access', label: '外部访问', keywords: 'allow_external auto_focus bypass bypass_permissions CLI MCP 外部执行 权限 安全 授权 自动授权 自主权 仅建议 审批 委托 聚焦 前台' },
   { id: 'deployment', label: '模型部署', keywords: 'deployment runtime lumine GPU 运行 环境' },
 ] as const;
 
@@ -204,6 +204,7 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const autonomy = useStudioState((state) => state.autonomy);
   const allowExternal = useStudioState((state) => state.allow_external ?? false);
   const autoFocus = useStudioState((state) => state.auto_focus);
+  const bypassPermissions = useStudioState((state) => state.bypass_permissions ?? false);
   const modelConfig = useStudioState((state) => state.model_config);
   const modelRuntime = useStudioState((state) => state.model_runtime);
   const tunnelRuntime = useStudioState((state) => state.tunnel_runtime);
@@ -230,6 +231,7 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const [healthSummary, setHealthSummary] = useState<(HealthSummary & { profileKey: string }) | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [savingExternal, setSavingExternal] = useState(false);
+  const [savingBypass, setSavingBypass] = useState(false);
   const [result, setResult] = useState<RunResult | null>(null);
   const connected = connection === 'online';
   const trusted = useControlConfig()?.source === 'tauri';
@@ -527,6 +529,19 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
     }
   };
 
+  const toggleBypass = async () => {
+    if (!connected || pending || savingBypass) return;
+    setSavingBypass(true);
+    try {
+      const state = await client.rpc<{ bypass_permissions: boolean }>('set_bypass_permissions', { bypass: !bypassPermissions });
+      notify(state.bypass_permissions ? '已开启 Bypass 自动委托授权。' : '已关闭 Bypass 自动委托授权。', 'success');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '更新 Bypass 自动授权失败', 'error');
+    } finally {
+      setSavingBypass(false);
+    }
+  };
+
   return (
     <section className="settings-page" aria-labelledby="settings-title">
       <header className="settings-header">
@@ -791,6 +806,18 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                   <button type="button" className="switch" role="switch" aria-checked={autoFocus}
                     aria-labelledby="settings-auto-focus-label" disabled={connection !== 'online' || pending}
                     onClick={() => void run('更新托管自动聚焦', 'set_auto_focus', { auto_focus: !autoFocus })}><span /></button>
+                </div>
+                <div className="toggle-row">
+                  <div>
+                    <strong id="settings-bypass-label">Bypass 自动委托授权</strong>
+                    <p id="settings-bypass-hint" className="muted">
+                      开启后在附加窗口或委派目标时自动授予委托托管与外部执行权限；玩家按 Ctrl+F12 或急停仍会立即接管。
+                    </p>
+                  </div>
+                  <button type="button" className="switch" role="switch" aria-checked={bypassPermissions}
+                    aria-labelledby="settings-bypass-label" aria-describedby="settings-bypass-hint"
+                    disabled={connection !== 'online' || pending || savingBypass}
+                    onClick={() => void toggleBypass()}><span /></button>
                 </div>
               </div>
             </article>

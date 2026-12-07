@@ -1207,6 +1207,33 @@ impl State {
         self.fresh_frame(guard).cloned()
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_semantic_test(
+        &mut self,
+        session: &str,
+        grant_id: &str,
+        geometry: Geometry,
+        mode: Mode,
+        visible: bool,
+        policy: StaticContext,
+        frame: Arc<Frame>,
+    ) {
+        self.session = Some(session.into());
+        self.target = Some(Target::for_test(geometry));
+        self.focused = true;
+        self.policy = Arc::new(policy);
+        self.context = Runtime { geometry: Some(geometry), mode, visible, ..Runtime::default() };
+        self.frame = Some(frame);
+        let mut grant = Grant::new(grant_id.into(), GrantMode::Delegate, &Value::Null, Instant::now(), 0.0).unwrap();
+        grant.activated_at = Some(0.0);
+        self.grant = Some(grant);
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_test_frame(&mut self, frame: Arc<Frame>) {
+        self.frame = Some(frame);
+    }
+
     fn fresh_frame(&self, guard: &SemGuard) -> Option<&Arc<Frame>> {
         self.frame.as_ref().filter(|frame| frame.meta.client_bbox == guard.bbox.bbox && frame.fresh())
     }

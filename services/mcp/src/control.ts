@@ -30,6 +30,27 @@ export interface CallOptions {
   timeoutMs?: number;
 }
 
+export interface RpcParamSpec {
+  type: string;
+  description: string;
+  required?: boolean;
+  enum?: string[];
+}
+
+export interface RpcOperationSpec {
+  operation: string;
+  category: string;
+  summary: string;
+  read_only: boolean;
+  timeout_ms: number;
+  params: Record<string, RpcParamSpec>;
+}
+
+export interface RpcCatalog {
+  count: number;
+  operations: RpcOperationSpec[];
+}
+
 const LOOPBACK: Record<string, true> = { "127.0.0.1": true, localhost: true, "::1": true };
 const DEFAULT_TIMEOUT_MS = 60_000;
 
@@ -218,6 +239,14 @@ export class ControlClient {
 
   async endpoint(): Promise<ControlEndpoint> {
     return discoverControl(this.#options);
+  }
+
+  async listRpc(filter: Record<string, unknown> = {}, options: CallOptions = {}): Promise<RpcCatalog> {
+    const result = await this.call("list_rpc", filter, { timeoutMs: 10_000, ...options });
+    if (!isRecord(result) || !Array.isArray(result.operations)) {
+      throw new ControlError("invalid_response", "控制服务返回了无效的 RPC 列表", { operation: "list_rpc" });
+    }
+    return result as unknown as RpcCatalog;
   }
 
   async call(operation: string, args: Record<string, unknown> = {}, options: CallOptions = {}): Promise<unknown> {

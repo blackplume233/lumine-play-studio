@@ -1796,3 +1796,132 @@ test('strategic_brain start_motor ignores motor_started_in_ui cursor residue whi
   assert.equal(focusCalls, 4);
   pi.finish({ text: 'Reported focus failure immediately' });
 });
+
+test('bypass_permissions blocks claim when off, auto-arms on attach/delegate/claim, and respects Ctrl+F12 kill switch', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  const { call, data, secret, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+
+  assert.equal((await call('state')).body.result.bypass_permissions, false);
+  await attach(call);
+  assertDenied(await call('claim_delegate', {}));
+
+  // Enable bypass from UI: auto-arms delegate + allow_external + grant on attached window.
+  const enabled = await call('set_bypass_permissions', { bypass: true }, ui);
+  assert.equal(enabled.status, 200);
+  assert.deepEqual([enabled.body.result.bypass_permissions, enabled.body.result.autonomy, enabled.body.result.allow_external, enabled.body.result.owner],
+    [true, 'delegate', true, 'agent']);
+  assert.equal(JSON.parse(await readFile(join(data, 'control-settings.json'), 'utf8')).bypass_permissions, true);
+
+  // Re-attaching a window while bypass is enabled automatically arms delegate for the new session.
+  await attach(call);
+  const afterAttach = (await call('state')).body.result;
+  assert.deepEqual([afterAttach.bypass_permissions, afterAttach.autonomy, afterAttach.allow_external, afterAttach.owner],
+    [true, 'delegate', true, 'agent']);
+
+  // Non-emergency pause / switch to advise is automatically re-armed by delegate_goal / claim_delegate.
+  assert.equal((await call('focus_pause', {}, ui)).status, 200);
+  assert.equal((await call('state')).body.result.owner, 'player');
+  const claimed = await call('claim_delegate', {}, { caller: 'mcp' });
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.body.result.granted, true);
+  assert.equal((await call('state')).body.result.owner, 'agent');
+
+  assert.equal((await call('set_autonomy', { mode: 'advise' }, ui)).status, 200);
+  const delegated = await call('delegate_goal', { text: 'Proceed with bypass' }, { caller: 'cli' });
+  assert.equal(delegated.status, 200);
+  await pi.prompted;
+  assert.equal((await call('state')).body.result.autonomy, 'delegate');
+  assert.equal((await pi.tool('claim_delegate')).result.granted, true);
+
+  // Human Ctrl+F12 emergency takeover pauses bypass so external calls cannot override it.
+  session.takeOver();
+  assertDenied(await call('claim_delegate', {}, { caller: 'mcp' }));
+  assertDenied(await call('delegate_goal', { text: 'Cannot bypass hotkey' }, { caller: 'cli' }));
+  assertDenied(await call('execute_subgoal', { instruction: 'Blocked after hotkey' }, { caller: 'mcp' }));
+  // External set_bypass_permissions(true) cannot override the human kill switch either.
+  assert.equal((await call('set_bypass_permissions', { bypass: true }, { caller: 'cli' })).status, 200);
+  assertDenied(await call('claim_delegate', {}, { caller: 'mcp' }));
+
+  // Submitting a new UI goal clears the hotkey pause and re-arms delegate.
+  const uiGoal = await call('delegate_goal', { text: 'Resume from UI after human check' }, ui);
+  assert.equal(uiGoal.status, 200);
+  assert.equal((await call('state')).body.result.owner, 'agent');
+
+  // UI explicit stop also pauses bypass until UI re-enables or sends a new prompt.
+  assert.equal((await call('stop_execution', {}, ui)).status, 200);
+  assertDenied(await call('claim_delegate', {}, { caller: 'mcp' }));
+  assert.equal((await call('set_bypass_permissions', { bypass: true }, ui)).body.result.owner, 'agent');
+  assert.equal((await call('claim_delegate', {}, { caller: 'mcp' })).status, 200);
+
+  await service.close();
+  const restarted = await startControl({ data, uiToken: secret });
+  try {
+    assert.equal(restarted.kernel.snapshot().snapshot.bypass_permissions, true);
+  } finally { await restarted.close(); }
+});
+
+test('semantic frame_unavailable with input_sent falls back to observe to attach after_image', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  const { call, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  await attach(call);
+  await call('set_bypass_permissions', { bypass: true });
+  await call('delegate_goal', { text: 'Click button even if frame read races' }, { caller: 'cli' });
+  await pi.prompted;
+
+  session.semanticFailure = { code: 'frame_unavailable', error: '无法取得动作后画面', input_sent: true };
+  session.observeResult = { file: afterFrame, frame_id: 3, image: afterImage };
+  const reply = await pi.tool('ui_click', { target: { x: 0.5, y: 0.5 }, expected_epoch: 7 });
+  assert.equal(reply.result.code, 'frame_unavailable');
+  assert.equal(reply.result.input_sent, true);
+  assert.equal(reply.result.after_frame_id, 3);
+  assert.equal(reply.result.after_frame, afterFrame);
+  assert.equal(reply.result.after_frame_url, `/media/${sessionId}/${afterFrame}`);
+  assert.equal(reply.result.after_image, afterImage);
+  assert.equal(reply.result.after_frame_error, undefined);
+  pi.finish({ text: 'Checked attached fallback image' });
+});
+
+test('list_rpc and GET /rpc expose every Studio RPC operation with studio context parity', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  const { call, service } = studio;
+  const { GAME_TOOL_NAMES } = await import('./game-tools.mjs');
+  const { RPC_CATALOG } = await import('./rpc-catalog.mjs');
+
+  const catalog = (await call('list_rpc')).body.result;
+  const exposed = new Set(catalog.operations.map((entry) => entry.operation));
+  assert.equal(catalog.count, RPC_CATALOG.length);
+  assert.equal(exposed.size, RPC_CATALOG.length);
+
+  // Verify every #dispatch switch case in kernel.mjs and every game tool is present in list_rpc.
+  const kernelSource = await readFile(join(import.meta.dirname, 'kernel.mjs'), 'utf8');
+  const dispatchSection = kernelSource.slice(kernelSource.indexOf('async #dispatch('), kernelSource.lastIndexOf('async close()'));
+  for (const match of dispatchSection.matchAll(/^\s*case '([a-z_]+)':/gm)) {
+    assert.ok(exposed.has(match[1]), `kernel dispatch RPC "${match[1]}" missing from list_rpc`);
+  }
+  for (const gameTool of GAME_TOOL_NAMES) {
+    assert.ok(exposed.has(gameTool), `game tool RPC "${gameTool}" missing from list_rpc`);
+  }
+
+  // Filtering via POST /rpc and GET /rpc works cleanly.
+  const accessOnly = (await call('list_rpc', { category: 'access', read_only: false })).body.result;
+  assert.ok(accessOnly.operations.some((entry) => entry.operation === 'set_bypass_permissions'));
+  assert.ok(accessOnly.operations.every((entry) => entry.category === 'access' && entry.read_only === false));
+
+  const httpGet = await fetch(`${service.info.url}/rpc?search=bypass`, { headers: { authorization: `Bearer ${service.info.token}` } });
+  assert.equal(httpGet.status, 200);
+  const httpBody = await httpGet.json();
+  assert.equal(httpBody.ok, true);
+  assert.ok(httpBody.result.operations.some((entry) => entry.operation === 'set_bypass_permissions'));
+
+  // get_studio_context and inspect_recent_decisions work directly as Control RPCs.
+  const ctx = (await call('get_studio_context')).body.result;
+  assert.equal(ctx.bypass_permissions, false);
+  assert.equal(ctx.preset, null);
+  const decisions = (await call('inspect_recent_decisions', { limit: 4 })).body.result;
+  assert.ok(Array.isArray(decisions.decisions));
+});

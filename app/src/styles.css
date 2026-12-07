@@ -533,6 +533,7 @@ body.tauri[data-layout="studio"] #root {
 .tool-summary-row:hover { background: var(--surface); }
 .tool-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--muted); }
 .tool-dot.green { background: var(--green); }
+.tool-dot.amber { background: var(--amber); }
 .tool-dot.cyan { background: var(--cyan); }
 .tool-dot.red { background: var(--red); }
 .tool-dot.pulse { animation: pulse-dot 1.4s ease-in-out infinite; }
@@ -697,6 +698,24 @@ button.trace-event:hover { background: var(--inset); border-color: var(--blue); 
   font-size: 10.5px; color: var(--muted); padding: 2px 7px;
   border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface);
 }
+.bypass-pill[aria-pressed="true"] {
+  background: var(--amber-soft); border-color: var(--amber); color: var(--amber); font-weight: 600;
+}
+.composer-model-select {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px;
+  border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface);
+  color: var(--ink-2); font-size: 10.5px; max-width: 190px; min-width: 0;
+  transition: border-color 0.14s, background-color 0.14s, color 0.14s;
+}
+.composer-model-select:hover { border-color: var(--line-strong); color: var(--ink); }
+.composer-model-select.warn { border-color: var(--amber); background: var(--amber-soft); color: var(--amber); }
+.composer-model-select select {
+  border: 0; outline: 0; background: transparent; color: inherit; font: 500 10.5px var(--font-mono);
+  max-width: 162px; min-width: 0; text-overflow: ellipsis; cursor: pointer;
+}
+.composer-model-select select:disabled { opacity: 0.5; cursor: not-allowed; }
+.composer-model-select select option,
+.composer-model-select select optgroup { background: var(--surface); color: var(--ink); }
 
 /* ── Dividers ─────────────────────────────────────────── */
 .divider { position: relative; touch-action: none; cursor: col-resize; }

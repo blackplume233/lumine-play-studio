@@ -1036,6 +1036,22 @@ export const COMMANDS: CommandSpec[] = [
     format: formatJson,
   },
   {
+    key: "access bypass",
+    tokens: ["access", "bypass"],
+    summary: "设置 Bypass 自动委托授权开关",
+    usage: "lumine-cli access bypass <on|off>",
+    options: [],
+    positionals: [{ name: "bypass", description: "on 或 off", required: true }],
+    build(ctx) {
+      if (ctx.positionals.length !== 1) throw new UsageError("access bypass 需要 on 或 off");
+      const raw = ctx.positionals[0];
+      if (raw === "on" || raw === "true") return { operation: "set_bypass_permissions", args: { bypass: true } };
+      if (raw === "off" || raw === "false") return { operation: "set_bypass_permissions", args: { bypass: false } };
+      throw new UsageError("access bypass 只能是 on 或 off");
+    },
+    format: formatJson,
+  },
+  {
     key: "access pause",
     tokens: ["access", "pause"],
     summary: "暂停当前输入并释放键鼠",
@@ -1395,9 +1411,15 @@ export function topHelp(): string {
   const lines = [
     `Lumine Play Studio 命令行 ${VERSION}`,
     "",
-    "用法：lumine-cli <命令> [参数] [--json]",
+    "用法：lumine-cli rpc list | lumine-cli <operation> [--<param> <value> | --args '<json>'] [--json]",
     "",
-    "命令：",
+    "动态 RPC 入口（从 Control 实时获取并调用全部 Studio RPC）：",
+    "  rpc list              查看 Control 暴露的全部 RPC 操作清单",
+    "  rpc describe <op>     查看指定 RPC 的参数契约与用法",
+    "  rpc call <op> [...]   按参数或 --args/--file 调用任意 Control RPC",
+    "  <operation> [...]     直接按 RPC 名称调用（支持所有 Studio/Control/Game RPC）",
+    "",
+    "兼容快捷别名：",
   ];
   for (const specs of groups.values()) {
     for (const spec of specs) {

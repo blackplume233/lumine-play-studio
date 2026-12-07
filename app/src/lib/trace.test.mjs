@@ -12,7 +12,7 @@ const vite = await createServer({
   server: { middlewareMode: true, ws: false, watch: null },
 });
 after(() => vite.close());
-const [{ normalizeTimeline }, { buildExternalTurns, stepsForTool }, { ExternalTurns }, { ControlProvider }, { ControlClient }] = await Promise.all([
+const [{ coerceState, normalizeTimeline }, { buildExternalTurns, stepsForTool }, { ExternalTurns }, { ControlProvider }, { ControlClient }] = await Promise.all([
   vite.ssrLoadModule('/src/lib/normalize.ts'),
   vite.ssrLoadModule('/src/lib/trace.ts'),
   vite.ssrLoadModule('/src/components/ExternalTurns.tsx'),
@@ -162,4 +162,23 @@ test('the client retains run records as the Control window rolls and clears them
   client.setState({ session_id: otherSession, timeline: [{ ...step, session_id: session }] });
   assert.deepEqual(client.getSnapshot().runTrace, []);
   client.dispose();
+});
+
+test('sent semantic tools with action_unverified or after_frame_error render an amber verification badge instead of red failure', () => {
+  const clickCall = { id: 'click-call', type: 'tool', name: 'ui_click', run_id: active.run_id, tool_call_id: 'call-click', elapsed: 2, args: { target: { x: 0.5, y: 0.5 } } };
+  const unverified = {
+    id: 'click-result', type: 'tool_result', name: 'ui_click', run_id: active.run_id, tool_call_id: 'call-click',
+    elapsed: 3, status: 'error', code: 'action_unverified', error: '画面未变化', input_sent: true,
+  };
+  const frameErrCall = { id: 'tap-call', type: 'tool', name: 'ui_tap_key', run_id: active.run_id, tool_call_id: 'call-tap', elapsed: 4, args: { key: 'space' } };
+  const frameErrResult = {
+    id: 'tap-result', type: 'tool_result', name: 'ui_tap_key', run_id: active.run_id, tool_call_id: 'call-tap',
+    elapsed: 5, status: 'ok', input_sent: true, after_frame_error: '动作后取证帧尚未归档',
+  };
+  const [turn] = buildExternalTurns(timeline(goal, clickCall, unverified, frameErrCall, frameErrResult), active, session);
+  const html = renderTurns([turn]);
+  assert.match(html, /data-tool-name="ui_click".*pill-tag amber">已发送 · 待核对/s);
+  assert.match(html, /data-tool-name="ui_tap_key".*pill-tag amber">已发送 · 待核对/s);
+  assert.doesNotMatch(html, /pill-tag red">失败/);
+  assert.equal(coerceState({ bypass_permissions: true }).bypass_permissions, true);
 });

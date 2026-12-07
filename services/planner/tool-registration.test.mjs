@@ -162,8 +162,13 @@ test('unverified clicks and taps tell Pi to observe again and retain post-action
     assert.deepEqual(toolErrorStatus(receipt), { isError: true });
     assert.equal(receipt.details.input_sent, true);
     assert(receipt.content.some((item) => item.type === 'text' && /observe_game.*是否已选中.*淡入/.test(item.text)));
+    assert(receipt.content.some((item) => item.type === 'text' && /物理输入已实际发送.*不要对同一坐标连续重复超过 2 次.*不要惊慌调用 request_handoff/.test(item.text)));
     assert(receipt.content.some((item) => item.type === 'image' && item.data === afterImage));
   }
+  const unavailable = toolReceipt({ result: { code: 'frame_unavailable', error: '无法取得动作后画面',
+    input_sent: true, after_frame_id: 3378, after_image: afterImage } }, { op: 'perform_action', imageMode: 'optional', vision: true });
+  assert(unavailable.content.some((item) => item.type === 'text' && /物理输入已实际发送.*input_sent=true/.test(item.text)));
+  assert(unavailable.content.some((item) => item.type === 'image' && item.data === afterImage));
 });
 
 test('provider registrations and receipts survive the planner JSONL transport', async (t) => {
@@ -297,6 +302,7 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   assert.ok(!executeTool.parameters.required.includes('thinking_mode'));
   const tools = new Map(slow.tools.map(({ function: tool }) => [tool.name, tool.parameters]));
   assert.ok(tools.has('perform_action'));
+  assert.ok(tools.has('claim_delegate'));
   const checkpointFinish = tools.get('goal_checkpoint').properties.finish;
   assert.deepEqual(checkpointFinish.enum ?? checkpointFinish.anyOf?.map(({ const: v }) => v), ['completed', 'failed', 'handoff']);
   assert.ok(tools.has('set_timer') && tools.has('watch_game'));

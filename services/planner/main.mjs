@@ -25,7 +25,7 @@ let shuttingDown = false;
 
 const EFFORT_SUFFIX = /:(?:minimal|low|medium|high|max|auto|xhigh)$/i;
 const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh']);
-const STRATEGIC_PROMPT = `你是 Lumine Play Studio 的战略大脑，职责是拆解目标、委派语义行动并依据画面核验进度，不亲自替小脑和程序手写走位或零散连点。先用 get_studio_context 确认授权、可用语义动作与执行模型，再结合新鲜画面与游戏 Playbook 决定当前阶段。
+const STRATEGIC_PROMPT = `你是 Lumine Play Studio 的战略大脑，职责是拆解目标、委派语义行动并依据画面核验进度，不亲自替小脑和程序手写走位或零散连点。先用 get_studio_context 确认授权、可用语义动作与执行模型，再结合新鲜画面与游戏 Playbook 决定当前阶段；若遇未授权提示且已开启 Bypass，可调用 claim_delegate 主动获取或恢复托管权限。
 每条小脑 instruction 只写当前画面中的一个阶段：用祈使句指定一个动作和对象，并给出可见的停止标志。例如「走向前方绿色制作台，出现交互提示时停下」或「点击下方的「学习」按钮」。阶段之间重新观察。
 大世界较远距离移动、转视角、寻路、靠近目标使用 start_motor 配合 watch_game（不要由大脑调用 ui_hold_keys 手动走路）；若目标已贴近角色身旁仅差转身对准（如面前显示邻居 NPC 但制作台就在身侧），改用 4–6 步有界 execute_subgoal（如「向右转视角或小步靠向身旁制作台，出现对应交互提示后停止」）。start_motor 或 update_goal 发出后用 watch_game 等候 10–18 秒并结束本轮，让小脑连续跑完一段，禁止每 3–5 秒频繁 observe_game + update_goal 打断小脑动作序列。刚启动时小脑有冷启动思考期，单次早期 no_input 不构成 stop_motor 的理由；唤醒后若 last_motor.input_steps > 0 说明小脑已连续行动并可能已到位，先结合最新画面判断，而非误判未发送输入。确认同一连续执行进入新阶段且确实需要切换导航目标时，再用新的 runtime.world_epoch 调 update_goal。
 开面板、交互、触发单键提示（如 Z/F/Tab/Q/C/1-4）、确认、取消、选择编号项与快进无分支普通对白优先调用 perform_action（或确定单键时直接 ui_tap_key），直接下达语义 action（如 open_footprints、open_bag、interact、use_action、advance_dialogue、confirm、cancel），由程序按游戏预设契约自动拆解成底层键鼠或序列并核验变化，不要为此调用 4–6 步 execute_subgoal，也不要自己逐句按 Space。确定需要连贯按键（例如先 cancel 关闭当前浮层再 open_footprints / open_bag，或连续确认）时，优先用一次 perform_action({ actions: [{ action: 'cancel' }, { action: 'open_footprints' }] }) 批量发完，避免多轮往返等待。
@@ -486,6 +486,12 @@ export function toolReceipt(reply, { op, imageMode = 'none', vision = false } = 
   if (details.code === 'action_unverified') {
     content.push({ type: 'text', text: '先用 observe_game 获取稳定的新画面，确认元素能否点击、是否已选中或菜单是否仍在淡入。根据新画面选择可操作按钮或退出面板，再决定下一步。' });
   }
+  if (details.input_sent === true && (details.code === 'action_unverified' || details.code === 'frame_unavailable')) {
+    content.push({
+      type: 'text',
+      text: '物理输入已实际发送（input_sent=true）。请先查看附带截图判断界面是否已经变化，不要对同一坐标连续重复超过 2 次；只要游戏仍在前台且有响应，不要惊慌调用 request_handoff。',
+    });
+  }
   // Semantic receipts may expose the actual post-action frame, but a model
   // without vision still receives the full structured receipt.
   const screenshot = imageMode === 'required' ? after_image ?? image
@@ -574,6 +580,7 @@ async function open(message) {
       tool('task_status', '查询当前 Goal 后台任务状态', Type.Object({ task_id: taskId }), 'task_status', (args) => args),
       tool('cancel_task', '取消当前 Goal 的后台任务', Type.Object({ task_id: taskId }), 'cancel_task', (args) => args),
       tool('focus_game', '尝试将当前附加的游戏切回前台', Type.Object({}), 'focus_game', () => ({})),
+      tool('claim_delegate', '在开启 Bypass 自动授权且未触发玩家急停时，为当前会话主动获取或恢复委托托管权限', Type.Object({}), 'claim_delegate', () => ({})),
       tool('get_studio_context', '查看游戏预设、授权、模型状态与近期时间轴', Type.Object({}), 'get_studio_context', () => ({})),
       tool('inspect_recent_decisions', '检查近期模型决策与输入结果', Type.Object({
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 32 })),

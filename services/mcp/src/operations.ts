@@ -127,6 +127,18 @@ const gameDefinitions: ToolDefinition[] = GAME_TOOLS.map(({ name, description, r
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
+    name: "list_rpc",
+    operation: "list_rpc",
+    title: "列出可用控制 RPC",
+    description: "返回控制服务当前暴露的全部 RPC 操作名称、分类、读写属性、推荐超时和参数契约。只读。",
+    schema: {
+      category: z.string().min(1).max(32).optional(),
+      read_only: z.boolean().optional(),
+      search: z.string().min(1).max(100).optional(),
+    },
+    annotations: READ_ONLY,
+  },
+  {
     name: "diag_snapshot",
     operation: "diag_snapshot",
     title: "读取工作台诊断快照",
@@ -324,6 +336,22 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     title: "设置托管自动聚焦",
     description: "保存委托托管时是否自动请求将绑定窗口切到前台。默认开启。",
     schema: { auto_focus: z.boolean() },
+    annotations: { ...MUTATING, idempotentHint: true },
+  },
+  {
+    name: "set_bypass_permissions",
+    operation: "set_bypass_permissions",
+    title: "设置 Bypass 自动授权",
+    description: "开启或关闭 Bypass 自动委托授权。开启后绑定窗口或委派目标时自动进入委托托管并允许外部执行；玩家按 Ctrl+F12 急停仍优先。",
+    schema: { bypass: z.boolean().describe("是否开启 Bypass 自动委托授权") },
+    annotations: { ...MUTATING, destructiveHint: true },
+  },
+  {
+    name: "claim_delegate",
+    operation: "claim_delegate",
+    title: "主动获取委托托管权限",
+    description: "在 Bypass 开启且未触发玩家急停时，为当前会话主动获取或恢复委托托管权限；Bypass 关闭时返回 403。",
+    schema: { session_id: sessionId },
     annotations: { ...MUTATING, idempotentHint: true },
   },
   {

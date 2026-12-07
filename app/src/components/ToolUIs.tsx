@@ -31,8 +31,17 @@ function textOf(value: unknown): string {
   return '';
 }
 
+function isSoftSentWarning(result: Record<string, unknown>): boolean {
+  return result.input_sent === true && (
+    result.code === 'action_unverified'
+    || result.code === 'frame_unavailable'
+    || Boolean(result.after_frame_error)
+  );
+}
+
 function statusOf(props: AnyProps, result: Record<string, unknown>): { label: string; className: string } {
   if (props.status?.type === 'requires-action') return { label: '待审批', className: 'pill-tag amber' };
+  if (isSoftSentWarning(result)) return { label: '已发送 · 待核对', className: 'pill-tag amber' };
   if (props.status?.type === 'incomplete' || props.isError || result.error) return { label: '✕ 失败', className: 'pill-tag red' };
   if (props.status?.type === 'running' || (result.message && !props.result)) return { label: '● 运行中', className: 'pill-tag cyan' };
   if (props.result !== undefined) return { label: props.toolName === 'start_motor' ? '✓ 已启动' : '✓ 已完成', className: 'pill-tag green' };
@@ -62,12 +71,14 @@ function CompactToolShell({
   children: ReactNode;
 }) {
   const status = statusOf(props, result);
+  const softWarn = isSoftSentWarning(result);
+  const hardError = Boolean(error) && !softWarn;
   const running = props.status?.type === 'running';
   const duration = msOf(result);
   return (
-    <details className={`tool-card compact ${error ? 'error' : ''}`} open={Boolean(error) || running}>
+    <details className={`tool-card compact ${hardError ? 'error' : ''}`} open={hardError || running}>
       <summary className="tool-summary-row">
-        <span className={`tool-dot ${error ? 'red' : running ? 'cyan pulse' : 'green'}`} aria-hidden="true" />
+        <span className={`tool-dot ${softWarn ? 'amber' : hardError ? 'red' : running ? 'cyan pulse' : 'green'}`} aria-hidden="true" />
         <span className="tool-name">{props.toolName}</span>
         {badge ? <span className="scope-tag mono">{badge}</span> : null}
         <span className="tool-inline-summary" title={error || summaryText}>{error || summaryText}</span>
@@ -98,8 +109,10 @@ function ToolShell({
   steps?: ReactNode;
 }) {
   const status = statusOf(props, result);
+  const softWarn = isSoftSentWarning(result);
+  const hardError = Boolean(error) && !softWarn;
   return (
-    <div className={`tool-card ${error ? 'error' : ''}`}>
+    <div className={`tool-card ${hardError ? 'error' : ''}`}>
       <div className="tool-head">
         <span className="tool-name">{props.toolName}</span>
         <span className={status.className}>{status.label}</span>
@@ -211,6 +224,7 @@ function ExecuteCard(props: AnyProps) {
   const slices = receipts.length;
   const sent = sentReceiptCount(receipts);
   const inputSent = Boolean(result.input_sent);
+  const softWarn = isSoftSentWarning(result);
   const sash = isRecordValue(result.sash) ? result.sash : null;
   const pendingResult = props.result === undefined && props.status?.type !== 'incomplete' && props.status?.type !== 'requires-action';
   return (
@@ -233,10 +247,10 @@ function ExecuteCard(props: AnyProps) {
             {[
               slices ? `${slices} 条切片回执` : '',
               sash ? `SASH ${textOf(sash.episode ?? sash.episode_index ?? '') || '—'}` : '',
-              error ? '执行失败' : inputSent ? '键鼠已发送' : '零键鼠',
+              softWarn ? '已发送 · 待核对' : error ? '执行失败' : inputSent ? '键鼠已发送' : '零键鼠',
             ].filter(Boolean).join(' · ') || '等待执行端回报'}
           </p>
-          {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
+          {error ? <p className="sub" style={{ color: softWarn ? 'var(--amber)' : 'var(--red)' }}>{error}</p> : null}
         </div>
       </ToolShell>
       {pending ? <ApprovalGate key={approval.id} approval={approval} /> : null}
@@ -253,6 +267,7 @@ function MotorCard(props: AnyProps) {
   const args = isRecordValue(props.args) ? props.args : {};
   const result = recordOf(props.result);
   const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const softWarn = isSoftSentWarning(result);
   const instruction = textOf(args.instruction) || textOf(result.instruction);
   const motorId = textOf(result.motor_id ?? result.request_id);
   return (
@@ -265,7 +280,7 @@ function MotorCard(props: AnyProps) {
     >
       <div className="tool-detail no-thumb" style={{ gridColumn: '1 / -1' }}>
         <p>{instruction || '连续执行'}</p>
-        {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
+        {error ? <p className="sub" style={{ color: softWarn ? 'var(--amber)' : 'var(--red)' }}>{error}</p> : null}
       </div>
     </ToolShell>
   );

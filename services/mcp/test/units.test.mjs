@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,12 +13,16 @@ import { TOOL_DEFINITIONS, TOOL_NAMES } from "../dist/operations.js";
 import { GAME_TOOLS, GAME_TOOL_NAMES, SEMANTIC_TOOLS, validateGameTool } from "../dist/game-tools.mjs";
 import { UsageError, parseGlobal, parseOptions } from "../dist/cli-args.js";
 import { findCommand } from "../dist/cli-spec.js";
+import { formatRpcCatalog, formatRpcDescription, parseRpcInvocation, parseRpcListOptions } from "../dist/rpc-cli.js";
+
+const execFileAsync = promisify(execFile);
 import { redact } from "../dist/redact.js";
 import { startHttpServer } from "../dist/mcp-http.js";
 import { createMcpServer } from "../dist/mcp-server.js";
 import { controlToolFailure, latestContext, parseTacticalProposal } from "../../planner/main.mjs";
 
 const EXPECTED_TOOLS = [
+  "list_rpc",
   "diag_snapshot",
   "list_windows",
   "attach_window",
@@ -36,6 +42,8 @@ const EXPECTED_TOOLS = [
   "set_autonomy",
   "set_external_access",
   "set_auto_focus",
+  "set_bypass_permissions",
+  "claim_delegate",
   "focus_pause",
   "resume",
   "resolve_approval",
@@ -344,6 +352,8 @@ test("external access, approval and log commands forward typed Control arguments
     [["access", "mode", "delegate", "--allow-external", "false"], "set_autonomy", { mode: "delegate", allow_external: false }],
     [["access", "external", "false"], "set_external_access", { allow_external: false }],
     [["access", "auto-focus", "false"], "set_auto_focus", { auto_focus: false }],
+    [["access", "bypass", "on"], "set_bypass_permissions", { bypass: true }],
+    [["access", "bypass", "off"], "set_bypass_permissions", { bypass: false }],
     [["access", "pause"], "focus_pause", {}],
     [["access", "resume", "--allow-external", "true"], "resume", { allow_external: true }],
     [["approval", "resolve", "approval-1", "false"], "resolve_approval", { id: "approval-1", approved: false }],
@@ -361,6 +371,7 @@ test("external access, approval and log commands forward typed Control arguments
   }
   assert.throws(() => invokeCli("access", "mode", "automatic"), UsageError);
   assert.throws(() => invokeCli("access", "external", "1"), UsageError);
+  assert.throws(() => invokeCli("access", "bypass", "maybe"), UsageError);
   assert.throws(() => invokeCli("access", "resume", "--allow-external", "yes"), UsageError);
   assert.throws(() => invokeCli("approval", "resolve", "approval-1"), UsageError);
 });
@@ -524,5 +535,83 @@ test("HTTP MCP transport rejects non-loopback Origin and honours bearer auth", a
     assert.equal(unauthorized.status, 401);
   } finally {
     await guarded.close();
+  }
+});
+
+test("thin RPC CLI parses dynamic schemas and executes live Control RPCs", async () => {
+  const sampleSpec = {
+    operation: "set_bypass_permissions",
+    category: "access",
+    summary: "开启或关闭 Bypass 自动委托授权",
+    read_only: false,
+    timeout_ms: 25_000,
+    params: {
+      bypass: { type: "boolean", required: true, description: "是否启用 Bypass" },
+      note: { type: "string", description: "备注" },
+      retries: { type: "integer", description: "重试次数" },
+      threshold: { type: "number", description: "阈值" },
+      tags: { type: "array", description: "标签" },
+      mode: { type: "string", enum: ["auto", "manual"], description: "模式" },
+    },
+  };
+
+  assert.deepEqual(parseRpcInvocation(["--bypass", "--retries", "3", "--threshold", "0.75", "--tags", '["a"]', "--mode", "auto"], sampleSpec), {
+    bypass: true, retries: 3, threshold: 0.75, tags: ["a"], mode: "auto",
+  });
+  assert.deepEqual(parseRpcInvocation(["--args", '{"bypass":false,"note":"ok"}', "--bypass", "true"], sampleSpec), {
+    bypass: true, note: "ok",
+  });
+  assert.deepEqual(parseRpcListOptions(["--category", "access", "--readonly", "--search", "bypass"]), {
+    category: "access", read_only: true, search: "bypass",
+  });
+  assert.throws(() => parseRpcInvocation([], sampleSpec), UsageError);
+  assert.throws(() => parseRpcInvocation(["--unknown", "1"], sampleSpec), UsageError);
+  assert.throws(() => parseRpcInvocation(["--bypass", "--mode", "bad"], sampleSpec), UsageError);
+  assert.match(formatRpcDescription(sampleSpec), /set_bypass_permissions/);
+  assert.match(formatRpcCatalog({ count: 1, operations: [sampleSpec] }), /set_bypass_permissions/);
+
+  const calls = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const { operation, args } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      calls.push({ operation, args });
+      let result = {};
+      if (operation === "list_rpc") {
+        result = { count: 2, operations: [sampleSpec, { operation: "claim_delegate", category: "access", summary: "主动申请委托权限", read_only: false, timeout_ms: 15_000, params: {} }] };
+      } else if (operation === "set_bypass_permissions") {
+        result = { bypass_permissions: args.bypass, autonomy: "delegate" };
+      } else if (operation === "claim_delegate") {
+        result = { granted: true, session_id: "mock" };
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, result }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseArgs = [join(import.meta.dirname, "..", "dist", "cli.js"), "--url", `http://127.0.0.1:${port}`, "--token", "local"];
+  try {
+    const listOut = await execFileAsync(process.execPath, [...baseArgs, "rpc", "list", "--json"]);
+    assert.equal(JSON.parse(listOut.stdout).result.count, 2);
+
+    const descOut = await execFileAsync(process.execPath, [...baseArgs, "rpc", "describe", "set_bypass_permissions"]);
+    assert.match(descOut.stdout, /--bypass/);
+
+    const callOut = await execFileAsync(process.execPath, [...baseArgs, "rpc", "call", "set_bypass_permissions", "--bypass", "--json"]);
+    assert.deepEqual(JSON.parse(callOut.stdout), { ok: true, result: { bypass_permissions: true, autonomy: "delegate" } });
+
+    const directOut = await execFileAsync(process.execPath, [...baseArgs, "claim_delegate", "--json"]);
+    assert.deepEqual(JSON.parse(directOut.stdout), { ok: true, result: { granted: true, session_id: "mock" } });
+
+    assert.deepEqual(
+      calls.filter((c) => c.operation !== "list_rpc"),
+      [
+        { operation: "set_bypass_permissions", args: { bypass: true } },
+        { operation: "claim_delegate", args: {} },
+      ],
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

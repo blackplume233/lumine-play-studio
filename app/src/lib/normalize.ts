@@ -110,7 +110,7 @@ function normalizeOwner(value: unknown): Owner {
 function normalizeLane(value: unknown, kind: string): Lane {
   if (value === 'plan' || value === 'model' || value === 'control') return value;
   if (['goal', 'tool', 'tool_result', 'requires-action', 'assistant_turn', 'thinking', 'thinking_delta'].includes(kind)) return 'plan';
-  if (/owner|handoff|stop|attached|approval|focus|pause|resume|autonomy|external|grant|^call$/.test(kind)) return 'control';
+  if (/owner|handoff|stop|attached|approval|focus|pause|resume|autonomy|external|bypass|grant|^call$/.test(kind)) return 'control';
   if (/plan|thought/.test(kind)) return 'plan';
   return 'model';
 }
@@ -151,6 +151,7 @@ function titleFor(kind: string, raw: Record<string, unknown>): string {
     case 'approval': return raw.approved === true ? '已批准执行' : raw.approved === false ? '执行未获批准' : '执行审批';
     case 'autonomy': return '自主模式变更';
     case 'external_access': return raw.allow_external === true ? '启用外部访问' : raw.allow_external === false ? '停用外部访问' : '外部访问变更';
+    case 'bypass_permissions': return raw.bypass_permissions === true ? '开启 Bypass 自动授权' : raw.bypass_permissions === false ? '关闭 Bypass 自动授权' : 'Bypass 权限变更';
     case 'external_op':
     case 'call': return `调用审计${string(raw.operation) ? ` · ${raw.operation}` : ''}`;
     case 'grant': return '键鼠授权';
@@ -501,6 +502,7 @@ export function emptyState(): StudioState {
   return {
     autonomy: 'approve',
     auto_focus: true,
+    bypass_permissions: false,
     owner: 'player',
     target: null,
     session_id: null,
@@ -556,6 +558,7 @@ export function coerceState(value: unknown, previous?: StudioState): StudioState
     last_decision: has('last_decision') ? (isRecord(raw.last_decision) ? raw.last_decision : null) : base.last_decision,
     allow_external: has('allow_external') ? bool(raw.allow_external) : base.allow_external,
     auto_focus: typeof raw.auto_focus === 'boolean' ? raw.auto_focus : base.auto_focus,
+    bypass_permissions: has('bypass_permissions') ? bool(raw.bypass_permissions) : base.bypass_permissions,
     planner: has('planner') ? normalizePlannerConfig(raw.planner) : base.planner,
     model_config: has('model_config') ? normalizeModelConfig(raw.model_config) : base.model_config,
     model_runtime: has('model_runtime') ? normalizeModelRuntime(raw.model_runtime) : base.model_runtime,

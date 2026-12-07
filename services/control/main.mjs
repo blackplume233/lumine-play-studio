@@ -112,11 +112,22 @@ export async function startControl({ root, data, lock, port = 0, uiToken } = {})
         res.setHeader('Vary', 'Origin');
       }
       if (req.method === 'OPTIONS' && url.pathname === '/rpc') {
-        res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'authorization, content-type, x-lumine-caller' }).end();
+        res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'authorization, content-type, x-lumine-caller' }).end();
         return;
       }
       const caller = credentials(req, url, keys);
       if (!caller) throw new ControlError('unauthenticated', '控制连接凭据无效', 401);
+      if (req.method === 'GET' && url.pathname === '/rpc') {
+        const readOnlyParam = url.searchParams.get('read_only');
+        const rpcArgs = {
+          ...(url.searchParams.get('category') ? { category: url.searchParams.get('category') } : {}),
+          ...(readOnlyParam === 'true' ? { read_only: true } : readOnlyParam === 'false' ? { read_only: false } : {}),
+          ...(url.searchParams.get('search') ? { search: url.searchParams.get('search') } : {}),
+        };
+        const result = await kernel.call('list_rpc', rpcArgs, caller);
+        send(res, 200, { ok: true, result });
+        return;
+      }
       if (req.method === 'POST' && url.pathname === '/rpc') {
         const request = await readRequest(req);
         const controller = new AbortController();

@@ -98,7 +98,12 @@ impl Archive {
                 raw: Arc::clone(&frame.raw),
                 observed: frame.observed,
             });
-            update(state, |state| state.latest_evidence = Some(evidence));
+            update(state, |state| {
+                if state.raw.as_ref().is_none_or(|raw| Arc::ptr_eq(&evidence.raw, raw)) {
+                    state.evidence_requested = false;
+                }
+                state.latest_evidence = Some(evidence);
+            });
             let _ = wake.try_send(());
         }
         Ok(())

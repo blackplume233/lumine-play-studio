@@ -7,6 +7,7 @@ use super::{clipboard::Paste, context::{self, CursorMode, Mode, StaticContext, T
     state::{SemContext, SemGuard}, window::{self, Geometry, PointerCheck}, flag, Fault, Result, Shared};
 
 const FRAME_WAIT: Duration = Duration::from_millis(950);
+const HOVER_FRAME_WAIT: Duration = Duration::from_millis(250);
 const MAX_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy)]
@@ -211,7 +212,11 @@ impl Transaction<'_> {
     }
 
     fn frame(&self, after: Option<(u64, Instant)>) -> Result<Arc<Frame>> {
-        let deadline = Instant::now() + FRAME_WAIT;
+        self.frame_within(after, FRAME_WAIT)
+    }
+
+    fn frame_within(&self, after: Option<(u64, Instant)>, timeout: Duration) -> Result<Arc<Frame>> {
+        let deadline = Instant::now() + timeout;
         let mut state = self.shared.lock();
         loop {
             state.semantic_guard(self.guard)?;
@@ -227,10 +232,14 @@ impl Transaction<'_> {
     }
 
     fn fresh_frame(&self, previous: &Frame, delay: u64) -> Result<Arc<Frame>> {
+        self.fresh_frame_within(previous, delay, FRAME_WAIT)
+    }
+
+    fn fresh_frame_within(&self, previous: &Frame, delay: u64, timeout: Duration) -> Result<Arc<Frame>> {
         self.delay(delay)?;
         let threshold = self.shared.lock().latest(self.guard).map_or(previous.meta.frame_id,
             |frame| frame.meta.frame_id.max(previous.meta.frame_id));
-        self.frame(Some((threshold, Instant::now())))
+        self.frame_within(Some((threshold, Instant::now())), timeout)
     }
 
     fn pressed<T>(&mut self, key: Key, name: &str, pointer: Option<PointerCheck>, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -266,16 +275,21 @@ impl Transaction<'_> {
         }
     }
 
-    fn hover(&mut self, point: Point, before: &Frame) -> Result<Arc<Frame>> {
+    fn hover(&mut self, point: Point, before: &Arc<Frame>) -> Result<Arc<Frame>> {
         self.write(Some(PointerCheck::Destination(point.screen)), |_| keys::move_absolute(point.screen))?;
-        let hovered = self.fresh_frame(before, self.policy.timing_hints.pre_hover_ms)?;
-        self.hover = Some(evidence::compare(before, &hovered, Some(point.fraction))?);
-        Ok(hovered)
+        match self.fresh_frame_within(before, self.policy.timing_hints.pre_hover_ms, HOVER_FRAME_WAIT) {
+            Ok(hovered) => {
+                self.hover = Some(evidence::compare(before, &hovered, Some(point.fraction))?);
+                Ok(hovered)
+            }
+            Err(error) if error.code == "frame_unavailable" => Ok(Arc::clone(before)),
+            Err(error) => Err(error),
+        }
     }
 
-    fn click(&mut self, point: Point, button: Button, count: u8, before: &Frame) -> Result<(Arc<Frame>, Arc<Frame>)> {
+    fn click(&mut self, point: Point, button: Button, count: u8, before: &Arc<Frame>) -> Result<(Arc<Frame>, Arc<Frame>)> {
         self.pointer(|this| {
-            let hovered = this.hover(point, before)?;
+            let base = this.hover(point, before)?;
             let hold = this.policy.timing_hints.click_hold_ms;
             for index in 0..count {
                 if index > 0 { this.delay(hold)?; }
@@ -284,8 +298,8 @@ impl Transaction<'_> {
                     this.delay(hold)
                 })?;
             }
-            let after = this.fresh_frame(&hovered, this.policy.timing_hints.post_action_settle_ms)?;
-            Ok((hovered, after))
+            let after = this.fresh_frame(&base, this.policy.timing_hints.post_action_settle_ms)?;
+            Ok((base, after))
         })
     }
 
@@ -310,7 +324,7 @@ impl Transaction<'_> {
     }
 
     fn type_text(&mut self, point: Point, text: &str, clear: Option<&[Keyboard<'_>]>, submit: Option<Keyboard<'_>>,
-                 before: &Frame, mode: Mode) -> Result<(Arc<Frame>, Value)> {
+                 before: &Arc<Frame>, mode: Mode) -> Result<(Arc<Frame>, Value)> {
         let (hovered, mut focused) = self.click(point, Button::Left, 1, before)?;
         if mode != Mode::TextInput && evidence::compare(&hovered, &focused, Some(point.fraction))?["changed"] != true {
             return Err(Fault::new("text_focus_unverified", "无法从游戏画面确认文本框获得焦点"));
@@ -341,7 +355,7 @@ impl Transaction<'_> {
         Ok((typed, verification))
     }
 
-    fn perform(&mut self, step: &Step<'_>, before: &Frame, mode: Mode) -> Result<(Arc<Frame>, Value)> {
+    fn perform(&mut self, step: &Step<'_>, before: &Arc<Frame>, mode: Mode) -> Result<(Arc<Frame>, Value)> {
         self.hover = None;
         let settle = self.policy.timing_hints.post_action_settle_ms;
         match step {
@@ -400,9 +414,9 @@ fn failure(error: Fault, action: Option<&str>, attempts: Option<Vec<Value>>, acc
     response
 }
 
-fn action_name(operation: &str, record: &Value, intent: &str) -> &'static str {
+fn action_name(operation: &str, record: &Value, intent: &str, needs_unlock: bool) -> &'static str {
     match operation {
-        "ui_click" => "unlock_cursor_and_click",
+        "ui_click" => if needs_unlock { "unlock_cursor_and_click" } else { "click" },
         "ui_type_text" => "focus_and_input_text",
         "ui_scroll" => "scroll_panel",
         _ if record.get("key").is_some() => "tap_key",
@@ -682,7 +696,7 @@ pub(super) fn run(shared: &Shared, operation: &str, record: &Value, generation: 
             } else if let Some(key) = context.policy.cursor_unlock.key.as_deref() { Keyboard::parse(key)?; }
         }
         let geometry = context.geometry.ok_or_else(no_geometry)?;
-        Ok((steps, needs_unlock, action_name(operation, record, &intent), geometry))
+        Ok((steps, needs_unlock, action_name(operation, record, &intent, needs_unlock), geometry))
     })();
     let (steps, needs_unlock, action, geometry) = match prepared {
         Ok(result) => result,
@@ -723,9 +737,21 @@ pub(super) fn run(shared: &Shared, operation: &str, record: &Value, generation: 
             }
         }
         Err(error) => {
+            if let Some(hover) = transaction.hover.take() {
+                if let Some(attempt) = attempts.last_mut() { attempt["hover"] = hover; }
+            }
             transaction.rollback_cursor();
             state = shared.lock();
-            failure(error, Some(action), Some(attempts), transaction.accepted)
+            if (transaction.primary_sent || transaction.accepted > 0) && error.code == "frame_unavailable" {
+                let mut reply = failure(error, Some(action), Some(attempts), transaction.accepted.max(1));
+                reply["after_frame_error"] = reply["error"].clone();
+                if let Some(latest) = state.latest(&guard) {
+                    reply["frame_id"] = json!(latest.meta.frame_id);
+                }
+                reply
+            } else {
+                failure(error, Some(action), Some(attempts), transaction.accepted)
+            }
         }
     };
     state.publish_semantic(record, context.generation, Some(&guard), &reply, transaction.accepted)?;
@@ -829,5 +855,139 @@ mod tests {
             let record = json!({"steps":steps});
             assert!(prepare_sequence(&record, &context(), 8000).is_err());
         }
+    }
+
+    struct InputTraceGuard;
+
+    impl InputTraceGuard {
+        fn start() -> Self {
+            keys::TEST_TRANSITIONS.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+            keys::TEST_MOVES.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+            Self
+        }
+    }
+
+    impl Drop for InputTraceGuard {
+        fn drop(&mut self) {
+            keys::TEST_TRANSITIONS.with(|trace| { *trace.borrow_mut() = None; });
+            keys::TEST_MOVES.with(|trace| { *trace.borrow_mut() = None; });
+        }
+    }
+
+    fn test_frame(frame_id: u64, bbox: [i32; 4], fill: u8, mark_center: bool) -> Arc<Frame> {
+        let mut pixels = vec![fill; 80 * 60 * 3];
+        if mark_center {
+            for y in 27..33 {
+                for x in 37..43 {
+                    pixels[(y * 80 + x) * 3..(y * 80 + x + 1) * 3].fill(200);
+                }
+            }
+        }
+        Arc::new(Frame {
+            meta: evidence::Metadata {
+                frame_id, elapsed: frame_id as f64 * 0.1, captured_at: super::super::unix_seconds(),
+                width: 80, height: 60, client_bbox: bbox, file: format!("frames/{frame_id:08}.jpg"),
+            },
+            fetched_at: Instant::now(),
+            pixels,
+        })
+    }
+
+    fn test_shared(bbox: [i32; 4], pre_hover_ms: u64, click_hold_ms: u64, post_action_settle_ms: u64) -> (Arc<Shared>, u64) {
+        use std::sync::{atomic::AtomicBool, mpsc, Condvar, Mutex};
+        let (tx, _rx) = mpsc::channel();
+        let mut state = super::super::state::State::new(tx);
+        let mut policy = StaticContext::default();
+        policy.timing_hints.pre_hover_ms = pre_hover_ms;
+        policy.timing_hints.click_hold_ms = click_hold_ms;
+        policy.timing_hints.post_action_settle_ms = post_action_settle_ms;
+        let geometry = Geometry { bbox, dpi: 96, awareness: "per_monitor_v2" };
+        state.seed_semantic_test("session", "grant", geometry, Mode::UiCursorFree, true, policy, test_frame(1, bbox, 10, false));
+        let generation = state.input_generation();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            semantic_running: AtomicBool::new(false),
+            output: mpsc::channel().0,
+        });
+        (shared, generation)
+    }
+
+    #[test]
+    fn click_still_executes_and_uses_before_frame_when_hover_times_out() {
+        let _trace = InputTraceGuard::start();
+        let bbox = [0, 0, 100, 100];
+        let (shared, generation) = test_shared(bbox, 0, 5, 10);
+        let pusher = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            // Let hover wait exceed HOVER_FRAME_WAIT (250ms) and click settle on Windows 15.6ms timer ticks,
+            // then publish a changed post-click frame well within FRAME_WAIT (950ms).
+            std::thread::sleep(Duration::from_millis(420));
+            pusher.lock().push_test_frame(test_frame(2, bbox, 10, true));
+            pusher.notify();
+        });
+
+        let record = json!({"op":"ui_click","session_id":"session","grant_id":"grant","target":{"x":0.5,"y":0.5}});
+        let reply = run(&shared, "ui_click", &record, generation).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(reply["action"], "click");
+        assert_eq!(reply["input_sent"], true);
+        assert_eq!(reply["after_frame_id"], 2);
+        assert_eq!(reply["verification"]["before_frame_id"], 1);
+        assert_eq!(reply["verification"]["changed"], true);
+        assert!(reply["attempts"][0].get("hover").is_none());
+
+        let moves = keys::TEST_MOVES.with(|trace| trace.borrow().clone().unwrap());
+        let transitions = keys::TEST_TRANSITIONS.with(|trace| trace.borrow().clone().unwrap());
+        assert_eq!(moves, vec![[50, 50]]);
+        assert!(transitions == [(Key::Mouse(Button::Left), true), (Key::Mouse(Button::Left), false)]);
+    }
+
+    #[test]
+    fn click_proceeds_when_hover_frame_has_small_pixel_diff() {
+        let _trace = InputTraceGuard::start();
+        let bbox = [0, 0, 100, 100];
+        let (shared, generation) = test_shared(bbox, 5, 5, 10);
+        let pusher = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            pusher.lock().push_test_frame(test_frame(2, bbox, 10, false));
+            pusher.notify();
+            std::thread::sleep(Duration::from_millis(140));
+            pusher.lock().push_test_frame(test_frame(3, bbox, 10, true));
+            pusher.notify();
+        });
+
+        let record = json!({"op":"ui_click","session_id":"session","grant_id":"grant","target":{"x":0.5,"y":0.5}});
+        let reply = run(&shared, "ui_click", &record, generation).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(reply["input_sent"], true);
+        assert_eq!(reply["after_frame_id"], 3);
+        assert_eq!(reply["attempts"][0]["hover"]["changed"], false);
+        assert_eq!(reply["verification"]["before_frame_id"], 2);
+        assert_eq!(reply["verification"]["changed"], true);
+        let transitions = keys::TEST_TRANSITIONS.with(|trace| trace.borrow().clone().unwrap());
+        assert!(transitions == [(Key::Mouse(Button::Left), true), (Key::Mouse(Button::Left), false)]);
+    }
+
+    #[test]
+    fn post_action_frame_unavailable_returns_non_handoff_receipt_with_input_sent_and_frame_id() {
+        let _trace = InputTraceGuard::start();
+        let bbox = [0, 0, 100, 100];
+        let (shared, generation) = test_shared(bbox, 10, 10, 20);
+        let record = json!({"op":"ui_click","session_id":"session","grant_id":"grant","target":{"x":0.5,"y":0.5}});
+        let reply = run(&shared, "ui_click", &record, generation).unwrap();
+
+        assert_eq!(reply["action"], "click");
+        assert_eq!(reply["input_sent"], true);
+        assert_eq!(reply["code"], "frame_unavailable");
+        assert_eq!(reply["error"], "动作后未取得新游戏画面");
+        assert_eq!(reply["after_frame_error"], "动作后未取得新游戏画面");
+        assert_eq!(reply["handoff"], false);
+        assert_eq!(reply["frame_id"], 1);
+        let transitions = keys::TEST_TRANSITIONS.with(|trace| trace.borrow().clone().unwrap());
+        assert!(transitions == [(Key::Mouse(Button::Left), true), (Key::Mouse(Button::Left), false)]);
     }
 }

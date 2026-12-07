@@ -132,6 +132,25 @@ fn handle(
             let frame = {
                 let mut guard = state.0.lock().unwrap();
                 if evidence {
+                    let now = Instant::now();
+                    if guard.wants_evidence(now) && guard.encode_error.is_none() && guard.archive_error.is_none() {
+                        let min_id = guard.evidence().map_or(0, |frame| frame.meta.frame_id);
+                        let min_captured = guard.live_raw(now).map(|raw| raw.captured);
+                        guard.evidence_requested = true;
+                        state.1.notify_all();
+                        (guard, _) = state.1.wait_timeout_while(guard, SNAPSHOT_WAIT, |guard| {
+                            let now = Instant::now();
+                            guard.evidence_requested
+                                && !guard.ended
+                                && guard.live_raw(now).is_some()
+                                && guard.encode_error.is_none()
+                                && guard.archive_error.is_none()
+                                && !guard.evidence().is_some_and(|frame| {
+                                    frame.meta.frame_id > min_id
+                                        && min_captured.is_none_or(|captured| frame.raw.captured >= captured)
+                                })
+                        }).unwrap();
+                    }
                     guard.evidence().cloned()
                 } else {
                     if guard.wants_snapshot() && guard.encode_error.is_none() {
@@ -276,5 +295,91 @@ fn stream(socket: &mut TcpStream, state: &Shared) -> io::Result<()> {
                 _ => return Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{Frame, RawFrame, State};
+    use lumine_play_studio_lib::native::obs_capture::BgraFrame;
+    use std::net::Ipv4Addr;
+    use std::sync::{Condvar, Mutex};
+
+    fn http_get(port: u16, path: &str) -> String {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[test]
+    fn evidence_request_triggers_on_demand_archive_and_falls_back_cleanly() {
+        let shared: Shared = Arc::new((Mutex::new(State::new("fixture".into(), 30)), Condvar::new()));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = b"secret";
+
+        let server_state = Arc::clone(&shared);
+        let server = thread::spawn(move || serve(listener, port, token, &server_state, (128, 128)));
+
+        // Without any live capture frame, ?evidence=1 fails fast with 503.
+        let started = Instant::now();
+        let empty = http_get(port, "/latest.jpg?evidence=1&token=secret");
+        assert!(empty.starts_with("HTTP/1.1 503 Service Unavailable"), "{empty}");
+        assert!(started.elapsed() < Duration::from_millis(80));
+
+        // Publish a live raw frame and verify ?evidence=1 sets evidence_requested and returns
+        // the newly archived frame as soon as the archiver publishes it.
+        let now = Instant::now();
+        update(&shared, |state| {
+            state.publish_raw(RawFrame {
+                image: BgraFrame::new(4, 4, vec![7; 64]),
+                client_bbox: [0, 0, 4, 4], backend: "wgc", captured: now, epoch: 0,
+            }, 1, now);
+        });
+        let archiver_state = Arc::clone(&shared);
+        let archiver = thread::spawn(move || {
+            let mut guard = archiver_state.0.lock().unwrap();
+            (guard, _) = archiver_state.1.wait_timeout_while(guard, Duration::from_millis(200), |state| {
+                !state.evidence_requested
+            }).unwrap();
+            assert!(guard.evidence_requested);
+            let raw = Arc::clone(guard.raw.as_ref().unwrap());
+            guard.latest_evidence = Some(Arc::new(Frame {
+                meta: FrameMetadata {
+                    frame_id: 5, elapsed: 0.1, width: 4, height: 4, client_bbox: [0, 0, 4, 4],
+                    captured_at: 100.0, bytes: 4, file: Some("frames/00000005.jpg".into()),
+                },
+                jpeg: Arc::new(vec![0xff, 0xd8, 0xff, 0xd9]),
+                raw,
+                observed: Instant::now(),
+            }));
+            guard.evidence_requested = false;
+            archiver_state.1.notify_all();
+        });
+
+        let fast = http_get(port, "/latest.jpg?evidence=1&token=secret");
+        archiver.join().unwrap();
+        assert!(fast.starts_with("HTTP/1.1 200 OK"), "{fast}");
+        assert!(fast.contains("\"file\":\"frames/00000005.jpg\""), "{fast}");
+
+        // If a newer raw frame arrives and archive fails/stalls, ?evidence=1 falls back cleanly to latest_evidence.
+        let later = Instant::now();
+        update(&shared, |state| {
+            state.publish_raw(RawFrame {
+                image: BgraFrame::new(4, 4, vec![9; 64]),
+                client_bbox: [0, 0, 4, 4], backend: "wgc", captured: later, epoch: 0,
+            }, 2, later);
+            state.archive_error = Some("disk full".into());
+        });
+        let fallback = http_get(port, "/latest.jpg?evidence=1&token=secret");
+        assert!(fallback.starts_with("HTTP/1.1 200 OK"), "{fallback}");
+        assert!(fallback.contains("\"frame_id\":5"), "{fallback}");
+
+        update(&shared, |state| state.ended = true);
+        server.join().unwrap();
     }
 }

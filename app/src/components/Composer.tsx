@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAui } from '@assistant-ui/react';
 import { useConnection, useControlClient, useNotify, useStudioState } from '../lib/use-control';
+import type { PlannerCatalogModel, PlannerCatalogResponse } from '../lib/types';
 import { Icon } from '../lib/icons';
 
 interface ComposerProps {
@@ -44,7 +45,11 @@ const THINKING_OPTIONS = [
 
 function shortModelName(model: string): string {
   const leaf = model.split('/').pop() ?? model;
-  return leaf.length > 20 ? `${leaf.slice(0, 18)}…` : leaf;
+  return leaf.length > 26 ? `${leaf.slice(0, 24)}…` : leaf;
+}
+
+function isRoutingGroup(provider: string): boolean {
+  return provider === 'group';
 }
 
 export function Composer({ draft, onDraft, running, stopping, onStop, streamOpen, onToggleStream }: ComposerProps) {
@@ -55,21 +60,52 @@ export function Composer({ draft, onDraft, running, stopping, onStop, streamOpen
   const target = useStudioState((state) => state.target);
   const session = useStudioState((state) => state.session_id);
   const planner = useStudioState((state) => state.planner);
+  const bypass = useStudioState((state) => state.bypass_permissions ?? false);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [savingThinking, setSavingThinking] = useState(false);
+  const [savingBypass, setSavingBypass] = useState(false);
+  const [savingModel, setSavingModel] = useState(false);
+  const [catalog, setCatalog] = useState<PlannerCatalogResponse | null>(null);
+  const connected = connection === 'online';
+
+  useEffect(() => {
+    if (!connected) return;
+    let active = true;
+    void client.rpc<PlannerCatalogResponse>('planner_models', {}, { timeoutMs: 20_000 })
+      .then((response) => { if (active) setCatalog(response); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [connected, client]);
 
   useEffect(() => {
     if (!textarea.current) return;
     textarea.current.style.height = 'auto';
     textarea.current.style.height = `${Math.min(132, Math.max(42, textarea.current.scrollHeight))}px`;
   }, [draft]);
-
-  const connected = connection === 'online';
   const blocked = !connected ? '控制内核未连接' : !target || !session ? '请先在游戏库附加窗口' : '';
   const currentThinking = planner.thinking_level ?? 'medium';
+  const catalogModels: PlannerCatalogModel[] = catalog?.models ?? [];
+  const visionModels = useMemo(
+    () => catalogModels.filter((item) => item.image && !isRoutingGroup(item.provider)),
+    [catalogModels],
+  );
+  const otherModels = useMemo(
+    () => catalogModels.filter((item) => !item.image || isRoutingGroup(item.provider)),
+    [catalogModels],
+  );
+  const activeProvider = planner.provider || catalog?.active?.provider || catalog?.recommended?.provider || '';
+  const activeModel = planner.model || catalog?.active?.model || catalog?.recommended?.model || '';
+  const currentModelKey = activeProvider && activeModel ? `${activeProvider}/${activeModel}` : '';
+  const currentCatalogItem = catalogModels.find((item) => `${item.provider}/${item.id}` === currentModelKey);
+  const currentWarning = Boolean(
+    activeProvider && (isRoutingGroup(activeProvider) || currentCatalogItem?.image === false || planner.image === false),
+  );
+  const isRecommended = (item: PlannerCatalogModel) => Boolean(
+    catalog?.recommended && item.provider === catalog.recommended.provider && item.id === catalog.recommended.model,
+  );
 
   const slashQuery = draft.startsWith('/') && !draft.includes('\n') && !draft.includes(' ') ? draft.toLowerCase() : '';
   const slashMatches = useMemo(() => (
@@ -124,6 +160,41 @@ export function Composer({ draft, onDraft, running, stopping, onStop, streamOpen
       notify(error instanceof Error ? error.message : '切换推理深度失败', 'error');
     } finally {
       setSavingThinking(false);
+    }
+  };
+
+  const toggleBypass = async () => {
+    if (savingBypass || !connected) return;
+    setSavingBypass(true);
+    try {
+      const next = !bypass;
+      await client.rpc('set_bypass_permissions', { bypass: next }, { timeoutMs: 25_000 });
+      notify(next ? '已开启 Bypass 自动托管授权' : '已关闭 Bypass 自动托管授权', 'success');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '切换 Bypass 权限失败', 'error');
+    } finally {
+      setSavingBypass(false);
+    }
+  };
+
+  const switchModel = async (key: string) => {
+    if (savingModel || running || !connected || !key || key === currentModelKey) return;
+    const slash = key.indexOf('/');
+    if (slash <= 0) return;
+    const provider = key.slice(0, slash);
+    const model = key.slice(slash + 1);
+    setSavingModel(true);
+    try {
+      await client.rpc('planner_config', {
+        provider,
+        model,
+        thinking_level: currentThinking,
+      }, { timeoutMs: 30_000 });
+      notify(`规划模型已切至 ${provider}/${model}`, 'success');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '切换规划模型失败', 'error');
+    } finally {
+      setSavingModel(false);
     }
   };
 
@@ -229,6 +300,17 @@ export function Composer({ draft, onDraft, running, stopping, onStop, streamOpen
               <span className={`dot ${streamOpen ? 'pulse' : ''}`} style={{ color: streamOpen ? 'var(--cyan)' : 'var(--muted)' }} />
               输出流
             </button>
+            <button
+              type="button"
+              className={`btn-xs bypass-pill ${bypass ? 'active' : ''}`}
+              aria-pressed={bypass}
+              disabled={!connected || savingBypass}
+              onClick={() => void toggleBypass()}
+              title={bypass ? 'Bypass 已开启：自动获取委托托管并允许外部执行（Ctrl+F12 急停仍优先）' : '开启 Bypass：允许 AI 自动获取委托托管权限'}
+            >
+              <span className={`dot ${bypass ? 'pulse' : ''}`} style={{ color: bypass ? 'var(--amber)' : 'var(--muted)' }} />
+              Bypass
+            </button>
             <div className="thinking-switch" role="group" aria-label="Pi 思考深度" title="调节规划器推理深度（低/关响应最快）">
               <span className="thinking-switch-label">思考</span>
               {THINKING_OPTIONS.map((option) => (
@@ -243,13 +325,62 @@ export function Composer({ draft, onDraft, running, stopping, onStop, streamOpen
                 </button>
               ))}
             </div>
+            <label
+              className={`composer-model-select ${currentWarning ? 'warn' : ''}`}
+              title={currentWarning
+                ? `当前模型 ${currentModelKey} 为路由组或非视觉模型，建议切换为推荐视觉模型`
+                : currentModelKey
+                  ? `${currentModelKey} (${currentThinking})`
+                  : '选择规划模型'}
+            >
+              <span
+                className="dot"
+                style={{ color: currentWarning ? 'var(--amber)' : currentModelKey ? 'var(--green)' : 'var(--muted)' }}
+                aria-hidden="true"
+              />
+              <select
+                aria-label="切换规划模型"
+                value={currentModelKey}
+                disabled={!connected || running || savingModel || (!catalogModels.length && !currentModelKey)}
+                onChange={(event) => void switchModel(event.target.value)}
+              >
+                {!currentModelKey ? <option value="">选择模型…</option> : null}
+                {!currentCatalogItem && currentModelKey ? (
+                  <option value={currentModelKey}>
+                    {`${activeProvider}/${shortModelName(activeModel)}（当前）`}
+                  </option>
+                ) : null}
+                {visionModels.length ? (
+                  <optgroup label="推荐视觉模型">
+                    {visionModels.map((item) => {
+                      const key = `${item.provider}/${item.id}`;
+                      return (
+                        <option key={key} value={key}>
+                          {isRecommended(item)
+                            ? `★ 推荐 · ${item.provider}/${shortModelName(item.id)}`
+                            : `${item.provider}/${shortModelName(item.id)}（视觉）`}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                ) : null}
+                {otherModels.length ? (
+                  <optgroup label="路由组 / 非视觉（慎用）">
+                    {otherModels.map((item) => {
+                      const key = `${item.provider}/${item.id}`;
+                      const tag = isRoutingGroup(item.provider) ? '路由组' : '无视觉';
+                      return (
+                        <option key={key} value={key}>
+                          {`[${tag}] ${item.provider}/${shortModelName(item.id)}`}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                ) : null}
+              </select>
+            </label>
           </div>
           <div className="composer-actions">
-            {planner.model ? (
-              <span className="composer-model mono" title={`${planner.provider}/${planner.model} (${currentThinking})`}>
-                {shortModelName(planner.model)}
-              </span>
-            ) : null}
             {running || stopping ? (
               <button type="button" className="btn danger" disabled={stopping} onClick={onStop} title="中止 Pi 目标并释放键鼠">
                 <Icon name="stop" size={13} /> {stopping ? '中止中…' : '中止'}

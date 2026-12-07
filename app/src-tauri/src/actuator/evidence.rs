@@ -28,7 +28,7 @@ pub(super) struct Metadata {
 pub(super) struct Frame {
     pub meta: Metadata,
     pub fetched_at: Instant,
-    pixels: Vec<u8>,
+    pub(super) pixels: Vec<u8>,
 }
 
 impl Frame {
