@@ -66,5 +66,14 @@ test('bundled petit-planet preset exposes valid semantic_actions and catalog', a
   const openBag = decomposeSemanticAction(profile, { action: 'open_bag', expected_epoch: 9 });
   assert.equal(openBag.operation, 'ui_tap_key');
   assert.equal(openBag.args.key, 'e');
+  const batched = decomposeSemanticAction(profile, { actions: [{ action: 'cancel' }, { action: 'open_footprints' }], interval_ms: 90, expected_epoch: 9 });
+  assert.equal(batched.operation, 'ui_sequence');
+  assert.equal(batched.args.expected_epoch, 9);
+  assert.equal(batched.args.stop_on_epoch_change, false);
+  assert.deepEqual(batched.args.steps, [
+    { type: 'tap', key: 'esc', intent: 'close_panel' },
+    { type: 'wait', duration_ms: 90 },
+    { type: 'tap', key: 'l', intent: 'open_footprints' },
+  ]);
   assert.throws(() => decomposeSemanticAction(profile, { action: 'unknown_action', expected_epoch: 9 }), /未知语义动作/);
 });

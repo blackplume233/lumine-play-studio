@@ -33,13 +33,28 @@ function step(type, properties, required) {
 }
 
 const semanticTools = [
-  gameTool('perform_action', '按当前游戏预设的语义动作契约执行离散动作或宏序列（如开面板、交互、确认、取消、选编号或快进无分支对白），由程序自动拆解并核验。', {
-    action: { type: 'string', minLength: 1, maxLength: 64, description: '语义动作标识，如 open_footprints、open_bag、interact、advance_dialogue、confirm、cancel、select_choice' },
+  gameTool('perform_action', '按当前游戏预设的语义动作契约执行单个动作或串联多步语义动作（如开面板、关闭再开另一面板、交互、确认、取消、选编号或快进对白），由程序自动拆解为键鼠或单次序列。', {
+    action: { type: 'string', minLength: 1, maxLength: 64, description: '单个语义动作标识，如 open_footprints、open_bag、interact、advance_dialogue、confirm、cancel、select_choice' },
+    actions: {
+      type: 'array', minItems: 1, maxItems: 5,
+      description: '按顺序串联 1–5 个语义动作，一次调用完成（如 [{"action":"cancel"},{"action":"open_footprints"}]），避免多次往返等待',
+      items: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', minLength: 1, maxLength: 64 },
+          choice: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          repeat: { type: 'integer', minimum: 1, maximum: 6 },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+    },
+    interval_ms: { type: 'integer', minimum: 50, maximum: 1000, description: '串联多步动作之间的等待毫秒数（默认 140）' },
     repeat: { type: 'integer', minimum: 1, maximum: 6, description: '对白快进时的连续推进次数（可选，默认 6）' },
     choice: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: 'select_choice 时从 1 开始的可见选项编号' },
     target,
     expected_epoch: expectedEpoch,
-  }, ['action', 'expected_epoch']),
+  }, ['expected_epoch']),
   gameTool('ui_click', '点击画面中可见的游戏控件。受玩家授权和当前游戏状态约束。', {
     target,
     button,
@@ -189,6 +204,17 @@ export function validateGameTool(name, args) {
   if (validated.action) {
     validated.action = validated.action.toLowerCase().replace(/[\s-]+/g, '_');
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(validated.action)) throw new TypeError('perform_action.action 格式无效');
+  }
+  if (name === 'perform_action') {
+    if (Boolean(validated.action) === Boolean(validated.actions)) {
+      throw new TypeError('perform_action 需要且只能提供 action 或 actions 之一');
+    }
+    if (validated.actions) {
+      for (const item of validated.actions) {
+        item.action = item.action.trim().toLowerCase().replace(/[\s-]+/g, '_');
+        if (!/^[a-z][a-z0-9_]{0,63}$/.test(item.action)) throw new TypeError('perform_action.actions.action 格式无效');
+      }
+    }
   }
   if (validated.key) validated.key = validated.key.toLowerCase();
   if (validated.intent) validated.intent = validated.intent.toLowerCase().replace(/[\s-]+/g, '_');

@@ -1100,7 +1100,7 @@ export class Kernel extends EventEmitter {
       catch (error) { throw new ControlError('invalid_argument', error.message); }
       const receipt = await this.#gameOperation(decomposed.operation, decomposed.args, caller, signal,
         { ...options, decomposedAction: decomposed.decomposed });
-      return { ...receipt, action: fields.action, decomposed: decomposed.decomposed };
+      return { ...receipt, action: fields.action ?? decomposed.decomposed.action, decomposed: decomposed.decomposed };
     }
     if (operation === 'ui_sequence' && !sequence) return this.#sequence(args, caller, signal, options);
     const oneShot = approved && SEMANTIC_TOOLS.has(operation) && this.#canApprove(caller);

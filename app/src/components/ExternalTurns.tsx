@@ -1,5 +1,6 @@
+import { useState } from 'react';
 import type { TimelineItem } from '../lib/types';
-import { callerLabel, formatTime } from '../lib/normalize';
+import { callerLabel, formatTime, isRecordValue } from '../lib/normalize';
 import { useMediaUrl } from '../lib/use-control';
 import { Icon } from '../lib/icons';
 import {
@@ -12,11 +13,74 @@ function ErrorNotice({ message }: { message: string }) {
   return <div className="message-error" role="alert"><Icon name="alert" size={14} /><span>{message}</span></div>;
 }
 
+function CopyReplyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  if (!text.trim()) return null;
+  return (
+    <button
+      type="button"
+      className="turn-copy-btn"
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1500);
+        }).catch(() => undefined);
+      }}
+      title="复制回复"
+    >
+      <Icon name={copied ? 'check' : 'file'} size={11} />
+      <span>{copied ? '已复制' : '复制'}</span>
+    </button>
+  );
+}
+
 function statusPill(turn: ExternalTurn) {
   if (turn.active) return { label: '规划中', tone: 'blue' };
   if (turn.failed) return { label: '请求失败', tone: 'red' };
   if (turn.cancelled) return { label: '已中止', tone: 'grey' };
   return { label: '已结束', tone: 'grey' };
+}
+
+function compactSummary(name: string, args: unknown, resultSummary: string, raw: Record<string, unknown>, callSummary?: string): { badge?: string; text: string } {
+  const argObj = isRecordValue(args) ? args : {};
+  if (name === 'perform_action') {
+    const decomposed = isRecordValue(raw.decomposed) ? raw.decomposed : null;
+    const rawActions = Array.isArray(argObj.actions) ? argObj.actions : Array.isArray(decomposed?.actions) ? decomposed.actions : [];
+    const actions = rawActions.map((item) => (isRecordValue(item) ? traceText(item.action) : traceText(item))).filter(Boolean);
+    const actionName = actions.length ? actions.join(' → ') : traceText(argObj.action) || traceText(raw.action);
+    const keyBadge = traceText(decomposed?.key) || (argObj.choice !== undefined ? `#${argObj.choice}` : '');
+    return {
+      badge: keyBadge || (actions.length ? `${actions.length} 步` : undefined),
+      text: actionName || resultSummary || callSummary || name,
+    };
+  }
+  if (name === 'ui_click') {
+    const target = isRecordValue(argObj.target) ? argObj.target : argObj;
+    const x = Number(target.x);
+    const y = Number(target.y);
+    const coords = Number.isFinite(x) && Number.isFinite(y) ? `(${Math.round(x)}, ${Math.round(y)})` : '';
+    return {
+      badge: coords || traceText(argObj.button) || undefined,
+      text: resultSummary || callSummary || `点击 ${coords}`.trim(),
+    };
+  }
+  if (name === 'goal_checkpoint') {
+    const finish = traceText(argObj.finish ?? raw.status);
+    return {
+      badge: finish || undefined,
+      text: traceText(argObj.summary) || resultSummary || callSummary || '更新检查点',
+    };
+  }
+  if (name === 'watch_game') {
+    const secs = Number(argObj.timeout_seconds ?? argObj.seconds);
+    return {
+      badge: Number.isFinite(secs) && secs > 0 ? `${Math.round(secs)}s` : undefined,
+      text: resultSummary || callSummary || '等待游戏信号',
+    };
+  }
+  return {
+    text: callSummary || resultSummary || name,
+  };
 }
 
 function ExternalToolCard({ tool, sessionId, active, onEvidence }: {
@@ -43,6 +107,57 @@ function ExternalToolCard({ tool, sessionId, active, onEvidence }: {
   ].filter((frame, index, all) => frame.url && (index === 0 || all[0]?.url !== frame.url));
   const stepsExecuted = typeof raw.steps_executed === 'number' ? `执行 ${raw.steps_executed} 步` : '';
   const args = call?.raw.args ?? raw.args;
+  const hero = isSashTool(name);
+
+  if (!hero) {
+    const compact = compactSummary(name, args, result?.summary ?? '', raw, call?.summary);
+    return (
+      <details
+        className={`tool-card compact ${failed ? 'error' : ''}`}
+        open={failed || pending}
+        data-testid="external-tool-card"
+        data-tool-name={name}
+      >
+        <summary className="tool-summary-row">
+          <span className={`tool-dot ${failed ? 'red' : pending ? 'cyan pulse' : 'green'}`} aria-hidden="true" />
+          <span className="tool-name">{name}</span>
+          {compact.badge ? <span className="scope-tag mono">{compact.badge}</span> : null}
+          <span className="tool-inline-summary" title={error || compact.text}>{error || compact.text}</span>
+          <span className="tool-inline-right">
+            {duration !== undefined ? <span className="mono muted">{Math.round(duration)} ms</span> : null}
+            <span className={`pill-tag ${tone}`}>{status}</span>
+            <span className="tool-chev" aria-hidden="true">▾</span>
+          </span>
+        </summary>
+        <div className="trace-tool-body">
+          {args !== undefined ? (
+            <details className="trace-tool-args">
+              <summary>调用参数{call?.summary ? ` · ${call.summary}` : ''}</summary>
+              <pre className="code-block">{typeof args === 'string' ? args : JSON.stringify(args, null, 2)}</pre>
+            </details>
+          ) : null}
+          {result ? (
+            <div className="trace-tool-result">
+              <span>{error || result.summary}</span>
+              {stepsExecuted ? <span className="mono muted">{stepsExecuted}</span> : null}
+              <button type="button" className="btn-xs" onClick={() => onEvidence(result)}>取证详情 ↗</button>
+            </div>
+          ) : null}
+          {result && frames.length ? (
+            <div className="trace-tool-frames">
+              {frames.map((frame) => (
+                <button type="button" key={frame.url} onClick={() => onEvidence(result)} aria-label={`查看${frame.label}取证`}>
+                  <img className="tool-thumb" src={mediaUrl(frame.url)} alt={frame.label} loading="lazy" />
+                  <span>{frame.label}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </details>
+    );
+  }
+
   return (
     <div className={`tool-card ${failed ? 'error' : ''}`} data-testid="external-tool-card" data-tool-name={name}>
       <div className="tool-head">
@@ -77,7 +192,7 @@ function ExternalToolCard({ tool, sessionId, active, onEvidence }: {
           ) : null}
         </div>
       ) : null}
-      {isSashTool(name) ? <SashStepFeed steps={steps} pending={pending || tool.motorRunning} onEvidence={onEvidence} /> : null}
+      <SashStepFeed steps={steps} pending={pending || tool.motorRunning} onEvidence={onEvidence} />
     </div>
   );
 }
@@ -104,7 +219,14 @@ function ExternalEvent({ item, onEvidence }: { item: TimelineItem; onEvidence: (
             </div>
           </details>
         ) : null}
-        {reply && !intermediate ? <div className="agent-text trace-reply" data-testid="external-turn-reply">{reply}</div> : null}
+        {reply && !intermediate ? (
+          <div className="reply-block">
+            <div className="agent-text trace-reply" data-testid="external-turn-reply">{reply}</div>
+            <div className="reply-actions">
+              <CopyReplyButton text={reply} />
+            </div>
+          </div>
+        ) : null}
         {error ? <ErrorNotice message={error} /> : null}
         {!thinking && !reply && !error ? (
           <div className="trace-event muted">{item.title}{intermediate ? ' · 已发起工具调用' : ''}</div>
@@ -140,17 +262,19 @@ export function ExternalTurns({ turns, sessionId, onEvidence }: {
               <span>{`外部委托 · ${callerLabel(turn.caller)}`}</span>
             </div>
             <div className="user-msg external-prompt" data-testid="external-turn-prompt">{turn.prompt}</div>
-            <div className="agent-turn">
+            <div className={`agent-turn ${turn.active ? 'running' : ''}`}>
               <div className="turn-head">
-                <span className="pi-orb sm" aria-hidden="true">π</span>
+                <span className={`pi-orb sm ${turn.active ? 'live' : ''}`} aria-hidden="true">π</span>
                 <strong>Pi</strong>
                 <span className={`pill-tag ${pill.tone}`} data-testid="external-turn-status">{pill.label}</span>
               </div>
-              {turn.records.map((record) => record.kind === 'tool'
-                ? <ExternalToolCard key={record.item.id} tool={record} sessionId={sessionId} active={turn.active} onEvidence={onEvidence} />
-                : <ExternalEvent key={record.item.id} item={record.item} onEvidence={onEvidence} />)}
-              {turn.active && !turn.records.length ? <div className="agent-text muted" data-testid="external-turn-pending">Pi 正在处理外部委托…</div> : null}
-              {turn.error && !hasErrorRecord ? <ErrorNotice message={turn.error} /> : null}
+              <div className="turn-rail">
+                {turn.records.map((record) => record.kind === 'tool'
+                  ? <ExternalToolCard key={record.item.id} tool={record} sessionId={sessionId} active={turn.active} onEvidence={onEvidence} />
+                  : <ExternalEvent key={record.item.id} item={record.item} onEvidence={onEvidence} />)}
+                {turn.active && !turn.records.length ? <div className="agent-text muted" data-testid="external-turn-pending">Pi 正在处理外部委托…</div> : null}
+                {turn.error && !hasErrorRecord ? <ErrorNotice message={turn.error} /> : null}
+              </div>
             </div>
           </div>
         );

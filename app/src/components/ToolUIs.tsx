@@ -34,7 +34,7 @@ function textOf(value: unknown): string {
 function statusOf(props: AnyProps, result: Record<string, unknown>): { label: string; className: string } {
   if (props.status?.type === 'requires-action') return { label: '待审批', className: 'pill-tag amber' };
   if (props.status?.type === 'incomplete' || props.isError || result.error) return { label: '✕ 失败', className: 'pill-tag red' };
-  if (props.status?.type === 'running' || result.message && !props.result) return { label: '● 运行中', className: 'pill-tag cyan' };
+  if (props.status?.type === 'running' || (result.message && !props.result)) return { label: '● 运行中', className: 'pill-tag cyan' };
   if (props.result !== undefined) return { label: props.toolName === 'start_motor' ? '✓ 已启动' : '✓ 已完成', className: 'pill-tag green' };
   return { label: '等待回报', className: 'pill-tag grey' };
 }
@@ -44,6 +44,42 @@ function msOf(record: Record<string, unknown>): string | null {
   if (Number.isFinite(explicit) && explicit > 0) return `${Math.round(explicit)} ms`;
   const duration = durationMsOf(record);
   return duration === undefined ? null : `${Math.round(duration)} ms`;
+}
+
+function CompactToolShell({
+  props,
+  result,
+  summaryText,
+  badge,
+  error,
+  children,
+}: {
+  props: AnyProps;
+  result: Record<string, unknown>;
+  summaryText: string;
+  badge?: string;
+  error?: string;
+  children: ReactNode;
+}) {
+  const status = statusOf(props, result);
+  const running = props.status?.type === 'running';
+  const duration = msOf(result);
+  return (
+    <details className={`tool-card compact ${error ? 'error' : ''}`} open={Boolean(error) || running}>
+      <summary className="tool-summary-row">
+        <span className={`tool-dot ${error ? 'red' : running ? 'cyan pulse' : 'green'}`} aria-hidden="true" />
+        <span className="tool-name">{props.toolName}</span>
+        {badge ? <span className="scope-tag mono">{badge}</span> : null}
+        <span className="tool-inline-summary" title={error || summaryText}>{error || summaryText}</span>
+        <span className="tool-inline-right">
+          {duration ? <span className="mono muted">{duration}</span> : null}
+          <span className={status.className}>{status.label}</span>
+          <span className="tool-chev" aria-hidden="true">▾</span>
+        </span>
+      </summary>
+      <div className="tool-compact-detail">{children}</div>
+    </details>
+  );
 }
 
 function ToolShell({
@@ -91,28 +127,76 @@ function ObserveCard(props: AnyProps) {
     ? `${result.width}×${result.height}`
     : '';
   const frameAge = Number(result.frame_age_ms);
-  const age = Number.isFinite(frameAge) && frameAge >= 0 ? `帧龄 ${Math.round(frameAge)} ms` : '';
+  const age = Number.isFinite(frameAge) && frameAge >= 0 ? `${Math.round(frameAge)}ms` : '';
+  const summary = [frame ? `#F-${frame}` : '', dimensions, age ? `帧龄 ${age}` : '', '键鼠 0'].filter(Boolean).join(' · ') || '观察游戏画面';
   return (
-    <ToolShell
-      props={props}
-      result={result}
-      error={error}
-      foot={
-        <>
-          <span>{error ? '观察失败' : '建议阶段零键鼠'}</span>
-          {result.elapsed !== undefined ? <span className="mono">会话 {Number(result.elapsed).toFixed(1)}s</span> : null}
-        </>
-      }
-    >
-      {imageUrl ? <Thumb url={imageUrl} alt="游戏窗口采集帧" /> : <span className="muted" style={{ fontSize: 11 }}>无画面</span>}
-      <div className={`tool-detail ${imageUrl ? '' : 'no-thumb'}`} style={imageUrl ? undefined : { gridColumn: '1 / -1' }}>
-        <p>{textOf(result.title) || (error ? '未能获取游戏画面' : '正在观察游戏画面')}</p>
-        <p className="mono sub">
-          {[frame ? `#F-${frame}` : '', dimensions, age, `键鼠 0`].filter(Boolean).join(' · ') || '等待执行端回报'}
-        </p>
-        {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
+    <CompactToolShell props={props} result={result} badge={frame ? `#F-${frame}` : undefined} summaryText={textOf(result.title) || summary} error={error}>
+      <div className={`tool-body ${imageUrl ? '' : 'no-thumb'}`} style={{ padding: 0 }}>
+        {imageUrl ? <Thumb url={imageUrl} alt="游戏窗口采集帧" /> : null}
+        <div className="tool-detail">
+          <p>{textOf(result.title) || (error ? '未能获取游戏画面' : '最新游戏画面')}</p>
+          <p className="mono sub">{summary}</p>
+          {error ? <p className="sub" style={{ color: 'var(--red)' }}>{error}</p> : null}
+        </div>
       </div>
-    </ToolShell>
+    </CompactToolShell>
+  );
+}
+
+function PerformActionCard(props: AnyProps) {
+  const args = isRecordValue(props.args) ? props.args : {};
+  const result = recordOf(props.result);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const decomposed = isRecordValue(result.decomposed) ? result.decomposed : null;
+  const rawActions = Array.isArray(args.actions) ? args.actions : Array.isArray(decomposed?.actions) ? decomposed.actions : [];
+  const actionsList = rawActions.map((item) => (isRecordValue(item) ? textOf(item.action) : textOf(item))).filter(Boolean);
+  const actionLabel = actionsList.length ? actionsList.join(' → ') : (textOf(args.action) || textOf(result.action) || '语义动作');
+  const keyBadge = textOf(decomposed?.key ?? (args.choice !== undefined ? `#${args.choice}` : ''));
+  const badge = keyBadge || (actionsList.length ? `${actionsList.length} 步连发` : undefined);
+  const summaryText = error || textOf(result.message) || actionLabel;
+  return (
+    <CompactToolShell props={props} result={result} badge={badge} summaryText={actionLabel === summaryText ? actionLabel : `${actionLabel} · ${summaryText}`} error={error}>
+      <div className="tool-detail">
+        <p>{actionLabel}</p>
+        <pre className="code-block">{JSON.stringify({ args, result }, null, 2)}</pre>
+      </div>
+    </CompactToolShell>
+  );
+}
+
+function UiClickCard(props: AnyProps) {
+  const args = isRecordValue(props.args) ? props.args : {};
+  const result = recordOf(props.result);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const target = isRecordValue(args.target) ? args.target : args;
+  const x = Number(target.x);
+  const y = Number(target.y);
+  const coords = Number.isFinite(x) && Number.isFinite(y) ? `(${Math.round(x)}, ${Math.round(y)})` : '';
+  const button = textOf(args.button) || 'left';
+  const summary = error || (result.input_sent ? `已点击 ${coords}` : coords || '界面点击');
+  return (
+    <CompactToolShell props={props} result={result} badge={coords ? `${button} ${coords}` : button} summaryText={summary} error={error}>
+      <div className="tool-detail">
+        <p>{summary}</p>
+        <pre className="code-block">{JSON.stringify({ args, result }, null, 2)}</pre>
+      </div>
+    </CompactToolShell>
+  );
+}
+
+function GoalCheckpointCard(props: AnyProps) {
+  const args = isRecordValue(props.args) ? props.args : {};
+  const result = recordOf(props.result);
+  const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
+  const finish = textOf(args.finish ?? result.status);
+  const summary = textOf(args.summary ?? result.summary) || '更新目标检查点';
+  return (
+    <CompactToolShell props={props} result={result} badge={finish || 'checkpoint'} summaryText={summary} error={error}>
+      <div className="tool-detail">
+        <p>{summary}</p>
+        <pre className="code-block">{JSON.stringify({ args, result }, null, 2)}</pre>
+      </div>
+    </CompactToolShell>
   );
 }
 
@@ -240,19 +324,14 @@ function GenericCard(props: AnyProps) {
   const result = recordOf(props.result);
   const error = textOf(result.error) || (props.isError ? textOf(props.result) : '');
   const args = isRecordValue(props.args) ? props.args : {};
-  const summary = textOf(result.message) || textOf(result.error) || JSON.stringify(result).slice(0, 240);
+  const summary = textOf(args.instruction) || textOf(args.reason) || textOf(result.message) || textOf(result.reason) || (Object.keys(result).length ? JSON.stringify(result).slice(0, 140) : '调用中…');
   return (
-    <ToolShell
-      props={props}
-      result={result}
-      error={error}
-      foot={<span>{textOf(args.reason) || textOf(args.instruction) || '工具调用'}</span>}
-    >
-      <div className="tool-detail no-thumb" style={{ gridColumn: '1 / -1' }}>
-        <p>{summary || '已完成'}</p>
-        <p className="mono sub">{JSON.stringify(args).slice(0, 200)}</p>
+    <CompactToolShell props={props} result={result} summaryText={summary} error={error}>
+      <div className="tool-detail">
+        <p>{summary}</p>
+        <pre className="code-block">{JSON.stringify({ args, result }, null, 2)}</pre>
       </div>
-    </ToolShell>
+    </CompactToolShell>
   );
 }
 
@@ -260,6 +339,24 @@ const ObserveToolUI = makeAssistantToolUI({
   toolName: 'observe_game',
   display: 'standalone',
   render: (props: AnyProps) => <ObserveCard {...props} />,
+});
+
+const PerformActionToolUI = makeAssistantToolUI({
+  toolName: 'perform_action',
+  display: 'standalone',
+  render: (props: AnyProps) => <PerformActionCard {...props} />,
+});
+
+const UiClickToolUI = makeAssistantToolUI({
+  toolName: 'ui_click',
+  display: 'standalone',
+  render: (props: AnyProps) => <UiClickCard {...props} />,
+});
+
+const GoalCheckpointToolUI = makeAssistantToolUI({
+  toolName: 'goal_checkpoint',
+  display: 'standalone',
+  render: (props: AnyProps) => <GoalCheckpointCard {...props} />,
 });
 
 const ExecuteToolUI = makeAssistantToolUI({
@@ -290,6 +387,9 @@ export function ToolUIs() {
   return (
     <>
       <ObserveToolUI />
+      <PerformActionToolUI />
+      <UiClickToolUI />
+      <GoalCheckpointToolUI />
       <ExecuteToolUI />
       <MotorToolUI />
       <StopToolUI />

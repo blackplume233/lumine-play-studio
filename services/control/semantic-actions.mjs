@@ -1,4 +1,5 @@
 const MAX_ACTIONS = 32;
+const MAX_SEQUENCE_STEPS = 12;
 const IDENTIFIER = /^[a-z][a-z0-9_]{0,63}$/;
 const DEFAULT_DIALOGUE_REPEAT = 6;
 const DEFAULT_DIALOGUE_INTERVAL_MS = 140;
@@ -139,6 +140,65 @@ export function semanticActionCatalog(profile) {
 }
 
 export function decomposeSemanticAction(profile, request) {
+  if (Array.isArray(request?.actions)) {
+    const expectedEpoch = request.expected_epoch;
+    if (expectedEpoch === undefined) throw new TypeError('批量 perform_action 需要提供 expected_epoch');
+    if (!request.actions.length || request.actions.length > 5) {
+      throw new TypeError('perform_action.actions 必须包含 1–5 个语义动作');
+    }
+    const interval = request.interval_ms ?? DEFAULT_DIALOGUE_INTERVAL_MS;
+    const steps = [];
+    const names = [];
+    let totalDuration = 0;
+    for (const [index, item] of request.actions.entries()) {
+      const itemFields = typeof item === 'string' ? { action: item } : (item && typeof item === 'object' ? item : {});
+      const sub = decomposeSingleSemanticAction(profile, {
+        ...itemFields,
+        ...(request.session_id && { session_id: request.session_id }),
+        expected_epoch: expectedEpoch,
+      });
+      names.push(sub.decomposed.action);
+      if (index > 0) {
+        steps.push({ type: 'wait', duration_ms: interval });
+        totalDuration += interval;
+      }
+      if (sub.operation === 'ui_tap_key') {
+        const key = sub.args.key ?? profile?.game_context?.semantic_bindings?.choice_keys?.[sub.args.choice - 1];
+        if (!key) throw new TypeError(`语义动作 ${sub.decomposed.action} 缺少可映射按键，无法批量串联`);
+        steps.push({ type: 'tap', key, intent: sub.decomposed.intent });
+      } else if (sub.operation === 'ui_sequence') {
+        for (const step of sub.args.steps) {
+          steps.push(step);
+          totalDuration += step.duration_ms ?? 0;
+        }
+      }
+    }
+    if (steps.length > MAX_SEQUENCE_STEPS) throw new TypeError(`批量语义动作展开后超过 ${MAX_SEQUENCE_STEPS} 步上限`);
+    return {
+      operation: 'ui_sequence',
+      args: {
+        ...(request.session_id && { session_id: request.session_id }),
+        steps,
+        expected_epoch: expectedEpoch,
+        stop_on_epoch_change: false,
+        max_duration_ms: Math.min(10_000, Math.max(1500, totalDuration + 1000)),
+        background: false,
+      },
+      decomposed: {
+        action: names.join('+'),
+        actions: names,
+        strategy: 'batch',
+        interval_ms: interval,
+        stop_on_epoch_change: false,
+        step_count: steps.length,
+        intent: 'batch_action',
+      },
+    };
+  }
+  return decomposeSingleSemanticAction(profile, request);
+}
+
+function decomposeSingleSemanticAction(profile, request) {
   const catalog = resolveSemanticActions(profile);
   const action = normalizeActionId(request?.action);
   const spec = catalog[action];

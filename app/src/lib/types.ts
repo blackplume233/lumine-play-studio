@@ -158,6 +158,7 @@ export interface ModelRuntimeState {
 export interface PlannerConfigState {
   provider: string;
   model: string;
+  thinking_level?: string;
   image?: boolean;
   source?: 'omp' | 'pi';
 }
