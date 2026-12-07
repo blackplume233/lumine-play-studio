@@ -99,10 +99,15 @@ const MUTATING: ToolAnnotations = {
 
 const GAME_TITLES: Record<string, string> = {
   get_game_context: "读取游戏交互上下文",
+  get_cerebellum_status: "查询小脑 Agent 状态与队列",
   start_motor: "启动连续执行",
+  add_goal: "向小脑追加子目标",
+  reset_goal: "重设小脑当前目标",
+  clear_goal: "清理小脑目标队列",
   update_goal: "更新连续执行目标",
   pause_motor: "暂停或恢复连续执行",
   stop_motor: "停止连续执行",
+  cerebellum_analyze: "并发只读小脑语义分析",
   perform_action: "执行预设语义动作",
   ui_click: "点击游戏控件",
   ui_type_text: "输入游戏文字",

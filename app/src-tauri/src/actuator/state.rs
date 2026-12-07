@@ -272,11 +272,13 @@ pub(super) struct State {
     execution: Option<Execution>,
     generation: u64,
     world_epoch: u64,
+    hard_epoch: u64,
     focused: bool,
     focus_transition: Option<Instant>,
     hotkey: bool,
     policy: Arc<StaticContext>,
     context: Runtime,
+    ui_cursor_exact: Option<[f64; 2]>,
     source_url: Option<Arc<str>>,
     source_revision: u64,
     evidence_after: f64,
@@ -291,8 +293,8 @@ impl State {
         Self { events, closed: false, session: None, target: None, origin: Instant::now(), grant: None, suspended: None,
             held: Held::default(), bridge: None, timed_hold: None, arbiter: InputArbiter::default(), motor: Motor::default(), execution: None,
             sequence: None,
-            generation: 0, world_epoch, focused: false, focus_transition: None, hotkey: false,
-            policy: Arc::default(), context: Runtime::default(),
+            generation: 0, world_epoch, hard_epoch: world_epoch, focused: false, focus_transition: None, hotkey: false,
+            policy: Arc::default(), context: Runtime::default(), ui_cursor_exact: None,
             source_url: None, source_revision: 0, evidence_after: 0.0, frame: None }
     }
 
@@ -310,6 +312,10 @@ impl State {
     fn world(&mut self, event: &str, reason: &str, frame_id: Option<u64>) {
         if !self.clear_bridge() { self.revoke(RELEASE_FAILED, "revoked"); }
         self.world_epoch += 1;
+        // Soft frame deltas keep motor slices responsive for updates; only hard world transitions advance hard_epoch.
+        if !(event == "motor_stalled" && reason == "local_frame_delta") {
+            self.hard_epoch = self.world_epoch;
+        }
         self.emit("game_event", json!({"event":event,"reason":reason,"world_epoch":self.world_epoch,
             "interaction_mode":self.context.mode,"motor":self.motor.snapshot(),"frame_id":frame_id}));
     }
@@ -351,6 +357,7 @@ impl State {
     fn revoke(&mut self, reason: &str, status: &str) -> bool {
         self.bridge = None;
         self.timed_hold = None;
+        self.ui_cursor_exact = None;
         let current = self.grant.take().or_else(|| self.suspended.take());
         self.suspended = None;
         self.generation += 1;
@@ -504,10 +511,23 @@ impl State {
             self.world("world_epoch_changed", "window_geometry_changed", frame_id);
         }
         self.context.geometry = geometry;
+        #[cfg(test)]
+        if self.target.as_ref().is_some_and(Target::is_mock) { return; }
         let Some((visible, fraction)) = geometry.and_then(window::cursor) else { return; };
         let previously_visible = self.context.visible;
         self.context.visible = visible;
-        self.context.pos_fraction = fraction;
+        self.context.pos_fraction = if let (Some(geom), Some([ex, ey]), Some([fx, fy])) = (geometry, self.ui_cursor_exact, fraction) {
+            let [w, h] = geom.size();
+            if visible && ((fx - ex) * f64::from(w)).abs() <= 1.5 && ((fy - ey) * f64::from(h)).abs() <= 1.5 {
+                Some([ex, ey])
+            } else {
+                self.ui_cursor_exact = None;
+                Some([fx, fy])
+            }
+        } else {
+            self.ui_cursor_exact = None;
+            fraction
+        };
         if self.arbiter.semantic.is_some() && !self.sequence.as_ref().is_some_and(|sequence|
             sequence.lease == self.arbiter.semantic && !sequence.cursor_unlocking) { return; }
         let previous_mode = self.context.mode;
@@ -531,6 +551,8 @@ impl State {
         if !self.revoke("切换会话", "revoked") { return Err(Fault::new("input_rejected", RELEASE_FAILED)); }
         if !target.identity_valid() { return Err(Fault::new("target_closed", "目标窗口已关闭")); }
         self.origin = Instant::now();
+        self.hard_epoch = self.world_epoch;
+        self.ui_cursor_exact = None;
         self.context = Runtime { geometry: target.geometry(), ..Runtime::default() };
         self.focused = false;
         self.focus_transition = None;
@@ -783,10 +805,20 @@ impl State {
             "capabilities":context::capabilities(),"motor":self.motor.snapshot()}))
     }
 
+    fn check_update_goal_epoch(&self, record: &Value) -> Result<()> {
+        let expected = record["expected_epoch"].as_u64().ok_or_else(|| Fault::invalid("expected_epoch 必须是非负整数"))?;
+        if (self.hard_epoch..=self.world_epoch).contains(&expected) { return Ok(()); }
+        self.check_epoch(record, "expected_epoch", self.world_epoch, "stale_world_epoch", true)
+    }
+
     pub fn motor(&mut self, op: &str, record: &Value) -> Result<Value> {
         self.check_authority(record, true)?;
         self.observe_window();
-        self.check_epoch(record, "expected_epoch", self.world_epoch, "stale_world_epoch", op == "update_goal")?;
+        if op == "update_goal" {
+            self.check_update_goal_epoch(record)?;
+        } else {
+            self.check_epoch(record, "expected_epoch", self.world_epoch, "stale_world_epoch", false)?;
+        }
         let motor = if op == "start_motor" {
             let goal = self.context.goal.next(record)?;
             let thinking = record.get("thinking_mode").map_or(Some("adaptive"), Value::as_str);
@@ -907,9 +939,38 @@ impl State {
             self.expire_bridge(now)?;
         }
         let target = self.target.as_ref().ok_or_else(stale_session)?;
-        let result = self.held.slice(desired, dx, dy, wheel,
+        let ui_move = self.context.visible && self.context.mode == Mode::UiCursorFree && (dx != 0 || dy != 0);
+        let ui_moved = if ui_move {
+            let [w, h] = geometry.size();
+            let [left, top, right, bottom] = geometry.bbox;
+            let [fx0, fy0] = self.ui_cursor_exact.or(self.context.pos_fraction).unwrap_or([0.5, 0.5]);
+            let fx1 = (fx0 + f64::from(dx) / 1280.0).clamp(0.0, 1.0);
+            let fy1 = (fy0 + f64::from(dy) / 720.0).clamp(0.0, 1.0);
+            let dst = [
+                (left + (fx1 * f64::from(w)).round() as i32).clamp(left, right - 1),
+                (top + (fy1 * f64::from(h)).round() as i32).clamp(top, bottom - 1),
+            ];
+            let moved = !window::takeover_pressed() && target.foreground() && target.geometry() == Some(geometry)
+                && target.pointer_ready(geometry, PointerCheck::Destination(dst))
+                && super::keys::move_absolute(dst);
+            if moved {
+                self.ui_cursor_exact = Some([fx1, fy1]);
+                self.context.pos_fraction = Some([fx1, fy1]);
+            }
+            Some(moved)
+        } else {
+            if !self.context.visible || self.context.mode != Mode::UiCursorFree {
+                self.ui_cursor_exact = None;
+            }
+            None
+        };
+        let mut result = self.held.slice(desired, if ui_move { 0 } else { dx }, if ui_move { 0 } else { dy }, wheel,
             |pointer| !window::takeover_pressed() && target.foreground() && target.geometry() == Some(geometry)
                 && (!pointer || target.pointer_ready(geometry, PointerCheck::Client)));
+        if let Some(moved) = ui_moved {
+            result.sent |= moved;
+            result.ok &= moved;
+        }
         let run = self.execution.as_mut().unwrap();
         run.last_slice = Instant::now();
         if result.ok && (dx != 0 || dy != 0 || desired.keys().any(|key| key.movement())) {
@@ -1697,5 +1758,66 @@ mod tests {
         assert!(!motor.step(true, true));
         assert!(motor.step(true, true));
         assert!(!motor.step(true, true));
+    }
+
+    fn dummy_frame(bbox: [i32; 4]) -> Arc<Frame> {
+        Arc::new(Frame {
+            meta: super::super::evidence::Metadata {
+                frame_id: 1, elapsed: 0.5, captured_at: 100.0, width: 1280, height: 720,
+                client_bbox: bbox, file: "frames/00000001.jpg".into(),
+            },
+            fetched_at: Instant::now(),
+            pixels: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn update_goal_tolerates_local_frame_delta_epochs_and_rejects_hard_transitions() {
+        let (events, _) = mpsc::channel();
+        let mut state = State::new(events);
+        let geometry = Geometry { bbox: [0, 0, 3840, 2160], dpi: 168, awareness: "per_monitor_v2" };
+        state.seed_semantic_test("session", "grant", geometry, Mode::Camera, false, StaticContext::default(),
+            dummy_frame(geometry.bbox));
+        let initial_epoch = state.world_epoch;
+        state.motor("start_motor", &json!({"session_id":"session","grant_id":"grant","instruction":"Walk north"})).unwrap();
+
+        state.world("motor_stalled", "local_frame_delta", Some(2));
+        state.world("motor_stalled", "local_frame_delta", Some(3));
+        assert_eq!(state.world_epoch, initial_epoch + 2);
+        assert_eq!(state.hard_epoch, initial_epoch);
+
+        state.motor("update_goal", &json!({
+            "session_id":"session","grant_id":"grant","instruction":"Turn toward shrine","expected_epoch":initial_epoch
+        })).unwrap();
+
+        state.world("ui_mode_entered", "interaction_mode_changed", Some(4));
+        assert_eq!(state.hard_epoch, state.world_epoch);
+        let stale = state.motor("update_goal", &json!({
+            "session_id":"session","grant_id":"grant","instruction":"Stale","expected_epoch":initial_epoch
+        })).unwrap_err();
+        assert_eq!(stale.code, "stale_world_epoch");
+    }
+
+    #[test]
+    fn apply_scales_ui_cursor_deltas_from_frame_to_physical_geometry() {
+        let (events, _) = mpsc::channel();
+        let mut state = State::new(events);
+        let geometry = Geometry { bbox: [100, 200, 3940, 2360], dpi: 168, awareness: "per_monitor_v2" };
+        state.seed_semantic_test("session", "grant", geometry, Mode::UiCursorFree, true, StaticContext::default(),
+            dummy_frame(geometry.bbox));
+        state.context.pos_fraction = Some([0.5, 0.5]);
+        state.motor("start_motor", &json!({"session_id":"session","grant_id":"grant","motor_id":"m1","instruction":"Click UI"})).unwrap();
+        state.begin(&json!({"session_id":"session","grant_id":"grant","request_id":"r1","motor_id":"m1"})).unwrap();
+
+        super::super::keys::TEST_MOVES.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+        let receipt = state.apply(&json!({"session_id":"session","grant_id":"grant","request_id":"r1","motor_id":"m1"}), &BTreeMap::new(), [128, -72, 0]).unwrap();
+        let moves = super::super::keys::TEST_MOVES.with(|trace| trace.borrow_mut().take().unwrap());
+
+        assert_eq!(receipt["sent"], true);
+        assert_eq!(receipt["ok"], true);
+        // 0.5 + 128/1280 = 0.6 -> 100 + 0.6*3840 = 2404; 0.5 - 72/720 = 0.4 -> 200 + 0.4*2160 = 1064
+        assert_eq!(moves, vec![[2404, 1064]]);
+        let fraction = state.context.pos_fraction.unwrap();
+        assert!((fraction[0] - 0.6).abs() < 1e-6 && (fraction[1] - 0.4).abs() < 1e-6);
     }
 }

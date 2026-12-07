@@ -56,3 +56,13 @@ export function compileLuminePrompt({ profile = {}, extension = {}, instruction,
     .replace('<instruction>', () => instruction);
   return [labels.base, gameSection(profile, extension, labels), ending].join('\n\n');
 }
+
+export function compileCerebellumAnalyzePrompt({ profile = {}, extension = {}, question }) {
+  const english = profile.lumine_profile?.language === 'en';
+  const labels = english ? languages.en : languages.zh;
+  const header = english
+    ? 'You are a read-only visual & semantic analysis helper agent (NO hardware input authority). Inspect the live screenshot (0.1 normalized grid, yellow crosshair + black ring marks pointer), answer Brain\'s question concisely inside <|thought_start|>...<|thought_end|>, and output only a candidate no-op or reference <|action_start|>0 0 0<|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_sep|><|action_end|>.'
+    : '你是只读视觉与语义分析辅助 Agent（不持有键鼠操作权限，也不会发送任何真实输入）。请结合实时画面、0.1 归一化规划网格以及黄色十字黑环指针，在 <|thought_start|>...<|thought_end|> 中精准回答大脑的问题（给出场景状态、方位/网格坐标、障碍或可交互目标建议），末尾附带候选 <|action_start|>dx dy wheel<|action_sep|>...<|action_end|> 作为动作参考。';
+  const task = english ? `**Analysis Question**\n${question}` : `**分析问题**\n${question}`;
+  return [header, gameSection(profile, extension, labels), task].filter(Boolean).join('\n\n');
+}

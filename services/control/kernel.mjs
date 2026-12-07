@@ -20,13 +20,13 @@ const ZERO = { keys: [], dx: 0, dy: 0, wheel: 0, accepted: false };
 const TOOLS = new Set(['observe_game', 'execute_subgoal', 'stop_execution', 'request_handoff',
   'wait_and_observe', 'focus_game', 'get_studio_context', 'inspect_recent_decisions', 'claim_delegate', ...GAME_TOOL_NAMES]);
 const GOAL_TOOLS = new Set(['goal_checkpoint', 'set_timer', 'cancel_timer', 'watch_game', 'list_tasks', 'task_status', 'cancel_task']);
-const WAKE_POLLING_GUARD = new Set(['observe_game', 'wait_and_observe', 'update_goal', 'execute_subgoal', 'start_motor',
-  'perform_action', 'ui_click', 'ui_tap_key', 'ui_type_text', 'ui_hold_keys', 'ui_sequence']);
+const WAKE_POLLING_GUARD = new Set(['observe_game', 'wait_and_observe', 'update_goal', 'add_goal', 'reset_goal', 'clear_goal',
+  'execute_subgoal', 'start_motor', 'perform_action', 'ui_click', 'ui_tap_key', 'ui_type_text', 'ui_hold_keys', 'ui_sequence']);
 const TURN_SOFT_MS = 6 * 60_000;
 const TURN_SOFT_CALLS = 28;
 const WAKE_CONDITIONS = new Set(['task', 'any_task', 'world_epoch', 'state']);
 const QUIET_OPS = new Set(['state', 'list_rpc', 'get_logs', 'get_goal_status', 'diag_snapshot',
-  'list_goals', 'goal_status', 'list_tasks', 'task_status', 'get_studio_context', 'inspect_recent_decisions']);
+  'list_goals', 'goal_status', 'list_tasks', 'task_status', 'get_studio_context', 'get_cerebellum_status', 'inspect_recent_decisions']);
 const EXTERNAL = new Set(['cli', 'mcp']);
 const AUTONOMY = new Set(['advise', 'approve', 'delegate']);
 const FOREGROUND_WAIT_MS = 30_000;
@@ -42,9 +42,11 @@ const EXTERNAL_MUTATIONS = new Set(['attach_window', 'focus_game', 'select_prese
   'resolve_approval', 'focus_pause', 'focus_transition', 'resume', 'clear_logs']);
 const TACTICAL_EVENTS = new Set(['ui_mode_entered', 'motor_stalled', 'cursor_visibility_changed', 'world_epoch_changed']);
 const MOTOR_COMMANDS = new Set(['start_motor', 'update_goal', 'pause_motor', 'stop_motor']);
+const HTN_GOAL_WRITES = new Set(['add_goal', 'reset_goal', 'clear_goal']);
 const PLANNER_FIELDS = ['provider', 'model', 'thinking_level', 'system_prompt'];
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const GAME_INPUT = new Set([...MOTOR_COMMANDS, ...SEMANTIC_TOOLS]);
+const MAX_HELPER_HISTORY = 24;
 
 function validateGameOperation(operation, args) {
   try { return validateGameTool(operation, args); }
@@ -295,7 +297,7 @@ function workerApi({ base_url, api_token, protocol, thinking_mode, model }) {
 function externalMutation(operation, args) {
   if (operation === 'model_config') return MODEL_CONFIG_FIELDS.some((field) => args[field] !== undefined);
   if (operation === 'model_job' || operation === 'control_tunnel') return args.action !== 'status';
-  return EXTERNAL_MUTATIONS.has(operation) || GAME_INPUT.has(operation);
+  return EXTERNAL_MUTATIONS.has(operation) || GAME_INPUT.has(operation) || HTN_GOAL_WRITES.has(operation);
 }
 
 function toolArgs({ instruction, reason, seconds, limit, max_steps, max_seconds, thinking_mode, reset, stop_on_epoch_change, stop_on_state_change }) {
@@ -483,6 +485,9 @@ export class Kernel extends EventEmitter {
   #goals;
   #tasks = new BackgroundTasks();
   #resumingGoal = false;
+  #helpers = new Map();
+  #cerebellumThoughts = [];
+  #cerebellumHelp = null;
 
   constructor(root, data) {
     super();
@@ -659,6 +664,8 @@ export class Kernel extends EventEmitter {
         this.#gameEvent(record);
       } else if (record.type === 'motor') {
         this.#motorEvent(record);
+      } else if (record.type === 'cerebellum_signal') {
+        this.#onCerebellumSignal(record);
       } else if (record.type === 'handoff') {
         this.#timeline('control', { ...record, owner: this.state.owner });
       }
@@ -687,6 +694,16 @@ export class Kernel extends EventEmitter {
       if (Number.isInteger(input_steps)) this.#lastMotor.input_steps = input_steps;
       if (Number.isInteger(thought_count)) this.#lastMotor.thought_count = thought_count;
       this.#lastMotor.last_step_input = Boolean(input_sent);
+      const stepThought = decision.thought ?? thoughts?.[0];
+      if (typeof stepThought === 'string' && stepThought.trim()) {
+        const line = stepThought.trim().slice(0, 300);
+        this.#cerebellumThoughts.push(line);
+        if (this.#cerebellumThoughts.length > 6) this.#cerebellumThoughts.shift();
+        if (this.#motor?.id === motor_id) {
+          this.#motor.thoughts.push(line);
+          if (this.#motor.thoughts.length > 8) this.#motor.thoughts.shift();
+        }
+      }
     }
     const actions = phase === 'step' && Array.isArray(decision.actions) ? decision.actions : undefined;
     const slices = phase === 'step' && Array.isArray(decision.slices) ? decision.slices : undefined;
@@ -1166,6 +1183,325 @@ export class Kernel extends EventEmitter {
       grant_id: motor.authority.grantId, motor_id: motor.id }, 5000).then(workerResult);
   }
 
+  #cerebellumStatus(sessionId) {
+    const motor = this.#motor && (!sessionId || this.#motor.session === sessionId) ? this.#motor : undefined;
+    const stats = this.#lastMotor && (!sessionId || !motor || this.#lastMotor.motor_id === motor.id) ? this.#lastMotor : null;
+    const helpers = Array.from(this.#helpers.values())
+      .filter((entry) => !sessionId || entry.session_id === sessionId)
+      .slice(-12);
+    return {
+      session_id: sessionId ?? this.state.session_id ?? null,
+      executor: {
+        agent_id: motor?.id ?? stats?.motor_id ?? null,
+        role: 'executor',
+        has_input_authority: Boolean(motor),
+        state: motor ? (motor.paused ? 'paused' : 'running') : (stats?.state ?? 'idle'),
+        allow_ui: motor ? Boolean(motor.allowUi) : false,
+        active_goal: motor ? {
+          goal_id: motor.activeGoalId,
+          instruction: motor.currentInstruction,
+          started_at: motor.goalStartedAt,
+        } : null,
+        queued_goals: motor ? motor.queue.map((item) => ({ ...item })) : [],
+        completed_goals: motor ? motor.history.slice(-8).map((item) => ({ ...item })) : [],
+        help_request: motor?.helpRequest ?? this.#cerebellumHelp,
+        last_thoughts: (motor?.thoughts ?? this.#cerebellumThoughts).slice(-6),
+        stats: stats ? { ...stats } : null,
+      },
+      helpers,
+    };
+  }
+
+  #onCerebellumSignal(record) {
+    const motor = this.#motor;
+    if (!motor || record.session_id !== motor.session || record.motor_id !== motor.id || !this.#motorCurrent(motor)) return;
+    if (record.signal?.kind === 'goal_done') {
+      motor.history.push({
+        goal_id: motor.activeGoalId, instruction: motor.currentInstruction, status: 'completed',
+        frame_id: record.frame_id ?? null, summary: record.signal.message, completed_at: Date.now(),
+      });
+      if (motor.history.length > 16) motor.history.shift();
+      if (motor.queue.length > 0) {
+        if (motor.advancing) return;
+        motor.advancing = true;
+        const next = motor.queue.shift();
+        void this.#advanceQueuedGoal(motor, next).finally(() => {
+          if (this.#motor === motor) motor.advancing = false;
+        }).catch(() => {});
+        return;
+      }
+      if (motor.lastDoneNotifiedGoalId === motor.activeGoalId) return;
+      motor.lastDoneNotifiedGoalId = motor.activeGoalId;
+      this.#timeline('control', { type: 'cerebellum_goal_done', source: 'strategic_goal', motor_id: motor.id,
+        active_goal_id: motor.activeGoalId, instruction: motor.currentInstruction, frame_id: record.frame_id,
+        message: record.signal.message }, motor.session);
+      this.#wakeGoal({ type: 'cerebellum_goal_done', session_id: motor.session, goal_id: motor.trace?.goal_id,
+        motor_id: motor.id, active_goal: motor.currentInstruction, frame_id: record.frame_id, message: record.signal.message });
+      this.#tasks.signal({ type: 'state', session_id: motor.session, event: 'cerebellum_goal_done',
+        reason: record.signal.message, frame_id: record.frame_id });
+      this.#publishLatest(motor.session);
+      return;
+    }
+    if (record.signal?.kind === 'help_request') {
+      if (motor.helpRequest && motor.helpRequest.message === record.signal.message && Date.now() - motor.helpRequest.at < 4000) return;
+      const help = {
+        id: randomUUID(), kind: 'help_request', message: record.signal.message,
+        frame_id: record.frame_id ?? null, thought: record.thought, at: Date.now(),
+      };
+      motor.helpRequest = help;
+      this.#cerebellumHelp = help;
+      this.#timeline('control', { type: 'cerebellum_help_request', source: 'strategic_goal', motor_id: motor.id, ...help }, motor.session);
+      this.#wakeGoal({ type: 'cerebellum_help_request', session_id: motor.session, goal_id: motor.trace?.goal_id,
+        motor_id: motor.id, active_goal: motor.currentInstruction, queue_length: motor.queue.length, help: this.#safe(help) });
+      this.#tasks.signal({ type: 'state', session_id: motor.session, event: 'cerebellum_help',
+        reason: record.signal.message, frame_id: record.frame_id });
+      this.#publishLatest(motor.session);
+    }
+  }
+
+  async #advanceQueuedGoal(motor, next) {
+    try {
+      const context = await this.#gameContext(motor.session, motor.caller);
+      if (!this.#motorCurrent(motor)) return;
+      await this.#gameOperation('update_goal', {
+        session_id: motor.session,
+        instruction: next.instruction,
+        expected_epoch: context.runtime.world_epoch,
+        clear_queue: false,
+      }, motor.caller, motor.signal, { source: motor.source, goalId: motor.trace?.goal_id, trace: motor.trace });
+      if (!this.#motorCurrent(motor)) return;
+      this.#timeline('control', { type: 'cerebellum_goal_advanced', source: 'strategic_goal', motor_id: motor.id,
+        goal_id: next.goal_id, instruction: next.instruction, remaining: motor.queue.length }, motor.session);
+      this.#publishLatest(motor.session);
+    } catch {
+      if (this.#motorCurrent(motor)) motor.queue.unshift(next);
+    }
+  }
+
+  async #addGoal(args, caller, signal, options = {}) {
+    const fields = validateGameOperation('add_goal', args);
+    const session = this.#sessionMatch(fields.session_id);
+    const source = options.source ?? caller;
+    if (!this.#motor) {
+      const started = await this.#gameOperation('start_motor', {
+        session_id: session,
+        instruction: fields.instruction,
+        allow_ui: fields.allow_ui ?? true,
+        ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
+        ...(fields.expected_epoch !== undefined && { expected_epoch: fields.expected_epoch }),
+      }, caller, signal, { ...options, source, htnManaged: true });
+      return {
+        ...started,
+        queued: false,
+        queue: [],
+        active_goal: this.#motor ? { goal_id: this.#motor.activeGoalId, instruction: fields.instruction } : null,
+      };
+    }
+    await this.#ensureDelegate(caller, session);
+    const motor = this.#motor;
+    if (!this.#motorCurrent(motor)) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
+    if (fields.allow_ui !== undefined) motor.allowUi = fields.allow_ui;
+    motor.htnManaged = true;
+    if (fields.position === 'replace') {
+      return this.#resetGoal({ ...fields, clear_queue: false }, caller, signal, options);
+    }
+    const item = {
+      goal_id: randomUUID(),
+      instruction: fields.instruction,
+      status: 'pending',
+      position: fields.position ?? 'back',
+      ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
+      added_at: Date.now(),
+    };
+    if (item.position === 'front') motor.queue.unshift(item);
+    else motor.queue.push(item);
+    this.#timeline('control', { type: 'add_goal', source: 'strategic_goal', motor_id: motor.id,
+      ...item, queue_length: motor.queue.length }, session);
+    this.#publishLatest(session);
+    return {
+      motor_id: motor.id,
+      state: motor.paused ? 'paused' : 'running',
+      queued: true,
+      goal: item,
+      queue: motor.queue.map((q) => ({ ...q })),
+      input_sent: false,
+    };
+  }
+
+  async #resetGoal(args, caller, signal, options = {}) {
+    const fields = validateGameOperation('reset_goal', args);
+    const session = this.#sessionMatch(fields.session_id);
+    const source = options.source ?? caller;
+    if (!this.#motor) {
+      const started = await this.#gameOperation('start_motor', {
+        session_id: session,
+        instruction: fields.instruction,
+        allow_ui: fields.allow_ui ?? true,
+        ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
+        ...(fields.expected_epoch !== undefined && { expected_epoch: fields.expected_epoch }),
+      }, caller, signal, { ...options, source, htnManaged: true });
+      return { ...started, queue: [] };
+    }
+    await this.#ensureDelegate(caller, session);
+    const motor = this.#motor;
+    if (!this.#motorCurrent(motor)) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
+    if (fields.allow_ui !== undefined) motor.allowUi = fields.allow_ui;
+    motor.htnManaged = true;
+    const expected_epoch = fields.expected_epoch ?? (await this.#gameContext(session, caller)).runtime.world_epoch;
+    const receipt = await this.#gameOperation('update_goal', {
+      session_id: session,
+      instruction: fields.instruction,
+      expected_epoch,
+      clear_queue: fields.clear_queue ?? true,
+    }, caller, signal, { ...options, source });
+    return { ...receipt, queue: this.#motor ? this.#motor.queue.map((q) => ({ ...q })) : [] };
+  }
+
+  async #clearGoal(args, caller, signal, options = {}) {
+    const fields = validateGameOperation('clear_goal', args);
+    const session = this.#sessionMatch(fields.session_id);
+    await this.#ensureDelegate(caller, session);
+    const motor = this.#motor;
+    if (!motor) return { cleared: 0, state: 'idle', queue: [], input_sent: false };
+    if (fields.goal_id && fields.goal_id !== motor.activeGoalId) {
+      const before = motor.queue.length;
+      motor.queue = motor.queue.filter((q) => q.goal_id !== fields.goal_id);
+      const cleared = before - motor.queue.length;
+      this.#timeline('control', { type: 'clear_goal', source: 'strategic_goal', motor_id: motor.id,
+        scope: 'item', goal_id: fields.goal_id, cleared }, session);
+      this.#publishLatest(session);
+      return { motor_id: motor.id, state: motor.paused ? 'paused' : 'running', cleared, queue: motor.queue.map((q) => ({ ...q })), input_sent: false };
+    }
+    const scope = fields.goal_id === motor.activeGoalId ? 'current' : (fields.scope ?? 'pending');
+    if (scope === 'pending') {
+      const cleared = motor.queue.length;
+      motor.queue = [];
+      this.#timeline('control', { type: 'clear_goal', source: 'strategic_goal', motor_id: motor.id,
+        scope: 'pending', cleared }, session);
+      this.#publishLatest(session);
+      return { motor_id: motor.id, state: motor.paused ? 'paused' : 'running', cleared, queue: [], input_sent: false };
+    }
+    if (scope === 'current' && motor.queue.length > 0) {
+      const next = motor.queue.shift();
+      const receipt = await this.#resetGoal({ session_id: session, instruction: next.instruction, clear_queue: false }, caller, signal, options);
+      return { ...receipt, advanced: true, active_goal: next, queue: this.#motor ? this.#motor.queue.map((q) => ({ ...q })) : [] };
+    }
+    const cleared = motor.queue.length + 1;
+    motor.queue = [];
+    const stopped = await this.#gameOperation('stop_motor', {
+      session_id: session,
+      reason: fields.reason ?? '清理小脑目标队列并停止',
+    }, caller, signal, options);
+    return { ...stopped, cleared, queue: [], state: 'stopped' };
+  }
+
+  async #cerebellumAnalyze(args, caller, signal, trace = {}) {
+    const fields = validateGameOperation('cerebellum_analyze', args);
+    const session = this.#sessionMatch(fields.session_id);
+    const specs = fields.queries?.length
+      ? fields.queries.map((item) => ({
+          agent_id: item.id ?? randomUUID(),
+          role: item.role ?? 'analyzer',
+          question: item.question,
+          frame_id: item.frame_id ?? fields.frame_id,
+        }))
+      : [{ agent_id: randomUUID(), role: 'analyzer', question: fields.question, frame_id: fields.frame_id }];
+
+    let liveFrame;
+    if (specs.some((spec) => spec.frame_id === undefined)) {
+      liveFrame = await this.session.request('observe', {
+        session_id: session, caller, wait_ms: OBSERVE_WAIT_MS, grid: true, ...(signal ? { signal } : {}),
+      });
+      if (!liveFrame?.image) throw new ControlError('observation_unavailable', '当前没有可用于分析的画面', 503);
+      this.#acceptObservation(session, liveFrame);
+    }
+
+    const frameCache = new Map();
+    const resolveFrame = async (frameId) => {
+      if (frameId === undefined) return liveFrame;
+      if (frameCache.has(frameId)) return frameCache.get(frameId);
+      const archived = await sessionFrame(this.data, session, String(frameId));
+      const frame = {
+        session_id: session,
+        frame_id: archived.frame_id,
+        file: archived.file,
+        elapsed: archived.elapsed ?? 0,
+        image: archived.image,
+      };
+      frameCache.set(frameId, frame);
+      return frame;
+    };
+
+    const results = await Promise.all(specs.map(async (spec) => {
+      const entry = {
+        agent_id: spec.agent_id,
+        session_id: session,
+        role: spec.role,
+        question: spec.question,
+        status: 'running',
+        read_only: true,
+        has_input_authority: false,
+        started_at: Date.now(),
+      };
+      this.#helpers.set(spec.agent_id, entry);
+      while (this.#helpers.size > MAX_HELPER_HISTORY) {
+        const oldest = this.#helpers.keys().next().value;
+        this.#helpers.delete(oldest);
+      }
+      try {
+        const frame = await resolveFrame(spec.frame_id);
+        const analysis = workerResult(await this.session.request('analyze', {
+          session_id: session,
+          agent_id: spec.agent_id,
+          role: spec.role,
+          question: spec.question,
+          frame,
+          caller,
+          signal,
+        }, 60_000));
+        Object.assign(entry, {
+          status: 'completed',
+          frame_id: analysis.frame_id,
+          thought: analysis.thought,
+          duration_ms: analysis.duration_ms,
+          ended_at: Date.now(),
+        });
+        this.#timeline('model', {
+          type: 'decision',
+          phase: 'response',
+          source: 'cerebellum_helper',
+          diagnostic: true,
+          read_only: true,
+          has_input_authority: false,
+          input_sent: false,
+          agent_id: spec.agent_id,
+          role: spec.role,
+          instruction: spec.question,
+          frame: analysis.frame,
+          frame_id: analysis.frame_id,
+          thought: analysis.thought,
+          actions: analysis.proposed_actions,
+          duration: Math.round((analysis.duration_ms ?? 0) / 100) / 10,
+          ...trace,
+        }, session);
+        return analysis;
+      } catch (error) {
+        Object.assign(entry, { status: 'failed', error: this.#safe(error.message), ended_at: Date.now() });
+        throw error;
+      }
+    }));
+
+    return {
+      parallel: results.length > 1,
+      count: results.length,
+      read_only: true,
+      has_input_authority: false,
+      input_sent: false,
+      results,
+      ...(results.length === 1 ? results[0] : {}),
+    };
+  }
+
   async #gameOperation(operation, args, caller, signal, options = {}) {
     const { approved = false, source = 'user', tacticalMotor, goalId: ownerGoal, sequence, trace = {} } = options;
     if (this.#stoppingInputs) throw new ControlError('busy', '正在停止当前输入', 409);
@@ -1190,7 +1526,12 @@ export class Kernel extends EventEmitter {
     if (tacticalMotor && !this.#motorCurrent(tacticalMotor)) throw denied('操作授权已作废');
     if (operation === 'start_motor' && this.#motor) throw new ControlError('busy', '连续执行已经启动', 409);
     const motor = operation === 'start_motor'
-      ? { id: trace.motor_id ?? randomUUID(), authority, session, caller, signal, trace, source, ready: false }
+      ? {
+          id: trace.motor_id ?? randomUUID(), authority, session, caller, signal, trace, source, ready: false,
+          allowUi: Boolean(fields.allow_ui), activeGoalId: randomUUID(), currentInstruction: fields.instruction,
+          goalStartedAt: Date.now(), queue: [], history: [], thoughts: [], helpRequest: null, paused: false, advancing: false,
+          htnManaged: Boolean(options.htnManaged),
+        }
       : this.#motor;
     if (MOTOR_COMMANDS.has(operation) && !motor) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
     if (MOTOR_COMMANDS.has(operation) && motor.cancelling) throw new ControlError('busy', '连续执行正在取消', 409);
@@ -1217,6 +1558,8 @@ export class Kernel extends EventEmitter {
         void this.#tasks.cancel(motor.id, '控制请求已取消').catch(() => {});
       };
       this.#motor = motor;
+      this.#cerebellumThoughts = [];
+      this.#cerebellumHelp = null;
       this.#lastMotor = { motor_id: motor.id, instruction: fields.instruction, steps_executed: 0,
         input_steps: 0, thought_count: 0, last_step_input: false, state: 'running', stop_reason: null };
       signal?.addEventListener('abort', motor.onAbort, { once: true });
@@ -1247,6 +1590,8 @@ export class Kernel extends EventEmitter {
       if (operation === 'start_motor') motor.submitted = true;
       const payload = { ...fields, ...trace, source, caller: source === 'user' ? caller : 'pi',
         ...(tacticalMotor && { motor_id: tacticalMotor.id }) };
+      delete payload.allow_ui;
+      delete payload.clear_queue;
       if (sequence) {
         sequence.submitted = true;
         payload.sequence_id = sequence.id;
@@ -1268,6 +1613,25 @@ export class Kernel extends EventEmitter {
           void this.planner.request('prepare_tactical', this.#tacticalOptions(session), 15_000).catch(() => {});
           this.#startTactical();
         }
+      }
+      if (operation === 'update_goal' && this.#motorCurrent(motor)) {
+        motor.history.push({
+          goal_id: motor.activeGoalId, instruction: motor.currentInstruction,
+          status: 'replaced', ended_at: Date.now(),
+        });
+        if (motor.history.length > 16) motor.history.shift();
+        motor.activeGoalId = randomUUID();
+        motor.currentInstruction = fields.instruction;
+        motor.goalStartedAt = Date.now();
+        motor.helpRequest = null;
+        this.#cerebellumHelp = null;
+        if (fields.clear_queue === true) motor.queue = [];
+        if (this.#lastMotor?.motor_id === motor.id) {
+          this.#lastMotor.instruction = fields.instruction;
+        }
+      }
+      if (operation === 'pause_motor' && this.#motorCurrent(motor)) {
+        motor.paused = Boolean(fields.paused);
       }
       if (operation === 'stop_motor') this.#clearMotor(motor);
       if (motor && EXTERNAL.has(caller) && (operation === 'update_goal' || (operation === 'pause_motor' && !fields.paused))) {
@@ -1374,6 +1738,7 @@ export class Kernel extends EventEmitter {
     return { ...context, playbook: this.#binding.profile.playbook,
       semantic_actions: semanticActionCatalog(this.#binding.profile),
       last_motor: this.#lastMotor ? { ...this.#lastMotor } : null,
+      cerebellum: this.#cerebellumStatus(session),
       preview, sampled_at: Date.now(), latest_event: this.#latestEvent ?? null,
       capture: obs && { state: obs.state, capture_backend: obs.capture_backend, fps: obs.fps,
         preview_fps: obs.preview_fps ?? null, frame_age_ms: obs.frame_age_ms ?? null, last_frame: last,
@@ -1431,11 +1796,22 @@ export class Kernel extends EventEmitter {
     const enteringUi = event === 'ui_mode_entered' || (event === 'cursor_visibility_changed' && interaction_mode === 'ui_cursor_free');
     if (this.#motor.source === 'strategic_brain') {
       if (event === 'ui_mode_entered') {
-        if (reason === 'motor_started_in_ui') return;
+        if (reason === 'motor_started_in_ui' || this.#motor.allowUi) return;
         const motor = this.#motor;
         void this.#motorRequest('stop_motor', motor, { caller: motor.caller, source: motor.source, reason: '进入界面交互，交由大脑处理' })
           .then(() => { if (this.#motor === motor) this.#clearMotor(motor, 'completed', { stop_reason: 'ui_mode_entered' }); })
           .catch(() => {});
+      } else if (event === 'motor_stalled' && reason === 'no_input' && (this.#motor.allowUi || this.#motor.htnManaged)) {
+        const motor = this.#motor;
+        const help = {
+          id: randomUUID(), kind: 'stalled',
+          message: '小脑连续多步无有效输入，请求大脑协助确认或调整目标',
+          frame_id: frame_id ?? null, at: Date.now(),
+        };
+        motor.helpRequest = help;
+        this.#cerebellumHelp = help;
+        this.#wakeGoal({ type: 'cerebellum_help_request', session_id, goal_id: motor.trace?.goal_id,
+          motor_id: motor.id, active_goal: motor.currentInstruction, queue_length: motor.queue.length, help: this.#safe(help) });
       }
       return;
     }
@@ -2125,6 +2501,8 @@ export class Kernel extends EventEmitter {
     const condition = args.condition ?? (watcher ? 'state' : undefined);
     if (condition !== undefined && !WAKE_CONDITIONS.has(condition)) throw new ControlError('invalid_argument', '唤醒条件无效');
     const seconds = floatOption(args.seconds, 'seconds', 0.05, 3600);
+    const lookahead_seconds = watcher && args.lookahead_seconds !== undefined
+      ? floatOption(args.lookahead_seconds, 'lookahead_seconds', 0.05, 120) : undefined;
     const prompt = optional(args.prompt, 'prompt', 500);
     const task = condition === 'task' ? this.#getTask(args.task_id) : undefined;
     if (task && (task.goal_id !== run.goalId || task.session_id !== run.id)) throw new ControlError('task_not_found', '找不到当前目标的后台任务', 404);
@@ -2134,7 +2512,7 @@ export class Kernel extends EventEmitter {
     if (context && !Number.isSafeInteger(world_epoch)) throw new ControlError('observation_unavailable', '当前世界代次未知', 503);
     if (run.cancelled || run.goalEnd || run !== this.#activeRun) throw denied('当前目标已请求结束');
     const options = { goal_id: run.goalId, session_id: run.id, seconds, prompt: this.#safe(prompt), condition,
-      task_id: task?.task_id, world_epoch };
+      task_id: task?.task_id, world_epoch, ...(lookahead_seconds !== undefined && { lookahead_seconds }) };
     const scheduled = watcher ? this.#tasks.watcher(options) : this.#tasks.timer(options);
     run.turnWakeTask = scheduled.task_id;
     return {
@@ -2171,10 +2549,15 @@ export class Kernel extends EventEmitter {
       }
     }
     if (GOAL_TOOLS.has(name)) return this.#goalTool(run, name, args);
-    if (run.goalEnd && (name === 'execute_subgoal' || GAME_INPUT.has(name) || name === 'focus_game')) {
+    if (run.goalEnd && (name === 'execute_subgoal' || GAME_INPUT.has(name) || HTN_GOAL_WRITES.has(name) || name === 'focus_game')) {
       throw denied('当前目标已请求结束');
     }
     if (name === 'execute_subgoal') return this.#execute(args, run.caller, signal, approved, 'pi', trace);
+    if (name === 'add_goal') return this.#addGoal(args, run.caller, signal, { source: 'strategic_brain', goalId: run.goalId, trace });
+    if (name === 'reset_goal') return this.#resetGoal(args, run.caller, signal, { source: 'strategic_brain', goalId: run.goalId, trace });
+    if (name === 'clear_goal') return this.#clearGoal(args, run.caller, signal, { source: 'strategic_brain', goalId: run.goalId, trace });
+    if (name === 'get_cerebellum_status') return this.#cerebellumStatus(this.#sessionMatch(args.session_id));
+    if (name === 'cerebellum_analyze') return this.#cerebellumAnalyze(args, run.caller, signal, trace);
     if (GAME_INPUT.has(name)) return this.#gameOperation(name, args, run.caller, signal,
       { approved, source: 'strategic_brain', goalId: run.goalId, trace });
     if (name === 'stop_execution' || name === 'request_handoff') {
@@ -2238,11 +2621,11 @@ export class Kernel extends EventEmitter {
     let result;
     let error;
     let code;
-    const writes = name === 'execute_subgoal' || GAME_INPUT.has(name);
+    const writes = name === 'execute_subgoal' || GAME_INPUT.has(name) || HTN_GOAL_WRITES.has(name);
     try {
       if (run.goalEnd && writes) throw denied('当前目标已请求结束');
       let approved = false;
-      if ((name === 'execute_subgoal' || GAME_INPUT.has(name)) && this.#canBypass()) {
+      if (writes && this.#canBypass()) {
         await this.#ensureDelegate(run.caller, session);
       }
       if ((name === 'execute_subgoal' || SEMANTIC_TOOLS.has(name)) && this.#canApprove(run.caller)) {
@@ -2433,6 +2816,14 @@ export class Kernel extends EventEmitter {
       validateGameOperation(operation, args);
       return this.#gameContext(this.#sessionMatch(args.session_id), caller);
     }
+    if (operation === 'get_cerebellum_status') {
+      validateGameOperation(operation, args);
+      return this.#cerebellumStatus(this.#sessionMatch(args.session_id));
+    }
+    if (operation === 'add_goal') return this.#addGoal(args, caller, signal);
+    if (operation === 'reset_goal') return this.#resetGoal(args, caller, signal);
+    if (operation === 'clear_goal') return this.#clearGoal(args, caller, signal);
+    if (operation === 'cerebellum_analyze') return this.#cerebellumAnalyze(args, caller, signal);
     switch (operation) {
       case 'list_rpc': return listRpcOperations({
         category: optional(args.category, 'category', 32),

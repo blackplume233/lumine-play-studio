@@ -12,7 +12,7 @@ import { listSessions, readReplay } from './session-history.mjs';
 import { Worker } from './worker.mjs';
 import { SEMANTIC_TOOLS } from './game-tools.mjs';
 
-const INFERENCE = new Set(['health', 'set_endpoint', 'execute', 'model_test', 'start_motor', 'update_goal', 'pause_motor', 'stop_motor']);
+const INFERENCE = new Set(['health', 'set_endpoint', 'execute', 'model_test', 'analyze', 'start_motor', 'update_goal', 'pause_motor', 'stop_motor']);
 const NATIVE = new Set(['grant', 'status', 'focus', 'get_game_context', 'cancel_ui_sequence', ...SEMANTIC_TOOLS]);
 const SESSION_EVENTS = new Set(['attached', 'grant', 'game_event', 'motor', 'semantic_ui', 'handoff']);
 

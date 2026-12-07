@@ -3,7 +3,7 @@ import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseActionOutput } from './action-protocol.mjs';
+import { parseActionOutput, parseCerebellumSignal } from './action-protocol.mjs';
 import { SashRunner } from './sash.mjs';
 
 const SESSION = '0123456789abcdef0123456789abcdef';
@@ -807,4 +807,53 @@ test('an observation miss retries the prefetched turn on a fresh frame', { timeo
   assert.notEqual(steps[1].prefetched, true);
   assert.equal(steps[1].slices.length, 6);
   assert.ok(Number.isFinite(steps[1].observation_ms));
+});
+
+test('cerebellum signals and parallel read-only helper analyze queries run without physical input', { timeout: 5000 }, async (t) => {
+  assert.deepEqual(parseCerebellumSignal('[DONE] Arrived at waypoint'), { kind: 'goal_done', message: 'Arrived at waypoint' });
+  assert.deepEqual(parseCerebellumSignal('[HELP] Two buttons look identical'), { kind: 'help_request', message: 'Two buttons look identical' });
+  assert.equal(parseCerebellumSignal('Moving forward'), null);
+
+  let stepIndex = 0;
+  const sashFixture = await fixture(t, async () => {
+    stepIndex += 1;
+    await delay(10);
+    if (stepIndex === 1) return `<|thought_start|>[HELP] Need confirmation<|thought_end|>${DRIVE}`;
+    return MOVE;
+  });
+  const address = { session_id: SESSION, grant_id: GRANT, motor_id: 'signal-motor' };
+  const steps = collectSteps(sashFixture.native, 1);
+  assert.equal((await sashFixture.runner.request('start_motor', { ...address, instruction: 'Scout' })).state, 'running');
+  await steps;
+  const sashAnalyzed = await Promise.all([
+    sashFixture.runner.request('analyze', { session_id: SESSION, role: 'scout', question: 'Check ahead',
+      frame: { session_id: SESSION, frame_id: 99, elapsed: 9.0, file: 'frames/99.jpg', image: 'anBlZw==' } }),
+    sashFixture.runner.request('analyze', { session_id: SESSION, role: 'ui_locator', question: 'Check UI',
+      frame: { session_id: SESSION, frame_id: 99, elapsed: 9.0, file: 'frames/99.jpg', image: 'anBlZw==' } }),
+  ]);
+  assert.equal(sashAnalyzed.length, 2);
+  assert.ok(sashAnalyzed.every((r) => r.read_only === true && r.input_sent === false));
+  assert.equal((await sashFixture.runner.request('stop_motor', address)).state, 'stopped');
+  await sashFixture.motorDone;
+  const signals = sashFixture.records.filter((row) => row.type === 'cerebellum_signal');
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].signal.kind, 'help_request');
+  assert.equal(signals[0].signal.message, 'Need confirmation');
+
+  const compat = await fixture(t, async () => {
+    await delay(30);
+    return MOVE;
+  }, { protocol: 'openai_compat' });
+  compat.native.grant = false;
+  const beforeBegin = compat.native.calls.filter(({ op }) => op === 'begin_execution').length;
+  const parallel = await Promise.all([
+    compat.runner.request('analyze', { session_id: SESSION, role: 'scout', question: 'Where is the door?',
+      frame: { session_id: SESSION, frame_id: 9, elapsed: 1.0, file: 'frames/9.jpg', image: 'anBlZw==' } }),
+    compat.runner.request('analyze', { session_id: SESSION, role: 'ui_locator', question: 'Where is confirm?',
+      frame: { session_id: SESSION, frame_id: 9, elapsed: 1.0, file: 'frames/9.jpg', image: 'anBlZw==' } }),
+  ]);
+  assert.equal(parallel.length, 2);
+  assert.equal(compat.state.maxActive, 2);
+  assert.ok(parallel.every((r) => r.read_only === true && r.has_input_authority === false && r.input_sent === false));
+  assert.equal(compat.native.calls.filter(({ op }) => op === 'begin_execution').length, beforeBegin);
 });

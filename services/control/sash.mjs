@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ACTION_FPS, NUM_CHUNK, parseActionOutput } from './action-protocol.mjs';
-import { compileLuminePrompt } from './lumine-prompt.mjs';
+import { ACTION_FPS, NUM_CHUNK, parseActionOutput, parseCerebellumSignal } from './action-protocol.mjs';
+import { compileCerebellumAnalyzePrompt, compileLuminePrompt } from './lumine-prompt.mjs';
 
 const DEFAULT_API = { endpoint: 'http://127.0.0.1:8000', api_token: '', protocol: 'lumine_sash', model: '', thinking_mode: 'adaptive' };
 const BLOCKED_HOSTS = new Set(['metadata.google.internal', 'fd00:ec2::254']);
@@ -179,6 +179,8 @@ export class SashRunner {
   #sashSignature;
   #healthTimer;
   #healthPending = false;
+  #sashLock = Promise.resolve();
+  #diagPending = 0;
 
   constructor(_root, { native, observe, emit, persist, safe = (value) => value }) {
     this.#native = native;
@@ -218,6 +220,7 @@ export class SashRunner {
       case 'set_endpoint': return this.#setEndpoint(fields, timeout);
       case 'execute': return this.#execute(fields, false);
       case 'model_test': return this.#execute(fields, true);
+      case 'analyze': return this.#analyze(fields);
       case 'start_motor': return this.#startMotor(fields, timeout);
       case 'update_goal':
       case 'pause_motor':
@@ -471,6 +474,28 @@ export class SashRunner {
     return prompt;
   }
 
+  async #withSashSlot(api, fn) {
+    if (api.protocol !== 'lumine_sash') return fn();
+    const previous = this.#sashLock;
+    const { promise, resolve } = Promise.withResolvers();
+    this.#sashLock = previous.catch(() => {}).then(() => promise);
+    await previous.catch(() => {});
+    try { return await fn(); }
+    finally { resolve(); }
+  }
+
+  async #resetSash(api, deadline, signal) {
+    for (;;) {
+      try {
+        await callApi(api, '/reset', {}, remaining(deadline), signal);
+        break;
+      } catch (error) {
+        if (error.status !== 409) throw error;
+        await delay(Math.min(80, remaining(deadline)), undefined, { signal });
+      }
+    }
+  }
+
   async #prepareModel(run, deadline) {
     const { api } = run;
     const generation = `${run.generation}:${run.session_id}:${run.grant_id}`;
@@ -480,15 +505,7 @@ export class SashRunner {
           || (run.actionOnly && !this.#resetFor.actionOnly)) {
         this.#resetFor = undefined;
         // A disconnected client can leave one decode holding the SASH request slot.
-        for (;;) {
-          try {
-            await callApi(api, '/reset', {}, remaining(deadline), run.requestSignal);
-            break;
-          } catch (error) {
-            if (error.status !== 409) throw error;
-            await delay(Math.min(80, remaining(deadline)), undefined, { signal: run.controller.signal });
-          }
-        }
+        await this.#withSashSlot(api, () => this.#resetSash(api, deadline, run.requestSignal));
         run.controller.signal.throwIfAborted();
       }
       if (!run.diagnostic) this.#resetFor = { generation, actionOnly: run.actionOnly };
@@ -501,6 +518,79 @@ export class SashRunner {
     if (!model) throw new Error('推理 API 未提供可用模型，请在 API 配置中指定 model');
     this.#resolvedModel = model;
     return model;
+  }
+
+  async #analyze(fields) {
+    const binding = this.#binding;
+    if (!binding || (fields.session_id && fields.session_id !== binding.id)) {
+      return { code: 'stale_session', error: '当前会话与请求不符', input_sent: false, read_only: true };
+    }
+    const question = typeof fields.question === 'string' ? fields.question.trim() : '';
+    if (!question) return { code: 'invalid_argument', error: '分析问题不能为空', input_sent: false, read_only: true };
+    const api = this.#api;
+    const started = performance.now();
+    const prompt = compileCerebellumAnalyzePrompt({ ...binding.preset, question });
+    let frame = fields.frame;
+    if (!frame) {
+      const obsSignal = AbortSignal.timeout(3000);
+      frame = await this.#observe(binding.id, obsSignal, { grid: true });
+    }
+    if (!frame || typeof frame.image !== 'string' || !frame.image) {
+      return { code: 'observation_unavailable', error: '当前没有可用于分析的画面', input_sent: false, read_only: true };
+    }
+    const content = [{ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${frame.image}` } }];
+    const messages = [{ role: 'system', content: prompt }, { role: 'user', content }];
+    this.#diagPending++;
+    try {
+      const deadline = performance.now() + 45_000;
+      const response = await this.#withSashSlot(api, async () => {
+        if (api.protocol === 'lumine_sash') {
+          this.#resetFor = undefined;
+          await this.#resetSash(api, deadline, fields.signal);
+          const payload = { messages, max_tokens: 512, include_reasoning_context: true };
+          const res = await callApi(api, chatPath(api.endpoint, '/chat/completions'), payload, remaining(deadline), fields.signal);
+          this.#resetFor = undefined;
+          return res;
+        }
+        const model = api.model || this.#resolvedModel || await (async () => {
+          const models = await callApi(api, chatPath(api.endpoint, '/models'), undefined, remaining(deadline), fields.signal);
+          const id = models.data?.find((entry) => typeof entry?.id === 'string' && entry.id)?.id;
+          if (!id) throw new Error('推理 API 未提供可用模型，请在 API 配置中指定 model');
+          this.#resolvedModel = id;
+          return id;
+        })();
+        content.push({ type: 'text', text: `${question}\n[只读分析模式：不持有输入权限，不会发送真实键鼠输入]` });
+        return callApi(api, chatPath(api.endpoint, '/chat/completions'), { messages, max_tokens: 512, model }, remaining(deadline), fields.signal);
+      });
+      const raw = response.choices?.[0]?.message?.content ?? '';
+      let thought = '';
+      let proposed_actions = [];
+      try {
+        const parsed = parseActionOutput(raw);
+        thought = parsed.thought;
+        proposed_actions = parsed.actions;
+      } catch {
+        thought = String(raw).replace(/<\/?\|?(?:thought_start|thought_end|think)\|?>/g, '').trim();
+      }
+      return {
+        agent_id: fields.agent_id ?? randomUUID(),
+        role: fields.role ?? 'analyzer',
+        question,
+        frame: frame.file,
+        frame_id: frame.frame_id,
+        elapsed: frame.elapsed,
+        cursor_frame: frame.cursor_frame ?? null,
+        thought,
+        proposed_actions,
+        raw: this.#safe(raw).slice(0, 1200),
+        duration_ms: millis(performance.now() - started),
+        read_only: true,
+        has_input_authority: false,
+        input_sent: false,
+      };
+    } finally {
+      this.#diagPending = Math.max(0, this.#diagPending - 1);
+    }
   }
 
   async #slices(run, step, admission, deadline, afterFirstSlice) {
@@ -606,8 +696,8 @@ export class SashRunner {
         const actionWindow = this.#actionWindow(run);
         const prompt = this.#prompt(run, instruction);
         prefetch.attempt.prompt = prompt;
-        const response = await callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
-          this.#payload(run, prompt, model, frame, instruction, actionWindow), remaining(deadline), signal);
+        const response = await this.#withSashSlot(run.api, () => callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
+          this.#payload(run, prompt, model, frame, instruction, actionWindow), remaining(deadline), signal));
         const request_ms = performance.now() - prefetch.requestAt;
         const raw = response.choices?.[0]?.message?.content;
         Object.assign(prefetch.attempt, { response, raw, request_ms });
@@ -702,6 +792,9 @@ export class SashRunner {
     let afterElapsed = this.#elapsed(run.binding);
     let boundedCheckpoint = boundedAdmission;
     let idleSteps = 0;
+    let consecutiveIdle = 0;
+    let lastRecoveryAt = 0;
+    let lastInstruction = run.instruction;
     let activitySeen = false;
     let prefetch;
     try {
@@ -712,6 +805,24 @@ export class SashRunner {
         const requestId = continuous ? `${run.motor_id}:${number}` : run.request_id;
         const admission = continuous ? await this.#motorBatch(run, requestId) : boundedCheckpoint;
         const instruction = continuous ? admission.instruction : run.instruction;
+        if (instruction !== lastInstruction) {
+          lastInstruction = instruction;
+          consecutiveIdle = 0;
+        }
+        if (continuous && !run.actionOnly && run.api.protocol === 'lumine_sash'
+            && consecutiveIdle >= 5 && performance.now() - lastRecoveryAt >= 4000) {
+          lastRecoveryAt = performance.now();
+          consecutiveIdle = 0;
+          if (prefetch) {
+            prefetch.discarded = true;
+            prefetch.controller.abort(new Stopped('prefetch_discarded', '冷启动重置，丢弃预取'));
+            await prefetch.promise.catch(() => {});
+            if (run.prefetch === prefetch) run.prefetch = undefined;
+            prefetch = undefined;
+          }
+          this.#resetFor = undefined;
+          await this.#prepareModel(run, deadline);
+        }
         const trace = continuous ? run.motorTraces.get(admission.goal_epoch) ?? run.motorTraces.get(undefined) : run.trace;
         if (continuous) {
           for (const epoch of run.motorTraces.keys()) if (epoch < admission.goal_epoch) run.motorTraces.delete(epoch);
@@ -763,10 +874,11 @@ export class SashRunner {
             Object.assign(result, { raw, submitted: true, finish_reason: response.choices?.[0]?.finish_reason,
               usage: response.usage, server_latency_ms: response._latency_ms });
           } else {
+            if (run.api.protocol === 'lumine_sash') await this.#prepareModel(run, deadline);
             actionWindow = this.#actionWindow(run);
             const requestedAt = performance.now();
-            response = await callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
-              this.#payload(run, prompt, model, before, instruction, actionWindow), remaining(deadline), run.requestSignal);
+            response = await this.#withSashSlot(run.api, () => callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
+              this.#payload(run, prompt, model, before, instruction, actionWindow), remaining(deadline), run.requestSignal));
             requestMs = performance.now() - requestedAt;
             step.request_ms = millis(requestMs);
             const choice = response.choices?.[0];
@@ -790,7 +902,7 @@ export class SashRunner {
           const cursorMove = !continuous && Boolean(before.cursor_frame)
             && step.actions.some(([motion]) => motion[0] !== 0 || motion[1] !== 0);
           const idleLimit = activitySeen ? ACTIVE_IDLE_STEPS : COLD_IDLE_STEPS;
-          const startPrefetch = run.diagnostic || cursorMove || (!continuous && number >= run.maxSteps) ? undefined : (first) => {
+          const startPrefetch = run.diagnostic || cursorMove || this.#diagPending > 0 || (!continuous && number >= run.maxSteps) ? undefined : (first) => {
             if (performance.now() >= deadline || (!continuous && idleSteps + 1 >= idleLimit
               && !proposedInput && !parsed.thought && !first.input_sent)) return;
             const timing = this.#timing(run);
@@ -802,6 +914,7 @@ export class SashRunner {
           };
           if (!run.diagnostic) await this.#slices(run, step, admission, deadline, startPrefetch);
           idle = !step.input_sent && !proposedInput;
+          consecutiveIdle = idle ? consecutiveIdle + 1 : 0;
           if (!continuous) {
             if (!idle || parsed.thought) {
               activitySeen = true;
@@ -866,11 +979,17 @@ export class SashRunner {
           step.input_steps = result.input_steps;
           step.thought_count = result.thought_count;
           step.duration = round((performance.now() - started) / 1000);
+          step.cerebellum_signal = parseCerebellumSignal(step.thought) ?? undefined;
           await this.#save(run, { ...step, phase: 'step' });
           const { raw, prompt, submission_session_id, ...publicStep } = step;
           this.#emit({ ...publicStep, type: 'decision', phase: 'step', session_id: run.session_id,
             ...(typeof raw === 'string' && { raw: this.#safe(raw).slice(0, 800) }),
             ...(run.diagnostic && { diagnostic: true }) });
+          if (continuous && step.cerebellum_signal && !signal.aborted) {
+            this.#emit({ type: 'cerebellum_signal', session_id: run.session_id, motor_id: run.motor_id,
+              goal_epoch: admission.goal_epoch, frame_id: step.frame_id, signal: step.cerebellum_signal,
+              thought: step.thought, steps_executed: result.steps_executed, input_steps: result.input_steps });
+          }
         }
         if (failure && !superseded) throw failure;
         if (!continuous && idleSteps >= (activitySeen ? ACTIVE_IDLE_STEPS : COLD_IDLE_STEPS)) {

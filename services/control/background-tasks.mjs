@@ -109,12 +109,14 @@ export class BackgroundTasks extends EventEmitter {
   timer(options) { return this.#timed('timer', options); }
   watcher(options) { return this.#timed('watcher', options); }
 
-  #timed(type, { seconds, condition, task_id: dependency, world_epoch, prompt, silent, ...identity }) {
+  #timed(type, { seconds, condition, task_id: dependency, world_epoch, prompt, silent, lookahead_seconds, ...identity }) {
     const task = this.start({ ...identity, type });
     const entry = this.#entries.get(task.task_id);
     const complete = (trigger, event) => this.settle(task.task_id, 'completed', { trigger, prompt, ...(event && { event }) });
+    const lookahead = Number.isFinite(lookahead_seconds) && lookahead_seconds > 0 && lookahead_seconds < seconds;
+    const timeoutSeconds = lookahead ? lookahead_seconds : seconds;
     entry.timed = { condition, dependency, world_epoch, silent, complete,
-      timeout: setTimeout(() => complete('timeout'), seconds * 1000).unref() };
+      timeout: setTimeout(() => complete(lookahead ? 'lookahead' : 'timeout'), timeoutSeconds * 1000).unref() };
     const previous = dependency && this.#entries.get(dependency)?.task;
     if (condition === 'task' && previous && !this.#active.has(dependency)) {
       complete('task', { task_id: dependency, status: previous.status });

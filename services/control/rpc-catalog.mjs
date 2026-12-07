@@ -2,10 +2,15 @@ import { GAME_TOOLS } from './game-tools.mjs';
 
 const GAME_TIMEOUTS = {
   get_game_context: 15_000,
+  get_cerebellum_status: 15_000,
   start_motor: 30_000,
+  add_goal: 30_000,
+  reset_goal: 30_000,
+  clear_goal: 20_000,
   update_goal: 30_000,
   pause_motor: 15_000,
   stop_motor: 15_000,
+  cerebellum_analyze: 120_000,
   perform_action: 60_000,
   ui_click: 30_000,
   ui_type_text: 30_000,

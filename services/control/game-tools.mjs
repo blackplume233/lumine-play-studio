@@ -113,14 +113,36 @@ const semanticTools = [
 
 export const GAME_TOOLS = [
   gameTool('get_game_context', '读取当前游戏操作契约、交互模式、世界版本与连续执行状态。', {}, [], true),
-  gameTool('start_motor', '委托托管时由 Lumine 2 小脑持续操作的主力工具，适合寻路、转视角、接近目标和需要连续反馈的玩法。立即返回，随后用 watch_game 等待阶段变化、用 update_goal 热更新目标。', {
+  gameTool('get_cerebellum_status', '查询小脑执行 Agent 与并行辅助 Agent 的完整实时状态（活跃目标、HTN 队列、最近思考、求助请求、历史完成与只读分析实例）。', {}, [], true),
+  gameTool('start_motor', '启动或委托常驻小脑执行 Agent 持续执行目标（支持寻路、转视角、接近交互与传 allow_ui:true 自主操作 UI）。立即返回，随后配合 add_goal/reset_goal/clear_goal 与 watch_game 伴随前瞻控制。', {
     instruction,
     expected_epoch: expectedEpoch,
     thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
+    allow_ui: { type: 'boolean', description: '是否允许小脑在界面模式（ui_cursor_free）下继续自主移动并点击界面（默认 false）。' },
   }, ['instruction']),
-  gameTool('update_goal', '用观察时的世界版本更新正在运行的连续执行目标。版本过期时须重新观察并规划。', {
+  gameTool('add_goal', '向常驻小脑执行 Agent 的 HTN 目标队列追加或插队子目标；若小脑尚未启动则自动以该目标启动（默认 allow_ui:true）。支持持续排队与无缝接续执行。', {
+    instruction,
+    position: { type: 'string', enum: ['back', 'front', 'replace'], default: 'back', description: 'back 追加到队尾（默认），front 插到队首（下一阶段执行），replace 立即替换当前目标' },
+    expected_epoch: expectedEpoch,
+    thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
+    allow_ui: { type: 'boolean', description: '是否允许小脑自主处理 UI（仅自动启动小脑时生效，默认 true）' },
+  }, ['instruction']),
+  gameTool('reset_goal', '立即重设常驻小脑执行 Agent 当前目标（默认同时清空旧待办队列），用于伴随前瞻纠正偏航或响应小脑求助；小脑未启动时自动启动。expected_epoch 可选。', {
+    instruction,
+    clear_queue: { type: 'boolean', default: true, description: '重设当前目标时是否清空待执行队列（默认 true）' },
+    expected_epoch: expectedEpoch,
+    thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
+    allow_ui: { type: 'boolean', description: '是否允许小脑自主处理 UI（自动启动或更新开关时生效）' },
+  }, ['instruction']),
+  gameTool('clear_goal', '清理小脑执行 Agent 的待执行子目标队列、清除指定队列项，或清除全部目标并暂停/停止执行。', {
+    goal_id: { type: 'string', minLength: 1, maxLength: 64, description: '可选：只从队列移除指定 goal_id' },
+    scope: { type: 'string', enum: ['pending', 'current', 'all'], default: 'pending', description: 'pending 仅清空未开始队列（默认）；current 结束当前目标并立刻推进下一排队目标（队列空时停止）；all 清空全部并停止执行' },
+    reason: { type: 'string', minLength: 1, maxLength: 500, description: '清理原因' },
+  }),
+  gameTool('update_goal', '用观察时的世界版本热更新正在运行的连续执行目标（允许 3D 帧微变，硬边界变化须重观察）。可选 clear_queue。', {
     instruction,
     expected_epoch: expectedEpoch,
+    clear_queue: { type: 'boolean', description: '更新当前目标时是否同步清空队列（默认 false）' },
   }, ['instruction', 'expected_epoch']),
   gameTool('pause_motor', '暂停或恢复当前常驻连续执行。', {
     paused: { type: 'boolean', default: true, description: 'true 暂停，false 恢复' },
@@ -128,6 +150,25 @@ export const GAME_TOOLS = [
   gameTool('stop_motor', '停止当前常驻连续执行并释放其输入。', {
     reason: { type: 'string', minLength: 1, maxLength: 500, description: '写入会话记录的停止原因' },
   }),
+  gameTool('cerebellum_analyze', '以只读辅助小脑 Agent 做视觉/语义分析（不占用硬件操作权限、不发送真实输入）。传 question 问单个问题，或传 queries 数组同时并发多路辅助小脑分析（如场景检查、UI 网格定位、风险识别）。', {
+    question: { type: 'string', minLength: 1, maxLength: 2000, description: '单个只读语义/视觉分析问题' },
+    queries: {
+      type: 'array', minItems: 1, maxItems: 6,
+      description: '并行多路辅助小脑查询列表（同时并发多个只读小脑辅助 Agent）',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', minLength: 1, maxLength: 64 },
+          role: { type: 'string', minLength: 1, maxLength: 64, description: '辅助 Agent 角色定位，如 scout / ui_locator / risk_check' },
+          question: { type: 'string', minLength: 1, maxLength: 2000 },
+          frame_id: { type: 'integer', minimum: 0, maximum: 99_999_999 },
+        },
+        required: ['question'],
+        additionalProperties: false,
+      },
+    },
+    frame_id: { type: 'integer', minimum: 0, maximum: 99_999_999, description: '可选：分析指定归档帧编号（省略时截取最新实时画面）' },
+  }, [], true),
   ...semanticTools,
 ];
 
@@ -194,10 +235,25 @@ export function validateGameTool(name, args) {
   if (name === 'ui_type_text' && (!validated.text.isWellFormed() || /[\u0000-\u001f\u007f-\u009f]/u.test(validated.text))) {
     throw new TypeError(`${name}.text 包含控制字符或孤立代理项`);
   }
-  for (const field of ['instruction', 'reason', 'key', 'intent', 'action']) {
+  for (const field of ['instruction', 'reason', 'key', 'intent', 'action', 'question', 'goal_id']) {
     if (validated[field] === undefined) continue;
     validated[field] = validated[field].trim();
     if (!validated[field]) throw new TypeError(`${name}.${field} 不能为空`);
+  }
+  if (name === 'cerebellum_analyze') {
+    if (!validated.question && !validated.queries?.length) {
+      throw new TypeError('cerebellum_analyze 需要至少提供 question 或 queries 之一');
+    }
+    if (validated.queries) {
+      for (const item of validated.queries) {
+        item.question = item.question.trim();
+        if (!item.question) throw new TypeError('cerebellum_analyze.queries.question 不能为空');
+        if (item.role !== undefined) {
+          item.role = item.role.trim();
+          if (!item.role) throw new TypeError('cerebellum_analyze.queries.role 不能为空');
+        }
+      }
+    }
   }
   if (validated.action) {
     validated.action = validated.action.toLowerCase().replace(/[\s-]+/g, '_');

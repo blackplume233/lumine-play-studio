@@ -71,3 +71,14 @@ export function parseActionOutput(raw) {
   thought = thought.replace(/<\/think>|<\|im_start\|>|<\|thought_start\|>|<\|thought_end\|>/g, '').trim();
   return { thought, actions };
 }
+
+export function parseCerebellumSignal(thought) {
+  if (typeof thought !== 'string') return null;
+  const text = thought.trim();
+  if (!text) return null;
+  const help = text.match(/^(?:\[\s*(?:HELP|求助)\s*\]|(?:HELP|求助)\s*[:：])\s*(.*)$/is);
+  if (help) return { kind: 'help_request', message: (help[1] || text).trim().slice(0, 500) };
+  const done = text.match(/^(?:\[\s*(?:DONE|已完成)\s*\]|(?:DONE|已完成)\s*[:：])\s*(.*)$/is);
+  if (done) return { kind: 'goal_done', message: (done[1] || text).trim().slice(0, 500) };
+  return null;
+}

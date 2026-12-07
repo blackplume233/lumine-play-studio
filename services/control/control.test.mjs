@@ -113,6 +113,20 @@ async function fakeSession(t, { data, service }) {
         if (fixture.observeFailure) throw fixture.observeFailure;
         return fixture.observeResult ?? { file: afterFrame, frame_id: 3, image: afterImage };
       case 'replay': return fixture.replay;
+      case 'analyze': return {
+        agent_id: args.agent_id,
+        role: args.role ?? 'analyzer',
+        question: args.question,
+        frame: args.frame?.file ?? afterFrame,
+        frame_id: args.frame?.frame_id ?? 3,
+        elapsed: 0.4,
+        thought: `Analyzed (${args.role ?? 'analyzer'}): ${args.question}`,
+        proposed_actions: [[[0, 0, 0], []]],
+        duration_ms: 12,
+        read_only: true,
+        has_input_authority: false,
+        input_sent: false,
+      };
       case 'get_game_context': return { session_id: sessionId, static: {}, capabilities: {},
         runtime: { world_epoch: fixture.worldEpoch }, motor: motor ? { state: 'running', request_id: motor } : { state: 'stopped' } };
       case 'start_motor':
@@ -1924,4 +1938,107 @@ test('list_rpc and GET /rpc expose every Studio RPC operation with studio contex
   assert.equal(ctx.preset, null);
   const decisions = (await call('inspect_recent_decisions', { limit: 4 })).body.result;
   assert.ok(Array.isArray(decisions.decisions));
+});
+
+test('HTN Cerebellum agent supports allow_ui, add_goal/reset_goal/clear_goal, two-way wakes, lookahead, and parallel analyze helpers', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  await call('delegate_goal', { text: 'HTN parallel mission' }, ui);
+  await pi.prompted;
+
+  // 1) add_goal auto-starts persistent executor with allow_ui: true
+  const started = await pi.tool('add_goal', { instruction: 'Walk to shop' });
+  assert.equal(started.result.queued, false);
+  const motorId = started.result.motor_id;
+
+  // ui_mode_entered does NOT kill allow_ui motor
+  session.event('ui_mode_entered', { reason: 'interaction_mode_changed' });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(session.requests.some(({ op, motor_id }) => op === 'stop_motor' && motor_id === motorId), false);
+
+  // 2) Enqueue queued goals while executor keeps running
+  const q1 = await pi.tool('add_goal', { instruction: 'Buy seeds', position: 'back' });
+  assert.equal(q1.result.queued, true);
+  assert.equal(q1.result.queue.length, 1);
+
+  const q2 = await pi.tool('add_goal', { instruction: 'Open menu first', position: 'front' });
+  assert.deepEqual(q2.result.queue.map((item) => item.instruction), ['Open menu first', 'Buy seeds']);
+
+  // 3) Cerebellum emits [DONE] signal -> automatically pops front goal and sends update_goal
+  service.kernel.session.emit('record', {
+    type: 'cerebellum_signal',
+    session_id: sessionId,
+    motor_id: motorId,
+    goal_epoch: 1,
+    frame_id: 2,
+    signal: { kind: 'goal_done', message: 'Reached shop' },
+    thought: '[DONE] Reached shop',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(session.requests.some(({ op, instruction }) => op === 'update_goal' && instruction === 'Open menu first'));
+
+  // 4) get_cerebellum_status reflects active goal + remaining queue
+  const midStatus = await pi.tool('get_cerebellum_status', {});
+  assert.equal(midStatus.result.executor.active_goal.instruction, 'Open menu first');
+  assert.deepEqual(midStatus.result.executor.queued_goals.map((g) => g.instruction), ['Buy seeds']);
+
+  // 5) Parallel read-only helper agents run with zero hardware authority
+  const analyze = await pi.tool('cerebellum_analyze', {
+    queries: [
+      { id: 'h1', role: 'scout', question: 'Check left path' },
+      { id: 'h2', role: 'ui_locator', question: 'Find buy button grid' },
+    ],
+  });
+  assert.equal(analyze.result.parallel, true);
+  assert.equal(analyze.result.count, 2);
+  assert.equal(analyze.result.read_only, true);
+  assert.equal(analyze.result.has_input_authority, false);
+  assert.equal(analyze.result.input_sent, false);
+
+  const afterHelpers = await pi.tool('get_cerebellum_status', {});
+  assert.equal(afterHelpers.result.helpers.length, 2);
+  assert.ok(afterHelpers.result.helpers.every((h) => h.read_only === true && h.has_input_authority === false));
+
+  // 6) reset_goal replaces current goal and clears pending queue; clear_goal clears all & stops
+  const reset = await pi.tool('reset_goal', { instruction: 'Turn right and talk', clear_queue: true });
+  assert.equal(reset.result.queue.length, 0);
+  const statusAfterReset = await pi.tool('get_cerebellum_status', {});
+  assert.equal(statusAfterReset.result.executor.active_goal.instruction, 'Turn right and talk');
+
+  // 7) Two-way [HELP] request updates help_request and wakes Brain without stopping motor
+  service.kernel.session.emit('record', {
+    type: 'cerebellum_signal',
+    session_id: sessionId,
+    motor_id: motorId,
+    goal_epoch: 2,
+    frame_id: 3,
+    signal: { kind: 'help_request', message: 'Ambiguous dialog choices' },
+    thought: '[HELP] Ambiguous dialog choices',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const statusWithHelp = await pi.tool('get_cerebellum_status', {});
+  assert.equal(statusWithHelp.result.executor.help_request.message, 'Ambiguous dialog choices');
+
+  const cleared = await pi.tool('clear_goal', { scope: 'all', reason: 'test complete' });
+  assert.equal(cleared.result.state, 'stopped');
+  assert.ok(session.requests.some(({ op, motor_id }) => op === 'stop_motor' && motor_id === motorId));
+
+  // 8) watch_game lookahead_seconds triggers non-blocking companion lookahead wakeup
+  const wakePromise = new Promise((resolve) => {
+    const origRequest = service.kernel.planner.request.bind(service.kernel.planner);
+    t.mock.method(service.kernel.planner, 'request', async (op, args) => {
+      if (op === 'prompt' && String(args?.text ?? '').includes('lookahead')) resolve(args.text);
+      return origRequest(op, args);
+    });
+  });
+  const watch = await pi.tool('watch_game', { condition: 'state', seconds: 5, lookahead_seconds: 0.1 });
+  assert.equal(watch.result.turn_end_required, true);
+  pi.finish({ text: 'Yielding for lookahead' });
+  const wakePrompt = await wakePromise;
+  assert.match(wakePrompt, /lookahead/);
 });

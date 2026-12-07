@@ -223,6 +223,11 @@ impl Target {
             && !IsIconic(hwnd).as_bool() && self.identity_valid() && GetForegroundWindow() == hwnd }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_mock(&self) -> bool {
+        self.mock_geometry.is_some()
+    }
+
     pub fn integrity_ready(&self) -> bool {
         self.target_integrity.zip(self.self_integrity).is_some_and(|(target, own)| target <= own)
     }
