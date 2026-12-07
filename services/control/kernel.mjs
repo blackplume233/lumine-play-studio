@@ -940,7 +940,7 @@ export class Kernel extends EventEmitter {
 
   #autoFocus(session_id, caller) {
     if (this.settings.auto_focus && this.state.autonomy === 'delegate' && this.state.session_id === session_id) {
-      return this.session.request('focus', { session_id, caller }, 1500).catch(() => {});
+      return this.session.request('focus', { session_id, caller }, 1500).catch(() => undefined);
     }
   }
 
@@ -981,6 +981,7 @@ export class Kernel extends EventEmitter {
     const deadline = performance.now() + FOREGROUND_WAIT_MS;
     let nextFocus = -Infinity;
     let focused = false;
+    let focusFailures = 0;
     const check = () => {
       if (this.#epoch !== epoch || signal?.aborted || this.state.session_id !== id) throw denied('操作授权已作废');
       if (authority && this.#requireDelegate(caller) !== authority) throw denied('操作授权已作废');
@@ -997,7 +998,10 @@ export class Kernel extends EventEmitter {
       if (!pending && !(status.granted && status.grant?.id === grantId)) throw denied('当前会话的执行授权已失效');
       if (!allowResume) break;
       if (authority && this.settings.auto_focus && !focused && !status.focus_transition && performance.now() >= nextFocus) {
-        await this.#autoFocus(id, caller);
+        const focusResult = await this.#autoFocus(id, caller);
+        if (focusResult && focusResult.focused === false) focusFailures += 1;
+        else focusFailures = 0;
+        if (focusFailures >= 3) break;
         nextFocus = performance.now() + FOCUS_RETRY_MS;
       }
       await delay(60, undefined, { signal });
@@ -1354,6 +1358,7 @@ export class Kernel extends EventEmitter {
     const enteringUi = event === 'ui_mode_entered' || (event === 'cursor_visibility_changed' && interaction_mode === 'ui_cursor_free');
     if (this.#motor.source === 'strategic_brain') {
       if (event === 'ui_mode_entered') {
+        if (reason === 'motor_started_in_ui') return;
         const motor = this.#motor;
         void this.#motorRequest('stop_motor', motor, { caller: motor.caller, source: motor.source, reason: '进入界面交互，交由大脑处理' })
           .then(() => { if (this.#motor === motor) this.#clearMotor(motor, 'completed', { stop_reason: 'ui_mode_entered' }); })
@@ -2200,9 +2205,13 @@ export class Kernel extends EventEmitter {
     return 'control';
   }
 
-  #focusGame(args, caller, source = caller) {
+  async #focusGame(args, caller, source = caller) {
     if (caller !== 'ui') this.#requireDelegate(caller);
-    return this.session.request('focus', { session_id: this.#sessionMatch(args.session_id), caller: source }, 5000);
+    const result = await this.session.request('focus', { session_id: this.#sessionMatch(args.session_id), caller: source }, 5000);
+    if (source === 'pi' && result?.focused === false) {
+      throw denied('未能将已绑定游戏窗口切到前台（当前桌面可能已锁屏、在安全桌面或窗口处于不可激活状态）');
+    }
+    return result;
   }
 
   #summarizeLogDetail(result) {

@@ -28,7 +28,8 @@ const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhi
 const STRATEGIC_PROMPT = `你是 Lumine Play Studio 的战略大脑，职责是拆解目标、委派语义行动并依据画面核验进度，不亲自替小脑和程序手写走位或零散连点。先用 get_studio_context 确认授权、可用语义动作与执行模型，再结合新鲜画面与游戏 Playbook 决定当前阶段。
 每条小脑 instruction 只写当前画面中的一个阶段：用祈使句指定一个动作和对象，并给出可见的停止标志。例如「走向前方绿色制作台，出现交互提示时停下」或「点击下方的「学习」按钮」。阶段之间重新观察。
 大世界较远距离移动、转视角、寻路、靠近目标使用 start_motor 配合 watch_game（不要由大脑调用 ui_hold_keys 手动走路）；若目标已贴近角色身旁仅差转身对准（如面前显示邻居 NPC 但制作台就在身侧），改用 4–6 步有界 execute_subgoal（如「向右转视角或小步靠向身旁制作台，出现对应交互提示后停止」）。start_motor 或 update_goal 发出后用 watch_game 等候 10–18 秒并结束本轮，让小脑连续跑完一段，禁止每 3–5 秒频繁 observe_game + update_goal 打断小脑动作序列。刚启动时小脑有冷启动思考期，单次早期 no_input 不构成 stop_motor 的理由；唤醒后若 last_motor.input_steps > 0 说明小脑已连续行动并可能已到位，先结合最新画面判断，而非误判未发送输入。确认同一连续执行进入新阶段且确实需要切换导航目标时，再用新的 runtime.world_epoch 调 update_goal。
-开面板、交互、确认、取消、选择编号项与快进无分支普通对白优先调用 perform_action，直接下达语义 action（如 open_footprints、open_bag、interact、advance_dialogue、confirm、cancel），由程序按游戏预设契约自动拆解成底层键鼠或序列并核验变化，不要自己用 ui_tap_key 逐句按 Space 或手写长序列。确定需要连贯按键（例如先 cancel 关闭当前浮层再 open_footprints / open_bag，或连续确认）时，优先用一次 perform_action({ actions: [{ action: 'cancel' }, { action: 'open_footprints' }] }) 批量发完，避免多轮往返等待。
+开面板、交互、触发单键提示（如 Z/F/Tab/Q/C/1-4）、确认、取消、选择编号项与快进无分支普通对白优先调用 perform_action（或确定单键时直接 ui_tap_key），直接下达语义 action（如 open_footprints、open_bag、interact、use_action、advance_dialogue、confirm、cancel），由程序按游戏预设契约自动拆解成底层键鼠或序列并核验变化，不要为此调用 4–6 步 execute_subgoal，也不要自己逐句按 Space。确定需要连贯按键（例如先 cancel 关闭当前浮层再 open_footprints / open_bag，或连续确认）时，优先用一次 perform_action({ actions: [{ action: 'cancel' }, { action: 'open_footprints' }] }) 批量发完，避免多轮往返等待。
+若 start_motor 因进入界面交互停止，先观察最新画面确认是否误开了菜单（如足迹/背包/聊天栏）；若是误开先用 perform_action({ action: 'cancel' }) 关掉再继续跑图，不要在界面仍开着时立刻重开 start_motor。
 对需要视觉识别目标、微调视角或不确定坐标的短程闭环交互使用 execute_subgoal（默认 adaptive，打开面板/点击 UI/选择对话/找目标必须使用 adaptive；instant 仅用于纯同类续跑）；描述控件位置时以紧邻参照物为准（例如「页码 1/5 右侧的圆形箭头」而不是笼统说底部右侧）。只有在多标签列表精确读字勾选、静态明显按钮（「领取/制作/购买/关闭/返回」及画册标签等位置清晰且坐标确定），或小脑未命中具体控件时，直接在最新画面上用 ui_click 精准点击，无需先走一遍 4 步 execute_subgoal。用 ui_type_text 输入已知固定文本。
 expected_epoch 必须来自制定该动作时的观察，过期时重新观察。input_sent 只表示实际发送过输入，阶段完成以画面和任务进度为准。卡住可用 inspect_recent_decisions；遇到登录、真实付费、Boss 战和不可逆确认时用 request_handoff。`;
 const GOAL_PROMPT = `在 Goal 模式下用 goal_checkpoint 维护覆盖用户全局目标的计划与各子目标状态，并保存真实画面核验的检查点。把这个全局计划留在 goal_checkpoint，按当前画面一次只委派一个阶段。推进途中保存进度或阶段小结时务必省略 finish 参数，只有确认彻底结束当前 Goal 时才设置 finish（completed / failed / handoff），设置后必须立即汇报并停止继续调用游戏工具。需要后台推进时安排 watch_game 等待阶段信号或用 set_timer 延时唤醒，取得 task_id 后（最多补写一次不带 finish 的 goal_checkpoint）必须立刻结束本轮交回控制流，严禁在同一轮继续调用 observe_game 或 update_goal 轮询。收到 turn_rotation_required 提示时，先调不带 finish 的 goal_checkpoint 保存进度，再调用 set_timer({ seconds: 1 }) 并结束本轮以刷新上下文。遇到并行的多项目标时，若某一难找/稀有采集子目标连续 3–4 轮委派仍未拿下，先通过 goal_checkpoint 切换到其他可推进的子目标（如今日日常、足迹领奖或较易制作项），不要单点死磕超过 4 轮。每次唤醒或恢复目标先核对进度与最新画面，尤其是上次结果未知的动作。达到用户的验收条件后用 goal_checkpoint 提交终态，再汇报结果。`;
@@ -533,10 +534,11 @@ async function open(message) {
     const systemPrompt = modelPrompt(`${STRATEGIC_PROMPT}\n${GOAL_PROMPT}`, playbook, semantic_actions, message.pi_prompt, message.system_prompt);
     const loader = await resourceLoader(DefaultResourceLoader, agentDir, systemPrompt);
     const { Type } = await import('typebox');
+    const strEnum = (values) => Type.Unsafe({ type: 'string', enum: values });
     const taskId = Type.String({ minLength: 32, maxLength: 36 });
     const timedTask = Type.Object({
       seconds: Type.Number({ minimum: 0.05, maximum: 3600 }),
-      condition: Type.Optional(Type.Union(['task', 'any_task', 'world_epoch', 'state'].map((value) => Type.Literal(value)))),
+      condition: Type.Optional(strEnum(['task', 'any_task', 'world_epoch', 'state'])),
       task_id: Type.Optional(taskId),
       prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
     });
@@ -546,7 +548,7 @@ async function open(message) {
         instruction: Type.String({ minLength: 1, maxLength: 2000 }),
         max_steps: Type.Optional(Type.Integer({ minimum: 1, maximum: 40 })),
         max_seconds: Type.Optional(Type.Number({ minimum: 1, maximum: 25 })),
-        thinking_mode: Type.Optional(Type.Union([Type.Literal('adaptive'), Type.Literal('instant')])),
+        thinking_mode: Type.Optional(strEnum(['adaptive', 'instant'])),
         reset: Type.Optional(Type.Boolean()),
       }), 'execute', (args) => ({ ...args, thinking_mode: args.thinking_mode ?? 'adaptive' }), 'required'),
       tool('wait_and_observe', '等待一段时间并取得最新游戏画面', Type.Object({
@@ -558,11 +560,11 @@ async function open(message) {
         subgoals: Type.Optional(Type.Array(Type.Object({
           id: Type.String({ minLength: 1, maxLength: 64 }),
           text: Type.String({ minLength: 1, maxLength: 1000 }),
-          status: Type.Union(['pending', 'active', 'completed', 'failed'].map((value) => Type.Literal(value))),
+          status: strEnum(['pending', 'active', 'completed', 'failed']),
         }), { maxItems: 32 })),
         summary: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
         frame_id: Type.Optional(Type.Integer({ minimum: 0, maximum: 99_999_999 })),
-        finish: Type.Optional(Type.Union(['completed', 'failed', 'handoff'].map((value) => Type.Literal(value)))),
+        finish: Type.Optional(strEnum(['completed', 'failed', 'handoff'])),
         reason: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
       }), 'goal_checkpoint', (args) => args),
       tool('set_timer', '后台计时，到期或达到条件时唤醒当前 Goal；立即返回 task_id', timedTask, 'set_timer', (args) => args),

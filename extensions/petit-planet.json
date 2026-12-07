@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "extension_id": "petit-planet",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "target_id": "petit-planet",
   "label": "星布谷地",
   "profiles": [
@@ -24,6 +24,7 @@
           "黄色十字和黑环标记当前指针位置。相对移动 dx 向右为正、dy 向下为正。先移动，再从新帧重新对准，点一次后核对画面。",
           "普通对白按画面提示用 Space 或 Enter 推进一次。遇到只接受鼠标的对白或按键无效时，用 LB 点击可见对白框或继续箭头。看到分支、交易确认或对白结束后，等待下一条目标。",
           "大世界中连续输出所需方向键才会持续移动。保持目标或黄色任务标记在视野内；镜头贴墙时先后退并转向可见通路。接近对象后按画面提示使用 F。",
+          "在 3D 大世界按指令移动、靠近目标或绕路期间，禁止擅自按 L、E、M、F2、F3、Tab 或 Esc 打开任何菜单或地图；只通过移动和视角控制靠近目标，到达后保持空动作。",
           "络米足迹「每日」左侧类别是统计图例。待办卡片和领奖按钮以「常驻」或活动页上的可见内容为准。"
         ],
         "safety_rules": [
@@ -57,6 +58,7 @@
         "open_star_bay": { "description": "打开星湾", "key": "x", "intent": "open_star_bay" },
         "open_tool_wheel": { "description": "打开工具轮盘", "key": "tab", "intent": "open_tool_wheel" },
         "interact": { "description": "与当前可见的 NPC、制作台或交互点交互", "key": "f", "intent": "interact" },
+        "use_action": { "description": "触发右下角 Z 快捷功能（如烹饪或动作栏工具）", "key": "z", "intent": "use_action" },
         "advance_dialogue": { "description": "快进无分支普通对白（程序自动拆解为连续 Space+间隔等待并在状态变化时早停）", "kind": "dialogue", "key": "space", "repeat": 6, "interval_ms": 140, "stop_on_epoch_change": true, "intent": "advance_dialogue" },
         "confirm": { "description": "确认当前选项", "kind": "confirm", "intent": "confirm" },
         "cancel": { "description": "关闭当前面板或退出对话选项", "key": "esc", "intent": "close_panel" },

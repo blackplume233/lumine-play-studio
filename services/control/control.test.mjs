@@ -1766,3 +1766,33 @@ test('watch_game blocks same-turn polling and long turns emit turn_rotation_requ
   assert.equal(timer.result.turn_end_required, true);
   pi.finish({ text: 'Rotating turn cleanly' });
 });
+
+test('strategic_brain start_motor ignores motor_started_in_ui cursor residue while focus_game fails fast when OS focus fails', { timeout: 5000 }, async (t) => {
+  const { data, call, secret, service } = await setup(t);
+  const session = await fakeSession(t, { data, service });
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  await call('delegate_goal', { text: 'Move safely without 0ms UI abort' }, ui);
+  await pi.prompted;
+  const motor = await pi.tool('start_motor', { instruction: '走向前方空地', expected_epoch: 7 });
+  session.event('ui_mode_entered', { reason: 'motor_started_in_ui' });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(session.requests.some(({ op, motor_id }) => op === 'stop_motor' && motor_id === motor.result.motor_id), false);
+  assert.equal((await call('task_status', { task_id: motor.result.motor_id }, ui)).body.result.status, 'running');
+
+  session.loseFocus();
+  let focusCalls = 0;
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  session.focus = async () => { focusCalls += 1; return { focused: false, requested: true }; };
+  session.onStatus = () => { now += 1050; };
+  const failFocus = await pi.tool('focus_game', {});
+  assert.equal(failFocus.code, 'input_not_authorized');
+  assert.match(failFocus.error, /未能将已绑定游戏窗口切到前台/);
+  const fastAbort = await pi.tool('execute_subgoal', { instruction: 'Click after focus loss' });
+  assert.equal(fastAbort.code, 'input_not_authorized');
+  assert.equal(focusCalls, 4);
+  pi.finish({ text: 'Reported focus failure immediately' });
+});

@@ -102,10 +102,8 @@ const semanticTools = [
     target,
     delta: {
       type: 'integer',
-      anyOf: [
-        { type: 'integer', minimum: -2147483648, maximum: -1 },
-        { type: 'integer', minimum: 1, maximum: 2147483647 },
-      ],
+      minimum: -2147483648,
+      maximum: 2147483647,
       description: '非零滚轮增量，正数向上滚动，负数向下滚动',
     },
     intent,
@@ -224,6 +222,9 @@ export function validateGameTool(name, args) {
   if (name === 'ui_tap_key' && ((!validated.key && !validated.choice && !validated.intent)
     || (validated.key && validated.choice))) {
     throw new TypeError('ui_tap_key 需要 key、choice 或 intent，且 key 与 choice 不能同时使用');
+  }
+  if (name === 'ui_scroll' && validated.delta === 0) {
+    throw new TypeError('ui_scroll.delta 不能为 0');
   }
   if (name === 'ui_hold_keys') validateChord(validated.keys);
   if (name === 'ui_sequence') {
