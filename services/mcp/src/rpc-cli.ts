@@ -120,7 +120,7 @@ export function parseRpcInvocation(tokens: string[], spec?: RpcOperationSpec): R
       const parsed = readNextFlagValue(tokens, index, "file");
       let rawFile: string;
       try {
-        rawFile = readFileSync(parsed.value, "utf8");
+        rawFile = readFileSync(parsed.value, "utf8").replace(/^\uFEFF/, "");
       } catch (error) {
         throw new UsageError(`无法读取文件 ${parsed.value}：${error instanceof Error ? error.message : String(error)}`);
       }
