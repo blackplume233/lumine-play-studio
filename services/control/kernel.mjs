@@ -1347,13 +1347,23 @@ export class Kernel extends EventEmitter {
     if (!this.#motorCurrent(motor)) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
     if (fields.allow_ui !== undefined) motor.allowUi = fields.allow_ui;
     motor.htnManaged = true;
-    const expected_epoch = fields.expected_epoch ?? (await this.#gameContext(session, caller)).runtime.world_epoch;
-    const receipt = await this.#gameOperation('update_goal', {
-      session_id: session,
-      instruction: fields.instruction,
-      expected_epoch,
-      clear_queue: fields.clear_queue ?? true,
-    }, caller, signal, { ...options, source });
+    // reset_goal is an authoritative HTN override: always fetch the freshest live epoch so transient
+    // cursor/frame updates during Brain thinking never block interruption, retrying once on race.
+    let receipt;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const expected_epoch = (await this.#gameContext(session, caller)).runtime.world_epoch;
+      try {
+        receipt = await this.#gameOperation('update_goal', {
+          session_id: session,
+          instruction: fields.instruction,
+          expected_epoch,
+          clear_queue: fields.clear_queue ?? true,
+        }, caller, signal, { ...options, source });
+        break;
+      } catch (error) {
+        if (error?.code !== 'stale_world_epoch' || attempt === 1) throw error;
+      }
+    }
     return { ...receipt, queue: this.#motor ? this.#motor.queue.map((q) => ({ ...q })) : [] };
   }
 
@@ -1590,7 +1600,7 @@ export class Kernel extends EventEmitter {
       if (operation === 'start_motor') motor.submitted = true;
       const payload = { ...fields, ...trace, source, caller: source === 'user' ? caller : 'pi',
         ...(tacticalMotor && { motor_id: tacticalMotor.id }) };
-      delete payload.allow_ui;
+      if (operation !== 'start_motor') delete payload.allow_ui;
       delete payload.clear_queue;
       if (sequence) {
         sequence.submitted = true;
@@ -2271,7 +2281,7 @@ export class Kernel extends EventEmitter {
     if (this.#activeRun || this.#transition || this.#configuringPlanner || (this.#resumingGoal && !existing)) {
       throw new ControlError('busy', '请先取消当前 Pi 目标', 409);
     }
-    const goalText = existing?.text ?? text(args.text, 'text', 16_000);
+    const goalText = existing?.text ?? text(args.text ?? args.goal, 'text', 16_000);
     const runId = optional(args.run_id, 'run_id', 150) ?? randomUUID();
     const events = new AgentRun((event) => this.emit('event', event), optional(args.thread_id, 'thread_id', 150) ?? id, runId);
     const goal = existing

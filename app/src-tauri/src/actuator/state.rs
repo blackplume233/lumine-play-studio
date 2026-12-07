@@ -115,6 +115,7 @@ impl InputArbiter {
 #[derive(Default)]
 struct Motor {
     id: Option<String>,
+    allow_ui: bool,
     pauses: BTreeSet<&'static str>,
     stop_reason: Option<String>,
     signature: Option<[u8; 144]>,
@@ -540,9 +541,13 @@ impl State {
         };
         if next_mode != previous_mode {
             self.context.mode = next_mode;
-            self.world(if visible { "ui_mode_entered" } else { "world_epoch_changed" }, "interaction_mode_changed", frame_id);
+            if !visible { self.ui_cursor_exact = None; }
+            if !(self.motor.id.is_some() && self.motor.allow_ui) {
+                self.world(if visible { "ui_mode_entered" } else { "world_epoch_changed" }, "interaction_mode_changed", frame_id);
+            }
         }
-        if previous_mode != Mode::Unknown && previously_visible != visible {
+        if previous_mode != Mode::Unknown && previously_visible != visible
+            && !(self.motor.id.is_some() && self.motor.allow_ui) {
             self.world("cursor_visibility_changed", "cursor_visibility", frame_id);
         }
     }
@@ -821,17 +826,20 @@ impl State {
         }
         let motor = if op == "start_motor" {
             let goal = self.context.goal.next(record)?;
+            let allow_ui = flag(record, "allow_ui", false)?;
             let thinking = record.get("thinking_mode").map_or(Some("adaptive"), Value::as_str);
             if !matches!(thinking, Some("adaptive" | "instant")) { return Err(Fault::invalid("thinking_mode 无效")); }
             let motor_id = record["motor_id"].as_str().or(record["id"].as_str()).filter(|id| !id.is_empty())
                 .map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
             if self.execution.is_some() || !self.held.empty() { return Err(Fault::new("busy", "另一个执行请求仍在处理")); }
             self.arbiter.begin_motor(&motor_id)?;
-            self.motor = Motor { id: Some(motor_id.clone()), ..Motor::default() };
+            self.motor = Motor { id: Some(motor_id.clone()), allow_ui, ..Motor::default() };
             self.bridge = None;
             self.context.goal = goal;
             self.motor_event(&motor_id);
-            if matches!(self.context.mode, Mode::UiCursorFree | Mode::TextInput) { self.world("ui_mode_entered", "motor_started_in_ui", None); }
+            if !allow_ui && matches!(self.context.mode, Mode::UiCursorFree | Mode::TextInput) {
+                self.world("ui_mode_entered", "motor_started_in_ui", None);
+            }
             motor_id
         } else {
             self.motor_reference(record)?;
@@ -1044,7 +1052,7 @@ impl State {
         let visible_ui = self.context.visible && self.context.mode == Mode::UiCursorFree;
         if continuous && current && record.get("idle").is_some() && self.motor.step(idle, visible_ui) {
             let frame_id = record["frame_id"].as_u64();
-            if visible_ui {
+            if visible_ui && !self.motor.allow_ui {
                 self.context.mode = Mode::ModalDialogue;
                 self.world("ui_mode_entered", "visible_cursor_and_no_input", frame_id);
             } else {
