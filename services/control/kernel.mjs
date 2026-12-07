@@ -1281,7 +1281,7 @@ export class Kernel extends EventEmitter {
   async #addGoal(args, caller, signal, options = {}) {
     const fields = validateGameOperation('add_goal', args);
     const session = this.#sessionMatch(fields.session_id);
-    const source = options.source ?? caller;
+    const source = options.source ?? 'strategic_brain';
     if (!this.#motor) {
       const started = await this.#gameOperation('start_motor', {
         session_id: session,
@@ -1331,7 +1331,7 @@ export class Kernel extends EventEmitter {
   async #resetGoal(args, caller, signal, options = {}) {
     const fields = validateGameOperation('reset_goal', args);
     const session = this.#sessionMatch(fields.session_id);
-    const source = options.source ?? caller;
+    const source = options.source ?? 'strategic_brain';
     if (!this.#motor) {
       const started = await this.#gameOperation('start_motor', {
         session_id: session,
