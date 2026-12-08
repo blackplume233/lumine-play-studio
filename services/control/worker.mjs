@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
@@ -7,12 +7,19 @@ import { EventEmitter, once } from 'node:events';
 
 export function nativeBinary(root, name, override) {
   const executable = `${name}.exe`;
-  return process.env[override] || [
-    join(root, 'runtime', executable),
-    join(root, executable),
-    join(root, 'app', 'src-tauri', 'target', 'release', executable),
-    join(root, 'app', 'src-tauri', 'target', 'debug', executable),
-  ].find(existsSync) || executable;
+  if (process.env[override]) return process.env[override];
+  const packaged = [join(root, 'runtime', executable), join(root, executable)].find(existsSync);
+  if (packaged) return packaged;
+
+  // The documented development build produces debug binaries. An older release
+  // build must not shadow a newly built native executable in the same checkout.
+  const target = join(root, 'app', 'src-tauri', 'target');
+  const debug = join(target, 'debug', executable);
+  const release = join(target, 'release', executable);
+  const debugStat = statSync(debug, { throwIfNoEntry: false });
+  const releaseStat = statSync(release, { throwIfNoEntry: false });
+  if (debugStat?.isFile() && (!releaseStat?.isFile() || debugStat.mtimeMs > releaseStat.mtimeMs)) return debug;
+  return releaseStat?.isFile() ? release : executable;
 }
 
 export class Worker extends EventEmitter {

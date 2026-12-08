@@ -14,12 +14,14 @@ Control 管理会话和原生进程生命周期。`lumine-obs` 只负责捕获�
 - `GET http://127.0.0.1:<port>/stream?token=…` 返回 `multipart/x-mixed-replace` JPEG。工作台直接消费稳定的流地址。
 - `GET /latest.jpg?token=…` 返回当前 JPEG。`evidence=1` 选择已有有效落盘引用的内存 JPEG。`X-Lumine-Frame` 含 `frame_id`、`elapsed`、`width`、`height`、`client_bbox`、`captured_at`，取证帧附带 `file`。
 - `GET /latest.jpg?token=…&evidence=1&cursor=1` 在同一取证帧的临时 BGRA 副本上绘制鼠标标记。使用该帧的物理 `client_bbox` 将当前桌面指针投影到帧坐标，指针位于客户区时在 `X-Lumine-Frame` 附 `cursor_frame:[x,y]`。流、取证归档和录像使用干净图像。
+- 加上 `grid=1` 会在临时快照上绘制 0.1 归一化网格。遇到点按偏移时，用同一 `frame_id` 对比普通和标注 JPEG，并检查光标在客户区内时是否返回 `cursor_frame`。归档中的普通 JPEG 不反映模型实际收到的标注。
 - `GET /status?token=…` 返回 `session_id`、`target`、`target_fps`、`capture_backend`、`fps`、`preview_fps`、`unique_frames`、`frame_hash_changed`、`frozen_ms`、`frame_age_ms`、完整性级别、归档计数或错误及最近取证帧元数据。显示器目标返回设备、物理边界、有效采集区域信息，目标进程完整性级别为空。
 - `POST /rpc` 的 `{ "operation": "diag_snapshot", "args": {} }`、MCP `diag_snapshot` 和 `lumine-cli diag --lock <runtime.json> --json` 共用只读契约。返回 `target`、`integrity`、`obs`、`planner`、`motor`、`input_lease`、`world_epoch`、`session_error` 与 `logs`。
 - Control `observe_game({ session_id? })` 返回带预览 JPEG、`file`、`frame_id`、`captured_at` 与 `frame_age_ms` 的同会话取证帧。`frame_age_ms` 为响应时距 `captured_at` 的毫秒数。
 
 ## 3. 契约
 
+- 原生执行端和 OBS 优先使用 `LUMINE_WIN_BIN`、`LUMINE_OBS_BIN` 指定的可执行文件，其次使用打包目录里的程序。在开发目录中，按各程序的构建产物修改时间选择 `target/debug` 或 `target/release`，同时间优先选 `release`。重新启动 Control 后加载更新的选择逻辑。
 - OBS 绑定回环。每次进程启动使用独立的只读令牌。诊断快照中的 `obs.stream_url` 包含该令牌。Control 事件、日志和规划上下文只传各自所需的状态字段。采集图像保存在 OBS 进程内，Control 轮询元数据，React 从 MJPEG 解码显示。
 - OBS 使用物理客户区，以 HWND、PID、进程启动时间锁定目标。通过 `TokenIntegrityLevel` 的 RID 比较 OBS 和目标进程。目标 RID 更高时优先使用 DXGI Desktop Duplication，必要时使用 BitBlt。桌面捕获要求游戏在前台、客户区可见且落在同一显示器。返回 `target_integrity`、`self_integrity`、`uipi_elevated` 和实际采集后端。
 - 同等完整性级别下，优先使用 WGC 目标窗口捕获。WGC 成功但暂未返回对象时，`windows` 可能以 `Err(Error::empty())` 表示空队列，其 `HRESULT` 为 `S_OK`。保留已读取的帧和采集会话，实际采集故障仍进入回退策略。
