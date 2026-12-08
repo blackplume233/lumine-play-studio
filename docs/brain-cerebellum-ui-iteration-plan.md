@@ -1,5 +1,7 @@
 # 大脑—小脑双环并行与离散 UI 执行迭代方案
 
+> 本文保留早期问题分析和迭代方案，部分 Python Session、同步委派及重置策略描述已被后续实现演进。当前接口与主分支/工作区差异见 [SubBrain 契约](../.memerig/spec/control/subbrain.md)，实际提交、实机结果和未完成项见[小脑迭代总档](subbrain-iterations.md)。方案条目不代表当前已实现或已验收能力。
+
 ## 1. 背景与核心问题
 
 基于《星布谷地》（`PetitPlanet.exe`）实机离散点击/输入实验以及当前 `lumine-play-studio` 运行链路核查，目前系统存在两类结构性瓶颈：

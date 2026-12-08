@@ -6,6 +6,8 @@
 
 模块边界、外部 Agent 的目标委托与 SubBrain 直控、游戏适配及验收顺序见 [技术架构规划](architecture.md)。
 
+本文保留各阶段的原始实施顺序与历史验收状态。后续小脑队列、客户端协议、CLI 和实机调优的实现及未完成项以[小脑迭代总档](subbrain-iterations.md)和[SubBrain 契约](../.memerig/spec/control/subbrain.md)为准；旧阶段的重置策略或“待补齐”条目不能直接当作当前已验证契约。
+
 ## 发散候选
 
 | 方案 | 收益 | 对完成目标的限制 |

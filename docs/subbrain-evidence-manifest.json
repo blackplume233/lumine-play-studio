@@ -1,0 +1,327 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-12-08T16:14:51.547089+00:00",
+  "baseline_commit": "e0c8657690",
+  "scope": "小脑迭代与官方客户端对照；原始内容仅留本地",
+  "hash_scope": "按归档时文件字节计算；哈希确认来源，不验证能力结论；会话仍可能追加",
+  "additional_sources": [
+    {
+      "path": ".artifact/brain-resume-tests.log",
+      "bytes": 33749,
+      "sha256": "ef9962481e56ddb6cee40d9cc07bf6f68e28361ad5e2d2bc4eee1269a8b4cd66"
+    },
+    {
+      "path": ".artifact/parity-admin-data/sessions/901b59b87cdf4bdaaf0ffdf86f5cdbf2/decisions.jsonl",
+      "bytes": 839034,
+      "sha256": "dfeabcd3123c4882912f79fd88b20b2e6120b41bd34947710bfe39bdaed1df3c"
+    },
+    {
+      "path": ".artifact/lumine-context-qa/sessions/191dcce3845d4bc892346694d563d939/decisions.jsonl",
+      "bytes": 831274,
+      "sha256": "93078077f1b2859e2646e20a7783c984ef7e6575e14a51823d3db4e86a9d4a1b"
+    },
+    {
+      "path": ".artifact/goal/2026-12-08-subbrain-client-parity/evidence/studio/logs/studio.log",
+      "bytes": 12484,
+      "sha256": "fa3eb59f7fa376726c657a0fae16d881eaa893dd72e1f5c4085416badd66684e"
+    },
+    {
+      "path": ".artifact/parity-retrieval/memory/petit-planet/entries/e770c536ccaf35d8.md",
+      "bytes": 74,
+      "sha256": "65b6c5de1cbddf4c47016964fc00663a794f5fb704a7433d0d3fd69e2da37213"
+    }
+  ],
+  "sources": [
+    {
+      "path": ".artifact/goal/2026-12-06-petit-planet-dailies/goal.md",
+      "bytes": 1832,
+      "sha256": "88eafbc777fc1d792b0f2aaefbe480c3be194cf4690f06ecbbd14d875cff73cd"
+    },
+    {
+      "path": ".artifact/goal/2026-12-06-petit-planet-dailies/loops/loop-001.md",
+      "bytes": 3688,
+      "sha256": "275902a58a12ebe213a2b5ef650a2ff6ed65dc224ef636b779af8c263a148770"
+    },
+    {
+      "path": ".artifact/goal/2026-12-06-petit-planet-dailies/loops/loop-002.md",
+      "bytes": 3837,
+      "sha256": "84a5589dd12213c179fca9e8353e401db43f30a17ec9a0eca922994be5e2d2c8"
+    },
+    {
+      "path": ".artifact/goal/2026-12-06-petit-planet-dailies/loops/loop-003.md",
+      "bytes": 5767,
+      "sha256": "a66ca7a9e8b7bfe28e64e03636ceb87670c561613b4995468c655372dc77d032"
+    },
+    {
+      "path": ".artifact/goal/2026-12-06-petit-planet-dailies/loops/loop-004.md",
+      "bytes": 12210,
+      "sha256": "d7e7953b6c7e9a4ab93df904b28252527ad77420de7901397fee04b5dceeecad"
+    },
+    {
+      "path": ".artifact/goal/2026-12-06-petit-planet-dailies/plan.md",
+      "bytes": 2470,
+      "sha256": "2298fd0186d74e73d8e74710fbd8f7dc103e99778d5622019ba5ea39e2ae061b"
+    },
+    {
+      "path": ".artifact/goal/2026-12-06-petit-planet-dailies/references.md",
+      "bytes": 1250,
+      "sha256": "d857ab52dafecf67f4cccc9c3b701523844e5f2ec5e22780e822f35c8a7fd13d"
+    },
+    {
+      "path": ".artifact/goal/2026-12-08-subbrain-client-parity/goal.md",
+      "bytes": 2553,
+      "sha256": "a1b0c35e795e946293a451c5e9dd2c5d00029e9ac6f17f95a562749cd65c77fd"
+    },
+    {
+      "path": ".artifact/goal/2026-12-08-subbrain-client-parity/loops/loop-001.md",
+      "bytes": 1251,
+      "sha256": "7a949faee319f15ab04a8c5dcd522dfd5a83d62b5109dcbb8340ed371a4eeaaa"
+    },
+    {
+      "path": ".artifact/goal/2026-12-08-subbrain-client-parity/loops/loop-002.md",
+      "bytes": 1287,
+      "sha256": "4130807411b5e10aa74074a9c4491f8681e562b2658b5e5e5c1ebc740511bfb8"
+    },
+    {
+      "path": ".artifact/goal/2026-12-08-subbrain-client-parity/loops/loop-003.md",
+      "bytes": 1310,
+      "sha256": "de067161767bacd68d46c58c14372df5619798f54b64b84517d59e4bf0957cc8"
+    },
+    {
+      "path": ".artifact/goal/2026-12-08-subbrain-client-parity/plan.md",
+      "bytes": 2572,
+      "sha256": "7298b592c8ea33056fa31175daa4911485e1ff5fa9d550e95a3470ddab1d9c90"
+    },
+    {
+      "path": ".artifact/goal/2026-12-08-subbrain-client-parity/references.md",
+      "bytes": 261,
+      "sha256": "b4ecba794cbcabca1f305d66de097192285d395cb037eb547ef86bcf2348a613"
+    },
+    {
+      "path": ".artifact/lumine-official-agentic-bag-key.log",
+      "bytes": 29448,
+      "sha256": "8aec3cb590d6351a251c8b1d5420e75a96c5b308811d3f17fa95f3cce8c0e57b"
+    },
+    {
+      "path": ".artifact/lumine-official-agentic-bag.log",
+      "bytes": 47537,
+      "sha256": "3ef05ed44ae33e10e7e3e348b99021376d1dacda7150c86acfdc5171cf523004"
+    },
+    {
+      "path": ".artifact/lumine-official-butterfly-context.log",
+      "bytes": 121890,
+      "sha256": "cfb71c4e385ce1c6a791fb17b2f754714f46998e9bbc4f0c10af194dea3d58a1"
+    },
+    {
+      "path": ".artifact/lumine-official-butterfly.log",
+      "bytes": 106925,
+      "sha256": "60ba87303a97c31a7e951b5eb501b9cab99b47987394366aa00a03249da0f7ef"
+    },
+    {
+      "path": ".artifact/lumine-official-obs-baseline.log",
+      "bytes": 51989,
+      "sha256": "cd0e169fd188e143dd06dd506fc0cf0af2b9a476a821619fa219563731f48bf7"
+    },
+    {
+      "path": ".artifact/lumine-official-obs-dismiss.log",
+      "bytes": 32324,
+      "sha256": "0f9d637bbd29777cb8bb2ca0dd940bdf390f88226d9a7bcf239382901a6465a8"
+    },
+    {
+      "path": ".artifact/parity-sash-check.log",
+      "bytes": 25734,
+      "sha256": "a43c4c3f9fc776c75e21082ea088653514e278dec01f20709529999702c7388a"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/call-tree.md",
+      "bytes": 1863,
+      "sha256": "e3956591af2c44e94fc12f02fe73531c8f297cfe68960cd68666d82bb69214de"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/context.md",
+      "bytes": 20,
+      "sha256": "e2b182c978f9fef65eda162e91e5d767e4fe26b2bb57cb7799a4560698bbc6f7"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/contexts/M1-OrchestratedAcceptance.md",
+      "bytes": 2075,
+      "sha256": "f38f62417c3208d090df6319c4632bd7b5d7484fed86243c299e452faeb7de67"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/contexts/M2-M3-DailyController.md",
+      "bytes": 2063,
+      "sha256": "0e8516d8bc36ab93c7323469b22802141aeb17f24a2e4b5fb2b0a8f1ea6c4538"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/design.md",
+      "bytes": 959,
+      "sha256": "a6c734855b50859205ee2f3b4ea8b70bd18be046f75f25a1d337c804d408647c"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/goal.md",
+      "bytes": 284,
+      "sha256": "4980fdc9184b5e8a11cd419a6ea5a0ce05efa0b41cbb49382a18197e78d91776"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/lessons.md",
+      "bytes": 13,
+      "sha256": "7b8aa23fbcba990a4db970517e0898a2a94eba8f92235c15e0a1fb90e9a5ed19"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/reports/M1-OrchestratedAcceptance.md",
+      "bytes": 709,
+      "sha256": "18df8515fece9677ad95c89a9c533adaaa9c7196b711848a30def0568a253523"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/reports/M2-M3-DailyController.md",
+      "bytes": 700,
+      "sha256": "99f3d8488ad8992bf062f980de46b638b8ff8a20751a8e00fb8200d5a6416f5a"
+    },
+    {
+      "path": ".hgoal/20261206-1722-studio-pi-sash/todo.md",
+      "bytes": 362,
+      "sha256": "90253b6a5f00f3889abefdb13430890d71c94a228487a173f160bc0380827d2f"
+    },
+    {
+      "path": ".memerig/tasks/12-06-ai-friendly-control-actuator/research/control-and-lumine2-sdk-audit.md",
+      "bytes": 5191,
+      "sha256": "a1e654e2380e334f5f9cb576874bad985d882d714db3eeef2b978297be9168fd"
+    }
+  ],
+  "configuration_snapshots": [
+    {
+      "path": "extensions/petit-planet.json",
+      "bytes": 10755,
+      "sha256": "cc22358ad577c18300d7e8895948454ed9fc50e0ea195750d608c5494419c763"
+    },
+    {
+      "path": "services/control/lumine-prompt.mjs",
+      "bytes": 5224,
+      "sha256": "c34647caee6bb85ec3f756ed600657cc26f30890e13ac3b8bbbc39e378955082"
+    },
+    {
+      "path": "services/control/prompts/reasoning.txt",
+      "bytes": 716,
+      "sha256": "5d354bbbb8f7646a0337e81a61c609d42979d62edff4a150d2d9a2148d8358de"
+    },
+    {
+      "path": "services/control/prompts/reasoning.en.txt",
+      "bytes": 856,
+      "sha256": "1453b3e8d3f3c8e5c5fc10be587d3efbb5f2d0d9666b338c18757b7f4fd0cdbd"
+    }
+  ],
+  "temporary_evidence": [
+    {
+      "path": "%TEMP%/lumine-current-goal-qamdm_fd",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-dailies-live-0fdocoqz",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-dailies-resume-xtt440f6",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-external-chat-zgs6t8uv",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-footprints-fixed-t8ys2uj9",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-footprints-fkzn84hw",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-live-qa-5lh030zb",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-native-daily-advak2au",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-native-daily-plaza-glogtnlu",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-native-daily-sash-48byt84b",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-paced-acceptance-s_rxx3zg",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-real-studio-drys4cwf",
+      "directory_exists": false,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    },
+    {
+      "path": "%TEMP%/lumine-timed-dailies-qa",
+      "directory_exists": true,
+      "cited_evidence_available": false,
+      "note": "所引用实机日志、报告及截图未保留；timed-dailies目录残留浏览器缓存不算证据"
+    }
+  ],
+  "conversation_sources": [
+    {
+      "session_id": "01a25628-2d45-7188-bcea-3f2fa0a099bf",
+      "level": "历史助手报告，经完整会话提取，本轮未复测游戏"
+    },
+    {
+      "session_id": "01a25146-7921-7367-a21a-fcebb7d20354",
+      "level": "历史助手报告，经完整会话提取，本轮未复测游戏"
+    },
+    {
+      "session_id": "01a24c2d-282d-7772-8323-af8ccc30dec3",
+      "level": "历史助手报告，经完整会话提取，本轮未复测游戏"
+    }
+  ],
+  "video_inventory": [
+    {
+      "root": ".artifact",
+      "video_files": 2274,
+      "video_bytes": 6053192166
+    },
+    {
+      "root": "%USERPROFILE%/.lumine-play-studio",
+      "video_files": 2785,
+      "video_bytes": 3712261122
+    }
+  ],
+  "recording_snapshot_note": "瞬时只读盘点；活动会话可能增长；不含JPEG和日志",
+  "process_snapshot": {
+    "obs_processes": 3,
+    "parent_control_processes_alive": true,
+    "started_by_archive_task": 0,
+    "videos_copied": 0,
+    "videos_deleted": 0
+  }
+}

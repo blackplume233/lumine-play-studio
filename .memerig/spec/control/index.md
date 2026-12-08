@@ -8,6 +8,7 @@
 
 1. 阅读 [.memerig/rules/index.md](../../rules/index.md) 及适用的规则正文（`core.md` 始终适用）。
 2. 阅读 [game-process-control.md](./game-process-control.md) 确认双层授权、焦点熔断、代次隔离、定时按键与 Runner 的 Action 时间窗口。
+   小脑队列、SASH 与模型上下文相关修改同时阅读 [subbrain.md](subbrain.md)，先区分主分支契约和未提交候选实现。
 3. 若改动涉及架构拆分、TS SDK 内化或新增操作，同步参阅 [guides/ai-friendly-architecture.md](../guides/ai-friendly-architecture.md) 与 [attractor.md](../attractor.md)。
 4. 禁止在只读/建议路径、无有效授权或失焦状态下发出任何键鼠输入。
 
@@ -17,6 +18,7 @@
 | --- | --- |
 | [game-process-control.md](./game-process-control.md) | 游戏进程绑定、20ms 安全看门狗、授权状态机、定时按键、Runner Action 时间窗口与 Lumine2 协议边界 |
 | [native-obs.md](native-obs.md) | 原生采集、MJPEG 与取证归档、UIPI 检测、CLI/MCP 诊断快照 |
+| [subbrain.md](subbrain.md) | HTN 队列、DAG/前置条件、完成/失败/求助信号、SASH 上下文及验证边界 |
 | [windows-runtime.md](../windows-runtime.md) | WSL2 运行时、Windows 打包、JSONL 协议与录像对时契约 |
 
 ## Quality Check

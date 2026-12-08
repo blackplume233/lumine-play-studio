@@ -2,7 +2,7 @@
 // https://github.com/LumineResearch/Lumine2/tree/149cc3e/client/prompts
 import { readFileSync } from 'node:fs';
 
-const template = (file) => readFileSync(new URL(file, import.meta.url), 'utf8').trim();
+const template = (file) => readFileSync(new URL(file, import.meta.url), 'utf8').replaceAll('\r\n', '\n').trim();
 const languages = {
   zh: {
     base: template('./default_prompt.txt'), adaptive: template('./prompts/reasoning.txt'), instant: template('./prompts/instant.txt'),

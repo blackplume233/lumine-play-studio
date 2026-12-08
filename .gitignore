@@ -48,3 +48,10 @@ desktop.ini
 /evidence/**
 !/evidence/**/
 !/evidence/**/report.md
+
+# Local experiment state and raw captures; durable summaries live under docs/
+/.artifact/
+/.hgoal/
+/docs/evidence/**
+!/docs/evidence/**/
+!/docs/evidence/**/report.md

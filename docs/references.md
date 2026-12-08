@@ -21,3 +21,4 @@
 
 - Steam 版《Samsara Room》完成中文 Pi 观察、Lumine 点击及新画面复核，试验开始前由玩家定位指针。 [实机任务报告](evidence/04-agent/report.md)
 - 已构建安装程序，并在同一 Windows 用户的新目录安装、打开并播放真实录像。WeGame 前台可见但当前控制进程无法注入点击。《蓝色星原：旅谣》需要先进入可操作场景，才能从游戏库附加并继续联合验收。 [本地交付报告](evidence/06-release/report.md)
+- 小脑的常驻目标队列、动作节拍、游戏调优与提交状态见[迭代总档](subbrain-iterations.md)。官方客户端与 Studio 的背包、足迹、捕蝶、点击和 RAG 结果见[对照报告](evidence/subbrain-client-parity/report.md)，原始证据定位和哈希见[证据清单](subbrain-evidence-manifest.json)。这些记录区分历史实测、会话报告与未验证能力，不能作为整机日常验收通过的替代。

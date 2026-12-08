@@ -52,7 +52,7 @@ flowchart TD
 
 ## 现状审视
 
-以下为对源码入口的静态审视。目标能力与当前工具覆盖分开记录。
+下表保留早期源码审视与演进方向，不是当前能力清单。后续已增加薄 CLI/RPC 目录、常驻 HTN、DAG 和并行分析；当前接口及主分支/工作区差异见 [SubBrain 契约](../.memerig/spec/control/subbrain.md)，提交与实机结果见[小脑迭代总档](subbrain-iterations.md)。
 
 | 边界 | 当前实现 | 目标差距与收敛方向 |
 | --- | --- | --- |

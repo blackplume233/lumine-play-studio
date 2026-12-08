@@ -15,6 +15,8 @@ check each task, so what is written here is what gets followed.
 - [控制内核与游戏进程控制规范](control/index.md) 记录当前控制中枢与 Windows 执行端的双层安全边界、接口契约与测试入口。
 - [AI 友好模块化架构检查清单](guides/ai-friendly-architecture.md) 提供跨层边界与可扩展性自检要点。
 - [Repository attractor](attractor.md) 记录已确认的长期演进方向，包括大小脑协作、大脑上下文管理、按游戏装配能力、小脑自主执行，以及模块化重构、游戏执行端纯化和 Lumine2 SDK TypeScript 内化。
+- [SubBrain 执行契约](control/subbrain.md) 记录常驻 HTN 队列、DAG、模型信号、目标代次与 SASH 上下文，并区分已提交实现与工作区候选改动。
+- [小脑迭代与证据总档](../../docs/subbrain-iterations.md) 汇总实机迭代、官方客户端对照、调优经验、验证缺口与原始证据清单。后续小脑工作从此入口恢复，录像预算与清理遵循 [OBS 规范](control/native-obs.md#8-实机取证的录像预算与清理)。
 
 ## Studio E2E 验收
 

@@ -44,14 +44,14 @@
   - `delegate` 首次等待前台时为 `pending`，失焦释放输入并进入 `suspended`。目标再次满足前台、身份和完整性校验时，原生端自动激活同一授权。旧动作租约失效，后续动作重新核对 `world_epoch`。退出委托挡位、主动停止或结束会话、`Ctrl+F12`、切换或关闭目标都会收回授权。`/events` 连接关闭只清理订阅。单次操作等待前台超时只结束该请求。
   - `auto_focus` 默认开启，存入 `control-settings.json` 并广播至 `state.auto_focus`。授予委托后主动请求聚焦，动作开始前有界重试。关闭开关时等待目标回到前台，显式 `focus_game` 仍可使用。CLI/MCP 显式聚焦需要当前会话委托和 `allow_external`。Windows 未授予前台时不发键鼠，也不收回授权。
 - 原生聚焦在独立线程尝试激活目标。回退路径临时关联当前线程、前台窗口和目标窗口的输入队列，短轮询确认焦点，退出时解除关联。聚焦操作只调用窗口 API，物理键鼠仍走授权和前台校验。
-- **Runner 构造与节拍**。`lumine_sash` 的稳定系统提示由扩展预设、运行模式、当前指令和历史轮数编译。每轮用户内容只有 JPEG。Adaptive Thinking 提交 `include_reasoning_context:true`，Instant 提交 `action_only:true`，从 Adaptive Thinking 切入 Instant 先显式重置。Pi 的 `execute_subgoal` 默认使用 Adaptive Thinking。通用 `openai_compat` 保留图文消息和逐轮动作窗口说明。每批固定 6 片，首个有界批次及诊断使用 200 ms，其余批次按观测和推理耗时平滑值选取 200–360 ms。`action_window_ms`、`action_slice_ms` 和原生回执分别记录选定窗口、片长和实际输入时间。有界执行在第 12 个连续空步骤返回 `no_input`，出现非空思考或有效动作后阈值为 4。原生 Motor 在首次输入前也采用 12 步阈值，首次输入后采用 4 步。可见的 `UiCursorFree` 仍在两个空步骤后触发 `ui_mode_entered`。
+- **Runner 构造与节拍**：已提交基线 `e0c8657` 的系统提示包含当前目标，目标/模式变化可触发 SASH 重置；连续执行与后续批次按观测/推理耗时使用 200–360 ms 窗口。工作区候选改为同一游戏绑定复用系统提示、真实目标随 JPEG 提交、SASH 固定 200 ms/6 片且不主动调用 `/reset`；该候选尚未随归档提交，不能据此断言旧进程已保留全部帧。Adaptive Thinking 使用 `include_reasoning_context:true`，Instant 使用 `action_only:true`。服务端裁剪与容量独立于客户端重置策略。`openai_compat` 保留 200–360 ms 窗口和空步骤停止条件。详细版本、HTN 停滞处理和回归断言见 [SubBrain 契约](subbrain.md)。
 - **扩展提示**：预设可选 `lumine_profile`，`language` 为 `zh` 或 `en`，`game_name` 为显示名，`control_groups` 为 `{label,controls:string[]}` 数组，`gameplay_tips` 和 `safety_rules` 为文本数组。旧扩展继续提供 `lumine_prompt` 与 `controls`。编译器把快捷键和交互约定与运行模式拼接成系统提示。
 - 连续和有界执行都可在上一批首片成功后，基于更新取证帧发出一次下一批推理。同一运行的模型请求串行。取用结果前，连续执行核对新的 `begin_execution` 回执，有界执行核对上一批的 `end_execution` 回执。两条路径都校验运行代次、输入租约、世界与目标代次，以及当前指令。仅连续执行可请求续持，`movement_bridged` 来自实际原生回执。
 - 原生端只暂留已持有的 WASD 或方向键，立即释放其余键鼠。续持截止时间为 66 ms，由原生看门狗检查，下一批 `begin_execution` 和 `apply_slice` 也会检查截止时间。失焦、急停、撤销、语义抢占、暂停或代次变化释放暂留键。下一批仍需重新通过全部输入检查。
 - **定时按键**：`keys` 为 1–4 个互异的游戏键名，修饰键按调用顺序先按，`duration_ms` 范围为 1–3000。`expected_epoch` 必须来自本次观察。原生占用 `semantic_ui` 租约期间拒绝 Motor 写入，并按单调时钟释放。前台、热键、授权、租约和世界代次均参与熔断。`input_sent` 表明是否实际发过键，`released` 表明是否成功松键。完整执行返回 `held_ms`；动作之后再获取画面并报告 `after_frame_id` 或取证错误。
 - **热键双保险**：Tauri `hotkey.rs` 注册 `Ctrl+F12` 并向 Control 请求停止。`lumine-win` 独立维护约 20 ms 的物理热键与焦点看门狗。
 - **三层输入边界**：`HardwareInputDriver` 负责原语与释放，`InputArbiter` 管理 `motor` / `semantic_ui` 租约，`SemanticActionExecutor` 负责复合事务及 OBS 图像核验。`GameContext` 提供静态配置、客户区、交互模式及代次。网络、剪贴板及审计磁盘 I/O 在输入安全锁之外执行。
-- **两个代次**：`runtime.world_epoch` 随交互模式、客户区、窗口、失焦、卡滞或已核验的语义结果更新。`goal_register.goal_epoch` 随指令热更新递增。推理在途遇到新世界版本、新目标或租约变化时丢弃旧切片。相同运行模式、指令及历史轮数复用系统提示。
+- **两个代次**：`runtime.world_epoch` 随交互模式、客户区、窗口、失焦、卡滞或已核验的语义结果更新。`goal_register.goal_epoch` 随指令热更新递增。推理在途遇到新世界版本、新目标或租约变化时丢弃旧切片。系统提示的缓存与目标注入位置须按 [SubBrain 版本边界](subbrain.md#版本与证据边界)核对；它们与原生目标代次不是同一机制。
 - **两条规划通道**：战略 Pi 后台运行，Control 保存最新帧与状态摘要。战术通道从本地事件触发，独立暂停同一 `motor_id`，从最新画面提出一次语义动作、交接或 `continue_motor({})`。`continue_motor` 只在 Planner 与 Control 的战术响应中有效，参数必须为空，时间轴记录 `input_sent: false`。Control 丢弃已被更新事件取代的提议。恢复前校验当前会话、Motor 和授权，只解除战术暂停，手动暂停仍生效。
 - 原生执行端在动作组中途返回 `motor_paused` 时，连续执行丢弃该组尚未发送的切片。恢复后先读取新帧，再计算下一组。审计保留暂停前已发送的切片，焦点丢失和权限撤销仍终止执行。
 
@@ -91,10 +91,10 @@
 
 - `node --test services/control/control.test.mjs` 验证未授权零输入、失焦恢复同一授权、订阅断开与前台等待超时后授权保留、主动接管后不可恢复，以及调用方审计和脱敏。原生单测用单调时间跨越旧授权期限验证 `pending`、`active`、`suspended`。
 - `cargo test --manifest-path app/src-tauri/Cargo.toml` 验证原生授权、租约、文本和几何等边界。`node --test services/control/sash.test.mjs` 运行生产 SASH 路径的有界推理和迟到片段用例。保留的 Python 会话测试作为旧版规则回归基线。
-- 子目标测试覆盖同指令复用提示、热更新刷新提示、冷启动空步上限、仅思考步骤重置空步计数、旧批次丢弃与独立战术暂停。Control 与原生测试验证 Pi 停止后保留原授权并可继续执行。回放契约通过 `get_decision_evidence` 读取独立 `motor_slice` 决策。
+- 子目标测试覆盖提示词与目标注入、模式切换、空步/停滞行为、旧批次丢弃与独立战术暂停。断言需对应所测基线或工作区候选契约，不能同时要求目标进入稳定系统前缀与仅随用户图像提交。Control 与原生测试验证 Pi 停止后保留原授权并可继续执行。回放契约通过 `get_decision_evidence` 读取独立 `motor_slice` 决策。历史失败与取消见[客户端对照报告](../../../docs/evidence/subbrain-client-parity/report.md)。
 - 战术继续的跨层回归由 `node --test services/planner/tool-registration.test.mjs services/control/control.test.mjs` 验证。带参数或多工具的继续提议交接，过期提议被更新事件替代，有效提议只恢复同一个 Motor 的战术暂停，无语义输入。
 - 节拍回归覆盖预取帧晚于上一批首片、一次仅有一个推理请求、目标更新丢弃旧批、急停后零后续输入及有界调用的顺序。原生 `lumine-win` 测试覆盖暂留的键范围、截止时间和租约检查。实机节拍取相邻原生回执的时间戳，并按组内和组间分别计算。
-- 慢 Runner 回归使用约 445 ms 的取帧与推理，验证 360 ms 窗口上限和实际片长。定时按键回归覆盖审批、过期代次、部分执行回执、租约抢占、失焦、急停、授权到期和 1200 ms 截止。
+- 基线的慢 Runner 回归使用约 445 ms 的取帧与推理验证 360 ms 窗口上限及实际片长；工作区固定 SASH 200 ms 的候选应按对应协议核对，不把旧 360 ms 断言失败直接当成执行正确。定时按键回归覆盖审批、过期代次、部分执行回执、租约抢占、失焦、急停、授权到期和 1200 ms 截止。
 - `python tools/studio-external-e2e.py` 启动真实 Tauri 工作台，使用该实例发布的锁文件检查外部授权、同一 Pi 运行的原生聊天回复以及只读测试的零输入回执。
 
 ### 7. Known Tech Debt & AI-Friendly Guardrails（现状债务与防错边界）
