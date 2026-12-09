@@ -1656,6 +1656,7 @@ export class Kernel extends EventEmitter {
         return analysis;
       } catch (error) {
         Object.assign(entry, { status: 'failed', error: this.#safe(error.message), ended_at: Date.now() });
+        if (error.name === 'TimeoutError') throw new ControlError('inference_timeout', entry.error, 504);
         throw error;
       }
     }));

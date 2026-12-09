@@ -2046,6 +2046,27 @@ test('HTN Cerebellum agent supports allow_ui, add_goal/reset_goal/clear_goal, tw
   assert.match(wakePrompt, /lookahead/);
 });
 
+test('a read-only Cerebellum inference timeout preserves the error and sends no input', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  await fakeSession(t, studio);
+  await attach(studio.call);
+  const worker = studio.service.kernel.session;
+  const request = worker.request.bind(worker);
+  const message = 'The operation was aborted due to timeout';
+  t.mock.method(worker, 'request', async (operation, ...args) => {
+    if (operation === 'analyze') throw new DOMException(message, 'TimeoutError');
+    return request(operation, ...args);
+  });
+
+  const response = await studio.call('cerebellum_analyze', { question: 'Read the current screen' });
+  assert.equal(response.status, 504);
+  assert.deepEqual(response.body.error, { code: 'inference_timeout', message, input_sent: false });
+  const { body } = await studio.call('get_cerebellum_status');
+  const [helper] = body.result.helpers;
+  assert.equal(helper.status, 'failed');
+  assert.equal(helper.error, message);
+});
+
 test('batch add_goal enforces DAG dependencies, precondition guards, cycle checks, and fail-fast cancellation', { timeout: 5000 }, async (t) => {
   const { validateGameTool } = await import('./game-tools.mjs');
   assert.throws(() => validateGameTool('add_goal', {

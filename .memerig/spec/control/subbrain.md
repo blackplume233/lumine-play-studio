@@ -282,6 +282,7 @@ HTN 回执常见字段：
 
 - `cerebellum_analyze` 从 `#helpers` 记录 `running` → `completed`/`failed`；`read_only: true`、`has_input_authority: false`、`input_sent: false` 始终成立。
 - 任一路 `queries` 失败会使整个 `Promise.all` 拒绝；已完成的 helper 记录保留，不能把部分结果当作全部成功。
+- `[工作区]` 推理超过分析预算时，`cerebellum_analyze` 返回 HTTP 504、`code: inference_timeout` 与 `input_sent: false`，对应 helper 保留 `failed` 状态和脱敏错误。Control 的 RPC 回归用只读 worker 超时验证这两个回执。
 - `proposed_actions` 只是模型候选，不会发送；分析结果里的 `frame`/`frame_id` 来自指定归档帧或同一次实时取证。
 - 观察 Motor 的原生调用计数应为 0；`input_sent: false` 不代表目标已完成，只代表没有键鼠输入。
 
