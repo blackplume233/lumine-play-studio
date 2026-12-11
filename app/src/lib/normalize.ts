@@ -502,6 +502,7 @@ export function emptyState(): StudioState {
   return {
     autonomy: 'approve',
     auto_focus: true,
+    recording_minutes: 5,
     bypass_permissions: false,
     owner: 'player',
     target: null,
@@ -558,6 +559,7 @@ export function coerceState(value: unknown, previous?: StudioState): StudioState
     last_decision: has('last_decision') ? (isRecord(raw.last_decision) ? raw.last_decision : null) : base.last_decision,
     allow_external: has('allow_external') ? bool(raw.allow_external) : base.allow_external,
     auto_focus: typeof raw.auto_focus === 'boolean' ? raw.auto_focus : base.auto_focus,
+    recording_minutes: typeof raw.recording_minutes === 'number' ? raw.recording_minutes : base.recording_minutes,
     bypass_permissions: has('bypass_permissions') ? bool(raw.bypass_permissions) : base.bypass_permissions,
     planner: has('planner') ? normalizePlannerConfig(raw.planner) : base.planner,
     model_config: has('model_config') ? normalizeModelConfig(raw.model_config) : base.model_config,

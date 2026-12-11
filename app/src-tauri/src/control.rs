@@ -523,7 +523,43 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+fn data_dir_preference(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_local_data_dir().map(|dir| dir.join("storage-directory.txt"))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn storage_directory(app: &AppHandle, directory: Option<String>) -> Result<String, String> {
+    let Some(directory) = directory else {
+        return data_dir(app).map(|path| path.to_string_lossy().into_owned())
+            .ok_or_else(|| "无法确定 Studio 数据目录".to_owned());
+    };
+    let directory = PathBuf::from(directory.trim());
+    if !directory.is_absolute() {
+        return Err("请输入绝对目录，例如 F:\\LuminePlayStudio".into());
+    }
+    std::fs::create_dir_all(&directory).map_err(|error| format!("无法创建数据目录：{error}"))?;
+    let preference = data_dir_preference(app)?;
+    if let Some(current) = data_dir(app) {
+        let source = current.join("control-settings.json");
+        let target = directory.join("control-settings.json");
+        if source.is_file() && !target.exists() {
+            std::fs::copy(source, target).map_err(|error| format!("无法复制控制设置：{error}"))?;
+        }
+    }
+    std::fs::create_dir_all(preference.parent().expect("preference has a directory"))
+        .map_err(|error| error.to_string())?;
+    let path = directory.to_string_lossy().into_owned();
+    std::fs::write(preference, &path).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
 fn data_dir(app: &AppHandle) -> Option<PathBuf> {
+    if let Some(path) = data_dir_preference(app).ok().and_then(|file| std::fs::read_to_string(file).ok()) {
+        let path = PathBuf::from(path.trim());
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
     if let Some(data) = std::env::var_os("LUMINE_STUDIO_DATA").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(data));
     }

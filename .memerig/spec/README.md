@@ -13,6 +13,7 @@ check each task, so what is written here is what gets followed.
 - [Windows 运行与会话协议](windows-runtime.md) 记录独立打包、WSL 进程状态、键鼠决策和录像对时。
 - [发布脱敏、版权与第三方引用标注规范](publishing-and-attribution.md) 记录上传 GitHub 前的脱敏红线、历史清理检查、开源协议与第三方引用标注契约（**所有上传与引用均须遵守**）。
 - [控制内核与游戏进程控制规范](control/index.md) 记录当前控制中枢与 Windows 执行端的双层安全边界、接口契约与测试入口。
+- [AgentBrain 规范](brain/index.md) 记录 AgentBrain 模块边界、Pi 底座复用、黑板、长期记忆与 Web Search 架构设计。
 - [AI 友好模块化架构检查清单](guides/ai-friendly-architecture.md) 提供跨层边界与可扩展性自检要点。
 - [Repository attractor](attractor.md) 记录已确认的长期演进方向，包括大小脑协作、大脑上下文管理、按游戏装配能力、小脑自主执行，以及模块化重构、游戏执行端纯化和 Lumine2 SDK TypeScript 内化。
 - [SubBrain 执行契约](control/subbrain.md) 记录常驻 HTN 队列、DAG、模型信号、目标代次与 SASH 上下文，并区分已提交实现与工作区候选改动。

@@ -2,7 +2,12 @@ const sessionId = {
   type: 'string', pattern: '^[a-fA-F0-9]{32}$',
   description: '会话标识，省略时使用当前附加会话',
 };
-const instruction = { type: 'string', minLength: 1, maxLength: 2000, description: '可通过游戏画面验证的连续操作目标' };
+const goalMode = {
+  type: 'string',
+  enum: ['execute', 'observe'],
+  description: 'goal 模式：execute（默认，可发送键鼠执行）或 observe（只读观察，零键鼠，利用小脑连贯视野输出观察与变化摘要到黑板）',
+};
+const instruction = { type: 'string', minLength: 1, maxLength: 2000, description: '可通过游戏画面验证的连续操作或观察目标' };
 const expectedEpoch = {
   type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
   description: '制定动作时观察到的 runtime.world_epoch',
@@ -24,6 +29,7 @@ function gameTool(name, description, properties = {}, required = [], readOnly = 
 }
 
 const sequenceKeys = { type: 'array', items: { type: 'string', enum: holdKeys }, minItems: 1, maxItems: 4 };
+const sceneButtons = ['lmb', 'rmb', 'mmb'];
 const duration = { type: 'integer', minimum: 1, maximum: 3000 };
 const button = { type: 'string', enum: ['left', 'right', 'middle'] };
 
@@ -80,9 +86,10 @@ const semanticTools = [
     intent,
     expected_epoch: expectedEpoch,
   }),
-  gameTool('ui_hold_keys', '按当前画面一次性持续按住游戏键或组合键，到时自动松开。例如沿开阔方向按住 W 1200 毫秒。完成后观察实际变化。', {
-    keys: { ...sequenceKeys, description: '同时按住的游戏键，小写，修饰键放在前面，不可重复' },
-    duration_ms: { ...duration, description: '组合键持续按下的毫秒数' },
+  gameTool('ui_hold_keys', '按当前画面持续按住游戏键或组合键，到时自动松开。相机模式且光标隐藏时，也可单独按住 lmb、rmb 或 mmb，例如抛竿和收线。完成后观察实际变化。', {
+    keys: { ...sequenceKeys, items: { ...sequenceKeys.items, enum: [...holdKeys, ...sceneButtons] },
+      description: '同时按住的游戏键，或一个大世界鼠标键。名称小写，修饰键放在前面，不可重复。' },
+    duration_ms: { ...duration, description: '持续按下的毫秒数' },
     expected_epoch: expectedEpoch,
     intent,
   }, ['keys', 'duration_ms', 'expected_epoch']),
@@ -114,22 +121,25 @@ const semanticTools = [
 export const GAME_TOOLS = [
   gameTool('get_game_context', '读取当前游戏操作契约、交互模式、世界版本与连续执行状态。', {}, [], true),
   gameTool('get_cerebellum_status', '查询小脑执行 Agent 与并行辅助 Agent 的完整实时状态（活跃目标、HTN 队列、最近思考、求助请求、历史完成与只读分析实例）。', {}, [], true),
-  gameTool('start_motor', '启动或委托常驻小脑执行 Agent 持续执行目标（支持寻路、转视角、接近交互与传 allow_ui:true 自主操作 UI）。立即返回，随后配合 add_goal/reset_goal/clear_goal 与 watch_game 伴随前瞻控制。', {
+  gameTool('start_motor', '启动或委托常驻小脑执行 Agent 持续执行或观察目标（支持 mode: execute | observe、寻路、转视角、接近交互与传 allow_ui:true 自主操作 UI）。立即返回，随后配合 add_goal/reset_goal/clear_goal 与 watch_game 伴随前瞻控制。', {
     instruction,
+    mode: goalMode,
     expected_epoch: expectedEpoch,
     thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
     allow_ui: { type: 'boolean', description: '是否允许小脑在界面模式（ui_cursor_free）下继续自主移动并点击界面（默认 false）。' },
   }, ['instruction']),
-  gameTool('add_goal', '向常驻小脑执行 Agent 批量下发连续 HTN 目标或单个子目标（支持 goals DAG 依赖图与 precondition 前置预设判断）。执行器会按依赖图连续迭代执行不中断；任一 go 失败或前置不满足时整体熔断并唤醒大脑。未启动时自动以首个 go 启动（默认 allow_ui:true）。', {
+  gameTool('add_goal', '向常驻单一并行小脑 Agent 批量下发连续 HTN 目标或单个子目标（支持 mode: execute | observe、goals DAG 依赖图与 precondition 前置预设判断）。同一小脑共享连贯画面上下文，可先下发 observe goal 看清局势再接 execute goal，任一失败或前置不满足时熔断并唤醒大脑。', {
     instruction,
+    mode: goalMode,
     goals: {
       type: 'array', minItems: 1, maxItems: 16,
-      description: '批量连续子目标 DAG 列表（默认按数组顺序依赖前一节点，也可显式指定 id、depends_on 与 precondition 提前预设判断）',
+      description: '批量连续子目标 DAG 列表（默认按数组顺序依赖前一节点，也可显式指定 id、mode、depends_on 与 precondition 提前预设判断）',
       items: {
         type: 'object',
         properties: {
           id: { type: 'string', minLength: 1, maxLength: 64, description: '可选：节点标识，供后续节点 depends_on 引用' },
-          instruction: { type: 'string', minLength: 1, maxLength: 2000, description: '该阶段小脑执行指令' },
+          mode: goalMode,
+          instruction: { type: 'string', minLength: 1, maxLength: 2000, description: '该阶段小脑执行或观察指令' },
           depends_on: {
             type: 'array', minItems: 0, maxItems: 8,
             items: { type: 'string', minLength: 1, maxLength: 64 },
@@ -155,8 +165,9 @@ export const GAME_TOOLS = [
     thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
     allow_ui: { type: 'boolean', description: '是否允许小脑自主处理 UI（仅自动启动小脑时生效，默认 true）' },
   }),
-  gameTool('reset_goal', '立即重设常驻小脑执行 Agent 当前目标（默认同时清空旧待办队列），用于伴随前瞻纠正偏航或响应小脑求助；小脑未启动时自动启动。expected_epoch 可选。', {
+  gameTool('reset_goal', '立即重设常驻小脑当前目标（默认同时清空旧待办队列），支持切换 mode: execute | observe；用于纠正偏航、切换观察/执行或响应小脑求助，小脑未启动时自动启动。expected_epoch 可选。', {
     instruction,
+    mode: goalMode,
     clear_queue: { type: 'boolean', default: true, description: '重设当前目标时是否清空待执行队列（默认 true）' },
     expected_epoch: expectedEpoch,
     thinking_mode: { type: 'string', enum: ['adaptive', 'instant'] },
@@ -167,13 +178,14 @@ export const GAME_TOOLS = [
     scope: { type: 'string', enum: ['pending', 'current', 'all'], default: 'pending', description: 'pending 仅清空未开始队列（默认）；current 结束当前目标并立刻推进下一排队目标（队列空时停止）；all 清空全部并停止执行' },
     reason: { type: 'string', minLength: 1, maxLength: 500, description: '清理原因' },
   }),
-  gameTool('update_goal', '用观察时的世界版本热更新正在运行的连续执行目标（允许 3D 帧微变，硬边界变化须重观察）。可选 clear_queue。', {
+  gameTool('update_goal', '用观察时的世界版本热更新正在运行的连续执行目标（允许 3D 帧微变，硬边界变化须重观察）。可选 clear_queue 与 mode。', {
     instruction,
+    mode: goalMode,
     expected_epoch: expectedEpoch,
     clear_queue: { type: 'boolean', description: '更新当前目标时是否同步清空队列（默认 false）' },
   }, ['instruction', 'expected_epoch']),
   gameTool('pause_motor', '暂停或恢复当前常驻连续执行。', {
-    paused: { type: 'boolean', default: true, description: 'true 暂停，false 恢复' },
+    paused: { type: 'boolean', default: true, description: 'true 手动暂停，false 撤销手动暂停。反馈后等待目标时通过 reset_goal 或 update_goal 提交下一阶段。' },
   }),
   gameTool('stop_motor', '停止当前常驻连续执行并释放其输入。', {
     reason: { type: 'string', minLength: 1, maxLength: 500, description: '写入会话记录的停止原因' },
@@ -349,7 +361,12 @@ export function validateGameTool(name, args) {
   if (name === 'ui_scroll' && validated.delta === 0) {
     throw new TypeError('ui_scroll.delta 不能为 0');
   }
-  if (name === 'ui_hold_keys') validateChord(validated.keys);
+  if (name === 'ui_hold_keys') {
+    validateChord(validated.keys);
+    if (validated.keys.length > 1 && validated.keys.some((key) => sceneButtons.includes(key))) {
+      throw new TypeError('大世界鼠标键必须单独使用');
+    }
+  }
   if (name === 'ui_sequence') {
     let duration = 0;
     for (const step of validated.steps) {

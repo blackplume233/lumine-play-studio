@@ -143,6 +143,16 @@ async function fakeSession(t, { data, service }) {
       case 'ui_sequence':
       case 'ui_scroll': {
         assert.equal(args.session_id, sessionId);
+        if (args.mode === 'observe' && op === 'start_motor') {
+          assert.equal(args.grant_id, undefined);
+          motor = args.motor_id;
+          return { state: 'running', request_id: motor, input_sent: false };
+        }
+        if (op === 'stop_motor' && args.grant_id === undefined) {
+          assert.equal(args.motor_id, motor);
+          motor = undefined;
+          return { input_sent: false };
+        }
         assert.equal(args.grant_id, grant?.id);
         assert.equal(grant?.state, 'active');
         if (args.expected_epoch !== undefined && args.expected_epoch !== fixture.worldEpoch) {
@@ -1760,6 +1770,62 @@ test('strategic_brain start_motor motor_stalled and ui_mode_entered skip tactica
   pi.finish({ text: 'Recovering calmly' });
 });
 
+test('an idle HTN motor asks for help without dropping its queued goals', { timeout: 5000 }, async (t) => {
+  const { data, call, secret, service } = await setup(t);
+  const session = await fakeSession(t, { data, service });
+  const ui = { token: secret };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  const started = await call('add_goal', { goals: [
+    { id: 'open', instruction: 'Open the phone menu' },
+    { id: 'inspect', instruction: 'Inspect the tracked task', depends_on: ['open'] },
+  ] }, ui);
+  assert.equal(started.body.ok, true);
+  session.event('motor_stalled', { reason: 'no_input' });
+  const { executor } = (await call('get_cerebellum_status', {}, ui)).body.result;
+  assert.equal(executor.help_request.kind, 'stalled');
+  assert.equal(executor.active_goal.instruction, 'Open the phone menu');
+  assert.equal(executor.queued_goals[0].instruction, 'Inspect the tracked task');
+  assert.equal(session.requests.some(({ op }) => op === 'stop_motor'), false);
+});
+
+test('completed goal waits for a new goal and late feedback cannot pause the new epoch', async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  await fakeSession(t, studio);
+  const worker = service.kernel.session;
+  const request = worker.request.bind(worker);
+  const advanced = Promise.withResolvers();
+  let goalEpoch = 0;
+  t.mock.method(worker, 'request', async (op, ...args) => {
+    const receipt = await request(op, ...args);
+    if (op === 'start_motor' || op === 'update_goal') {
+      const result = { ...receipt, goal_register: { goal_epoch: ++goalEpoch } };
+      if (op === 'update_goal') advanced.resolve();
+      return result;
+    }
+    return receipt;
+  });
+  const ui = { token: secret };
+  await attach(call);
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  const { motor_id } = (await call('add_goal', { instruction: 'Open the menu' }, ui)).body.result;
+  const signal = { type: 'cerebellum_signal', session_id: sessionId, motor_id, goal_epoch: 1, frame_id: 24 };
+  worker.emit('record', { ...signal, signal: { kind: 'goal_done', message: 'Menu is visible' } });
+  const waiting = (await call('get_cerebellum_status', {}, ui)).body.result.executor;
+  assert.equal(waiting.state, 'paused');
+  assert.equal(waiting.feedback.frame_id, 24);
+
+  await call('add_goal', { instruction: 'Read the menu' }, ui);
+  await advanced.promise;
+  await new Promise(setImmediate);
+  worker.emit('record', { ...signal, signal: { kind: 'help_request', message: 'Late feedback' } });
+  const current = (await call('get_cerebellum_status', {}, ui)).body.result.executor;
+  assert.equal(current.state, 'running');
+  assert.equal(current.active_goal.instruction, 'Read the menu');
+  assert.equal(current.feedback, null);
+});
+
 test('watch_game blocks same-turn polling and long turns emit turn_rotation_required for clean handoff', { timeout: 5000 }, async (t) => {
   const { data, call, secret, service } = await setup(t);
   const session = await fakeSession(t, { data, service });
@@ -2026,6 +2092,14 @@ test('HTN Cerebellum agent supports allow_ui, add_goal/reset_goal/clear_goal, tw
   await new Promise((resolve) => setTimeout(resolve, 30));
   const statusWithHelp = await pi.tool('get_cerebellum_status', {});
   assert.equal(statusWithHelp.result.executor.help_request.message, 'Ambiguous dialog choices');
+  assert.equal(statusWithHelp.result.executor.state, 'paused');
+  assert.deepEqual(statusWithHelp.result.executor.feedback, {
+    kind: 'help_request', message: 'Ambiguous dialog choices', frame_id: 3,
+  });
+  await pi.tool('reset_goal', { instruction: 'Read the two choices' });
+  const resumed = (await pi.tool('get_cerebellum_status', {})).result.executor;
+  assert.equal(resumed.state, 'running');
+  assert.equal(resumed.feedback, null);
 
   const cleared = await pi.tool('clear_goal', { scope: 'all', reason: 'test complete' });
   assert.equal(cleared.result.state, 'stopped');
@@ -2137,4 +2211,53 @@ test('batch add_goal enforces DAG dependencies, precondition guards, cycle check
   assert.match(wakeText, /cerebellum_goal_failed/);
   assert.match(wakeText, /dropped_goals/);
   assert.equal((await call('get_cerebellum_status')).body.result.executor.state, 'failed');
+});
+
+test('unified cerebellum runs observe goals in advise mode without delegate grant and upgrades to execute when delegated', { timeout: 5000 }, async (t) => {
+  const studio = await setup(t);
+  const { call, secret, service } = studio;
+  const session = await fakeSession(t, studio);
+  const pi = fakePlanner(t, service);
+  const ui = { token: secret };
+  await attach(call);
+  // Start in advise mode (no delegate grant) and submit a Brain goal
+  await call('set_autonomy', { mode: 'advise' }, ui);
+  await call('delegate_goal', { text: 'Observe room then grab key' }, ui);
+  await pi.prompted;
+
+  // 1) Observe goal starts on the persistent cerebellum with zero input authority required
+  const obs = await pi.tool('add_goal', {
+    goals: [
+      { id: 'obs-1', mode: 'observe', instruction: 'Locate brass key on table' },
+      { id: 'exec-1', mode: 'execute', instruction: 'Pick up brass key', depends_on: ['obs-1'] },
+    ],
+  });
+  assert.equal(obs.error, undefined);
+  assert.equal(obs.result.mode, 'observe');
+  assert.equal(obs.result.input_sent, false);
+  const status1 = (await call('get_cerebellum_status')).body.result.executor;
+  assert.equal(status1.mode, 'observe');
+  assert.equal(status1.has_input_authority, false);
+
+  // 2) Observe step reports thought -> synced to cerebellum last_observation -> completes [DONE] -> tries to upgrade to execute -> fails cleanly without delegate
+  service.kernel.session.emit('record', {
+    type: 'decision', phase: 'step', session_id: sessionId, request_id: 'obs-req-1',
+    motor_id: obs.result.motor_id, mode: 'observe', frame_id: 42,
+    thought: 'Brass key is at (0.4, 0.6)', input_sent: false,
+  });
+  assert.equal((await call('get_cerebellum_status')).body.result.executor.last_observation.summary, 'Brass key is at (0.4, 0.6)');
+
+  // Now grant delegate before obs-1 completes, then fire [DONE] -> seamlessly upgrades to execute!
+  await call('set_autonomy', { mode: 'delegate' }, ui);
+  service.kernel.session.emit('record', {
+    type: 'cerebellum_signal', session_id: sessionId, motor_id: obs.result.motor_id,
+    goal_epoch: 1, frame_id: 43,
+    signal: { kind: 'goal_done', message: 'Key spotted on table' },
+    thought: '[DONE] Key spotted on table',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const status2 = (await call('get_cerebellum_status')).body.result.executor;
+  assert.equal(status2.mode, 'execute');
+  assert.equal(status2.has_input_authority, true);
+  assert.equal(status2.active_goal.instruction, 'Pick up brass key');
 });

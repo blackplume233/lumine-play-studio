@@ -52,12 +52,15 @@ struct Config {
     session_id: String,
     directory: PathBuf,
     ffmpeg: PathBuf,
+    #[serde(default = "default_video_limit_seconds")]
+    video_limit_seconds: u32,
     token: String,
 }
 
 fn default_fps() -> u32 { 30 }
 fn default_width() -> u32 { 1280 }
 fn default_height() -> u32 { 720 }
+fn default_video_limit_seconds() -> u32 { archive::DEFAULT_VIDEO_LIMIT_SECONDS }
 
 impl Config {
     fn take_target(&mut self) -> Result<CaptureTarget, String> {
@@ -320,7 +323,8 @@ pub(super) fn run() -> Result<(), String> {
     let bounds = (config.max_width, config.max_height);
 
     enable_dpi_awareness();
-    let archive = archive::Archive::open(&config.directory).map_err(|e| format!("Open OBS archive: {e}"))?;
+    let archive = archive::Archive::open(&config.directory, config.video_limit_seconds.min(900))
+        .map_err(|e| format!("Open OBS archive: {e}"))?;
     let shared = Arc::new((Mutex::new(State::new(config.session_id, fps)), Condvar::new()));
     shared.0.lock().unwrap().target = match &target {
         CaptureTarget::Window { hwnd, pid, started } => {

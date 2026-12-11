@@ -626,10 +626,23 @@ pub(super) fn run_sequence(shared: &Shared, record: &Value, generation: u64, sta
 }
 
 fn run_hold(shared: &Shared, record: &Value, generation: u64) -> Result<Value> {
-    let (keys, duration) = hold_parameters(record)?;
+    let scene_button = record["keys"].as_array().and_then(|keys| match keys.as_slice() {
+        [key] => match key.as_str() {
+            Some(name @ ("lmb" | "rmb" | "mmb")) => Button::parse(name),
+            _ => None,
+        },
+        _ => None,
+    });
+    let (keys, duration) = match scene_button {
+        Some(_) => (Vec::new(), timed_duration(record)?),
+        None => hold_parameters(record)?,
+    };
     let context = shared.lock().semantic_context(record, generation)?;
     checked_intent(record, &context.policy)?;
     if context.mode == Mode::Unknown { return Err(Fault::new("unknown_interaction_mode", "当前游戏交互模式无法确认")); }
+    if scene_button.is_some() && (context.mode != Mode::Camera || context.visible) {
+        return Err(Fault::new("scene_mouse_unavailable", "仅在光标隐藏的 3D 视角中支持大世界鼠标按键"));
+    }
     let geometry = context.geometry.ok_or_else(no_geometry)?;
     let guard = shared.lock().begin_semantic(record, context.generation, geometry)?;
     let mut transaction = Transaction { shared, guard: &guard, policy: &context.policy, accepted: 0,
@@ -638,8 +651,11 @@ fn run_hold(shared: &Shared, record: &Value, generation: u64) -> Result<Value> {
     let mut sent = 0;
     let outcome: Result<Arc<Frame>> = (|| {
         let before = transaction.frame(None)?;
-        for key in keys {
-            transaction.write(None, |held| held.transition(key.key, key.name, true))?;
+        let keyboard = keys.iter().map(|key| (key.key, key.name));
+        let mouse = scene_button.map(|button| (Key::Mouse(button), button.label()));
+        for (key, name) in keyboard.chain(mouse) {
+            let pointer = matches!(key, Key::Mouse(_)).then_some(PointerCheck::Client);
+            transaction.write(pointer, |held| held.transition(key, name, true))?;
             sent += 1;
         }
         let length = Duration::from_millis(duration);
@@ -893,7 +909,7 @@ mod tests {
         })
     }
 
-    fn test_shared(bbox: [i32; 4], pre_hover_ms: u64, click_hold_ms: u64, post_action_settle_ms: u64) -> (Arc<Shared>, u64) {
+    fn test_shared(bbox: [i32; 4], mode: Mode, pre_hover_ms: u64, click_hold_ms: u64, post_action_settle_ms: u64) -> (Arc<Shared>, u64) {
         use std::sync::{atomic::AtomicBool, mpsc, Condvar, Mutex};
         let (tx, _rx) = mpsc::channel();
         let mut state = super::super::state::State::new(tx);
@@ -902,7 +918,7 @@ mod tests {
         policy.timing_hints.click_hold_ms = click_hold_ms;
         policy.timing_hints.post_action_settle_ms = post_action_settle_ms;
         let geometry = Geometry { bbox, dpi: 96, awareness: "per_monitor_v2" };
-        state.seed_semantic_test("session", "grant", geometry, Mode::UiCursorFree, true, policy, test_frame(1, bbox, 10, false));
+        state.seed_semantic_test("session", "grant", geometry, mode, mode == Mode::UiCursorFree, policy, test_frame(1, bbox, 10, false));
         let generation = state.input_generation();
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
@@ -914,10 +930,31 @@ mod tests {
     }
 
     #[test]
+    fn scene_mouse_hold_releases_without_moving_the_cursor_and_rejects_ui_mode() {
+        let _trace = InputTraceGuard::start();
+        let bbox = [0, 0, 100, 100];
+        let mut record = json!({"op":"ui_hold_keys","session_id":"session","grant_id":"grant","keys":["lmb"],"duration_ms":20});
+        let (ui, ui_generation) = test_shared(bbox, Mode::UiCursorFree, 0, 5, 0);
+        record["expected_epoch"] = ui.lock().context(&record).unwrap()["runtime"]["world_epoch"].clone();
+        let invalid = run(&ui, "ui_hold_keys", &record, ui_generation);
+        assert!(matches!(invalid, Err(error) if error.code == "scene_mouse_unavailable"));
+        assert!(keys::TEST_TRANSITIONS.with(|trace| trace.borrow().as_ref().unwrap().is_empty()));
+
+        let (scene, generation) = test_shared(bbox, Mode::Camera, 0, 5, 0);
+        record["expected_epoch"] = scene.lock().context(&record).unwrap()["runtime"]["world_epoch"].clone();
+        let reply = run(&scene, "ui_hold_keys", &record, generation).unwrap();
+        assert_eq!(reply["input_sent"], true);
+        assert_eq!(reply["released"], true);
+        assert!(keys::TEST_MOVES.with(|trace| trace.borrow().as_ref().unwrap().is_empty()));
+        let transitions = keys::TEST_TRANSITIONS.with(|trace| trace.borrow().clone().unwrap());
+        assert!(transitions == [(Key::Mouse(Button::Left), true), (Key::Mouse(Button::Left), false)]);
+    }
+
+    #[test]
     fn click_still_executes_and_uses_before_frame_when_hover_times_out() {
         let _trace = InputTraceGuard::start();
         let bbox = [0, 0, 100, 100];
-        let (shared, generation) = test_shared(bbox, 0, 5, 10);
+        let (shared, generation) = test_shared(bbox, Mode::UiCursorFree, 0, 5, 10);
         let pusher = Arc::clone(&shared);
         let handle = std::thread::spawn(move || {
             // Let hover wait exceed HOVER_FRAME_WAIT (250ms) and click settle on Windows 15.6ms timer ticks,
@@ -948,7 +985,7 @@ mod tests {
     fn click_proceeds_when_hover_frame_has_small_pixel_diff() {
         let _trace = InputTraceGuard::start();
         let bbox = [0, 0, 100, 100];
-        let (shared, generation) = test_shared(bbox, 5, 5, 10);
+        let (shared, generation) = test_shared(bbox, Mode::UiCursorFree, 5, 5, 10);
         let pusher = Arc::clone(&shared);
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -976,7 +1013,7 @@ mod tests {
     fn post_action_frame_unavailable_returns_non_handoff_receipt_with_input_sent_and_frame_id() {
         let _trace = InputTraceGuard::start();
         let bbox = [0, 0, 100, 100];
-        let (shared, generation) = test_shared(bbox, 10, 10, 20);
+        let (shared, generation) = test_shared(bbox, Mode::UiCursorFree, 10, 10, 20);
         let record = json!({"op":"ui_click","session_id":"session","grant_id":"grant","target":{"x":0.5,"y":0.5}});
         let reply = run(&shared, "ui_click", &record, generation).unwrap();
 

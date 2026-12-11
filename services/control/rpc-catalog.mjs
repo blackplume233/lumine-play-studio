@@ -114,6 +114,9 @@ export const RPC_CATALOG = [
   rpc('set_auto_focus', 'access', '开启或关闭委托执行前自动将游戏窗口切到前台', {
     auto_focus: param('boolean', '是否自动切回前台', { required: true }),
   }, { timeoutMs: 15_000 }),
+  rpc('set_recording_minutes', 'session', '设置新会话的录像时长上限，0 关闭 MP4', {
+    recording_minutes: param('integer', '录像分钟数（0–15）', { required: true }),
+  }),
   rpc('set_bypass_permissions', 'access', '开启或关闭 Bypass 自动委托授权（开启后附加或执行时自动托管并放开外部权限；Ctrl+F12 急停仍立即接管）', {
     bypass: param('boolean', '是否启用 Bypass 自动授权', { required: true }),
   }, { timeoutMs: 25_000 }),

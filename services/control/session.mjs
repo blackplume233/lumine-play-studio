@@ -115,7 +115,7 @@ export class SessionRuntime extends EventEmitter {
     return { launched: true, via: 'executable' };
   }
 
-  async #attach({ extension, profile }, hwnd, timeout) {
+  async #attach({ extension, profile }, hwnd, timeout, video_limit_seconds) {
     if (this.#closing || this.#binding) throw new Error('旧游戏会话仍未结束');
     await this.#obsShutdown;
     if (this.#closing) throw new Error('服务正在关闭');
@@ -128,7 +128,7 @@ export class SessionRuntime extends EventEmitter {
     if (!target.hwnd || !target.pid || !Number.isFinite(target.started)) throw new Error('原生执行器缺少窗口进程身份');
     const manifest = { schema_version: 1, session_id, created_at: origin / 1000, clock: 'monotonic', target,
       extension_id: extension.extension_id, version: extension.version, profile_id: profile.profile_id,
-      sha256: extension.sha256, controlled: true, recording: { fps: 5, jpeg: true, segments: true } };
+      sha256: extension.sha256, controlled: true, recording: { fps: 5, jpeg: true, segments: video_limit_seconds !== 0 } };
     try { writeFileSync(join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2), { mode: 0o600 }); }
     catch (error) {
       await this.native.request('finish', { session_id }, 3000).catch(() => {});
@@ -138,7 +138,7 @@ export class SessionRuntime extends EventEmitter {
     this.#binding = { session_id, directory, manifest, target };
     this.sash.bind(session_id, { profile, extension });
     this.#record({ type: 'attached', session_id, elapsed: 0, ...target });
-    this.obs.bind({ hwnd: target.hwnd, pid: target.pid, started: target.started, origin_unix_ms: origin, session_id, directory });
+    this.obs.bind({ hwnd: target.hwnd, pid: target.pid, started: target.started, origin_unix_ms: origin, session_id, directory, video_limit_seconds });
     return { target, session_id, extension_id: extension.extension_id, profile_id: profile.profile_id, manifest };
   }
 
@@ -170,7 +170,7 @@ export class SessionRuntime extends EventEmitter {
     });
     if (['windows', 'attach', 'launch'].includes(op)) {
       const binding = await this.library.resolve(fields);
-      if (op === 'attach') return this.#attach(binding, fields.hwnd, timeout);
+      if (op === 'attach') return this.#attach(binding, fields.hwnd, timeout, fields.video_limit_seconds);
       if (op === 'launch') return this.#launch(binding.profile, fields);
       const matches = accepted(await this.native.request('windows', { profile: binding.profile }, timeout));
       return matches.map((window) => ({ ...window, extension_id: binding.extension.extension_id, profile_id: binding.profile.profile_id,

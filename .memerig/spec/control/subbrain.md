@@ -7,9 +7,10 @@
 | 标记 | 含义 |
 | --- | --- |
 | `[HEAD]` | 归档时已提交基线 `e0c8657`，固定用 `git show e0c8657:<path>` 核对；不是随仓库推进而变化的 HEAD。 |
-| `[工作区]` | 归档时未提交的候选实现，尚未发布。主要是 `mode: observe`、SASH 无 `/reset`、HTN 停滞求助与相关状态字段。 |
+| `[工作区]` | 归档时未提交的候选实现，主要包括 `mode: observe`、稳定 SASH 系统提示、HTN 停滞求助与相关状态字段。当前退避策略见第 4.3 节。 |
 | `[配置]` | 随本轮归档选择性提交的提示词/扩展配置：`services/control/lumine-prompt.mjs` 的 CRLF 规范化、`services/control/prompts/reasoning*.txt` 与 `extensions/petit-planet.json` 调优。提示词/扩展专用测试 7/7 通过；该结果不覆盖 Kernel/SASH 执行链。 |
 | `[分支 ae22f66]` | 仅存在于 `feat/speed-optimization` 的未合并提交，不是主分支，也不等于当前工作区。它包含活动输入后停滞自动推进前置条件、`#handleHtnIdleStall` 等改动。 |
+| `[反馈改动]` | 按阶段等待模型反馈。工作区已移除之前每阶段 24 批的限制。 |
 | `[未验证]` | 本文按源码静态核对，但没有为该项运行测试或实机验证。不能据此宣布能力对齐。 |
 
 本文不采信会话自述作为能力证明；不把「模型说完成」当作游戏目标完成，也不把 `cerebellum_analyze` 的候选动作当作已发送输入。真实日志、录像、截图和本机路径不进入本文件。
@@ -55,7 +56,8 @@
 | `reason` | 1–500 字符 |
 | `question` | 1–2000 字符；`queries` 1–6 项，每项 `question` 必填、`role`/`id` 可选、`frame_id` 为 0–99,999,999 |
 | SASH `max_steps` | 1–40，默认 12；诊断固定 1 |
-| SASH `max_seconds` | 1–25，默认 8；诊断固定 75。`start_motor` 的连续/观察运行把每步 `max_seconds` 固定为 25，有界 `execute` 用默认 8 |
+| SASH `max_seconds` | 有界 `execute` 为 1–25 秒，默认 8。诊断固定 75 秒。`start_motor` 在 `lumine_sash` 下为每个常规或预取批次独立提供 120 秒，`openai_compat` 的常驻批次为 25 秒。 |
+| 连续阶段批次 | 同一 `goal_epoch` 可持续推理，直到收到模型反馈、外部暂停或停止，或遇到不可恢复错误。 |
 | `watch_game.seconds` | 0.05–3600；`lookahead_seconds` 0.05–120，且仅当小于 `seconds` 时提前触发 |
 | `condition` | `task`、`any_task`、`world_epoch`、`state`；`watch_game` 默认 `state` |
 
@@ -87,6 +89,7 @@
     "active_goal": { "goal_id": "…", "mode": "execute", "instruction": "…", "started_at": 0 },
     "queued_goals": [],
     "completed_goals": [],
+    "feedback": { "kind": "help_request", "frame_id": 0, "message": "…" },
     "last_observation": { "frame_id": 0, "summary": "…", "at": 0 },
     "help_request": null,
     "last_thoughts": [],
@@ -108,7 +111,7 @@ HTN 回执常见字段：
 
 ### 2.4 SASH 协议
 
-- 端点走 `POST /v1/chat/completions`（或端点自身 `/v1` 规则）；`[工作区]` 不再调用 `/reset`，`[HEAD]` 会在运行代次、Instant/Adaptive 模式切换、分析前后和冷启动空步恢复时调用 `/reset`。
+- 推理使用 `POST /v1/chat/completions`。`[工作区]` 在重试和换目标时保留模型历史。`[HEAD]` 会在运行代次、Instant/Adaptive 模式切换、分析前后和冷启动空步恢复时调用 `/reset`。
 - `lumine_sash` 的 `[工作区]` 系统提示按游戏绑定缓存一次，正文使用固定指令「以最新画面随附的指令为当前目标…」；每次请求把真实 `instruction` 作为 user 文本随 JPEG 追加。`[HEAD]` 的系统提示包含真实目标并按目标重新编译。
 - `[HEAD]` 的 SASH 每批首个有界请求与诊断使用 200 ms；连续执行和后续批次按观测/推理耗时取 200–360 ms。`[工作区]` 对 `lumine_sash` 固定 200 ms；`openai_compat` 仍保留 200–360 ms 的自适应窗口。
 - 动作窗口常量：`ACTION_FPS = 30`、`NUM_CHUNK = 6`、`BASE_WINDOW_MS = 6 * 1000 / 30 = 200`；片间隔约 33.333 ms。
@@ -165,24 +168,25 @@ HTN 回执常见字段：
 
 | 信号 | 解析结果 | Control 行为 |
 | --- | --- | --- |
-| `[DONE] <摘要>` | `{ kind: 'goal_done', message }` | 标记当前节点完成；有可推进节点则自动 `update_goal`/升级执行；队列空则唤醒大脑但不自动停止 Motor |
-| `[FAIL] <原因>` | `{ kind: 'goal_failed', message }` | `#failGoalSequence`：丢弃全部待办、标记当前失败、停止 Motor、唤醒大脑 |
-| `[HELP] <问题>` | `{ kind: 'help_request', message }` | 记录 `help_request` 并唤醒大脑，**不停止** Motor；相同消息 4 秒内去重 |
+| `[DONE] <摘要>` | `{ kind: 'goal_done', message }` | 释放本批输入并冻结旧阶段。Control 按依赖与前置条件尝试推进；队列空时唤醒调用方核验。后续追加可运行节点时自动推进。 |
+| `[FAIL] <原因>` | `{ kind: 'goal_failed', message }` | 零输入反馈。`#failGoalSequence` 标记失败、取消待办、停止 Motor 并唤醒协调方。 |
+| `[HELP] <问题>` | `{ kind: 'help_request', message }` | 零输入反馈，保留队列与当前目标。调用方查看证据后可 `reset_goal`、`update_goal` 或停止。 |
 | 原生空闲 `motor_stalled`/`no_input` | 不是模型信号 | `[HEAD]` 的 HTN 目标整链失败并唤醒；`[工作区]` 的 HTN 目标写入 `kind: 'stalled'` 的帮助请求并保留队列，不停止 Motor |
 
 注意：
 
 - 信号必须在思考文本开头；写在动作之后的说明不会被解析。
 - `[DONE]` 不校验游戏事实；Control 只按模型自报推进。调用方必须用画面/任务状态核验，不能把 `[DONE]` 当作完成证据。
-- `[DONE]` 且队列为空时 Motor 继续运行；大脑必须再发 `reset_goal`、`clear_goal` 或 `stop_motor`，或继续用新目标覆盖。
+- SASH 在发切片前解析信号。同批动作仍存为候选供诊断；实际动作、预取和移动续持均停在反馈边界。收到同一 Motor 的新 `goal_epoch` 才开始下一阶段，清除手动暂停不会解除反馈等待。
 - `[FAIL]` 与前置/依赖失败都会清空整个待办队列，不只跳过当前节点。
+- `get_cerebellum_status().executor` 等待反馈时返回 `state: 'paused'` 和 `feedback`，含 `kind`、`message`、`frame_id` 以及可选 `code`。`[DONE]` 的明确摘要更新观察状态；观察中的过程回报仍随相应取证帧提供。
 - `[HEAD]` 的 HTN 停滞失败是 `cerebellum_goal_failed`/`motor_stalled`；`[工作区]` 改为 `cerebellum_help_request`/`kind: 'stalled'`。`[分支 ae22f66]` 另加「活动输入后按前置条件自动推进」，不是本文基线。
 - 文档中若出现 `[NEED_HELP]`，当前解析器不识别；实现使用 `[HELP]`/`求助`。
 
 ### 3.5 当前目标、队列与暂停状态
 
 - Control 的 Motor 持有 `activeGoalId`、`currentInstruction`、`queue`、`nodes`、`history`、`thoughts`、`helpRequest`、`paused`、`allowUi`、`mode`（`[工作区]`）、`observeOnly`（`[工作区]`）。
-- `pause_motor` 只影响暂停状态；不删除队列、不改变当前目标。恢复后 SASH 等待新批次，再观察新帧。
+- `pause_motor` 管理手动暂停并保留队列与目标。等待模型反馈时，由目标换代解除等待；若同时开着手动暂停，还需恢复手动暂停才能执行。
 - `stop_motor` 终止 Motor 并释放输入；不保留活动目标。队列在 `clear_goal` 或失败路径中显式清理。
 - `clear_goal` 的 `scope` 语义：
   - `pending`：只清空未开始队列，当前目标继续。
@@ -257,16 +261,20 @@ HTN 回执常见字段：
 | `dependency_blocked` | `[DONE]` 后没有任何依赖全部完成的队列项 | 整链失败；唤醒载荷含 `dropped_goals` |
 | `advance_failed` | 推进时 `update_goal`/升级启动抛错 | 使用实际错误码（如 `stale_world_epoch`）或 `advance_failed`；整链失败 |
 | `motor_stalled` | `[HEAD]` 的 HTN 空闲停滞 | 整链失败并唤醒；`[工作区]` 改为 `cerebellum_help_request` + `kind: 'stalled'`，保留队列 |
-| `cerebellum_goal_done` | 队列空时 `[DONE]` | 唤醒大脑；不自动停止 Motor |
-| `cerebellum_help_request` | `[HELP]` 或 `[工作区]` 停滞 | 唤醒大脑；不停止 Motor |
+| `cerebellum_goal_done` | 队列空时 `[DONE]` | 唤醒大脑，Motor 保留上下文并等待下一目标。 |
+| `cerebellum_help_request` | `[HELP]` | 唤醒大脑，Motor 停止输入与推理，等待新目标。已有原生 `no_input` 提醒仍通过帮助事件上报。 |
 
 失败载荷包含 `failed_goal`、`dropped_goals`、`frame_id`；时间轴事件为 `cerebellum_sequence_failed`，任务事件为 `cerebellum_goal_failed`。
+
+回归向连续执行发送携带移动动作的 `[DONE]` 和 `[HELP]`，断言同批无切片，等待期间无新推理。连续执行超过 24 批后仍接收模型反馈。
 
 ### 4.3 SASH/推理停止原因
 
 | 条件 | `stop_reason`/错误 |
 | --- | --- |
-| 无法解析动作块 | `parse_error`；零动作发送 |
+| 无法解析动作块 | 本批零输入。SASH 执行和连续观察在预算允许时退避并从新帧重试。诊断及耗尽步骤时保留 `parse_error` |
+| SASH 请求临时失败 | HTTP 408、429、5xx、模型槽位忙的 409、暂时连接/读取错误、超时或无效 JSON。释放本批输入后按 250、500、1000、2000 ms 指数退避，之后每次最多等待 2000 ms，重新获取画面 |
+| 其他 HTTP 错误 | `inference_error`；HTTP 错误回执记录 `http_status` 和 `model_slot_busy` |
 | 没有新鲜取证帧 | `observation_unavailable`；有界调用按超时/错误结束 |
 | 超过 `max_seconds` | `max_seconds` |
 | 达到 `max_steps` | `max_steps` |
@@ -277,6 +285,10 @@ HTN 回执常见字段：
 | 预取窗口已过 | 内部 `prefetch_discarded`；不发送 |
 | 诊断模式 | `diagnostic`；最多 1 步，零输入 |
 | SASH 有界执行无输入 | `[工作区]` 不再因连续空步返回 `no_input`；由 `max_steps`/`max_seconds` 和原生空闲事件结束。`openai_compat` 仍保留 `no_input` 早停 |
+
+重试保留 SASH 模型历史与 KV 缓存。有界执行的失败推理占用 `max_steps`，退避耗时计入 `max_seconds`。有效动作块会清空退避计时。目标变更、暂停或撤销使旧阶段退出后续重试。`model_test`、`cerebellum_analyze` 与 `openai_compat` 保持既有单次或执行路径。
+
+常驻 SASH 的时限覆盖一次模型请求。预取从自己的计划起点计时，不继承当前动作批次的剩余时长。显式停止只读 Motor 会取消客户端的在途等待。上游仍在处理已断开的请求时，之后的槽位忙 409 按退避处理。原生端继续检查输入授权及世界、目标和租约代次。
 
 ### 4.4 观察/分析零输入
 
@@ -395,7 +407,7 @@ HTN 回执常见字段：
 
 ## 6. 测试断言
 
-本节只记录测试代码**断言了什么**。本轮归档未运行 Kernel/SASH 测试；不能把测试存在当作通过。提示词/扩展专用测试由主执行者报告 7/7 通过，但不覆盖以下执行链。
+本节记录各测试的断言。反馈专项验证目标等待、代次隔离、预算释放和 SASH 反馈零切片，归档基线仍有第 6.3 节的已知断言冲突。
 
 ### 6.1 `services/control/control.test.mjs`
 
@@ -412,26 +424,21 @@ HTN 回执常见字段：
 | --- | --- |
 | `cerebellum signals and parallel read-only helper analyze queries run without physical input` | `[DONE]`/`[HELP]` 解析；多路分析均为 `read_only`/无输入权限/零输入；原生 `begin_execution` 计数不增加 |
 | `continuous prefetch overlaps slices, keeps one SASH turn, and bridges held movement` | 同一 SASH 运行不并发模型请求；预取跨切片；移动续持与释放回执 |
-| `a terminal prefetch SASH failure propagates instead of being retried` | 预取的解析失败是终止错误；观察/定时类失败可丢弃重试 |
-| `cold SASH tolerates eleven empty frames...` | `[HEAD]` 空步计数与 `no_input` 早停；`[工作区]` 对 SASH 不再早停的行为需另行验证 |
+| SASH 错误恢复与批次回归 | 区分两类 409；预取失败释放键鼠并换新帧；连续五次无效动作仍保留上下文并退避重试；换目标退出旧退避；第 24 批之后仍执行并接受反馈 |
+| 有界空动作回归 | SASH 在多个有效空动作块后仍可执行动作，耗尽调用步数后返回 `max_steps` |
 | `unified persistent cerebellum supports read-only observe mode with zero hardware input and preserves SASH KV across upgrade` `[工作区]` | 观察模式没有 `begin_execution`/`apply_slice`、没有键位变化；`stop_motor` 返回 `released:true`；升级执行后仍为同一 SASH 绑定 |
 
-### 6.3 已知断言冲突（静态核对）
+### 6.3 慢推理与上下文保留
 
-工作区删除了 SASH `/reset` 调用并改为稳定系统提示，但 `sash.test.mjs` 仍保留基线断言：
-
-- `sash.test.mjs:260`、`:326`、`:440`、`:482`、`:896` 仍断言 `/reset` 次数为 1 或 2；`:496` 断言请求序列只有 `/reset`。工作区实现不会发出该请求，按静态核对这些断言与实现不一致。
-- `sash.test.mjs:264-265`、`:331`、`:436-437`、`:597`、`:603` 仍断言系统提示包含具体目标；工作区稳定系统提示把目标放在 user 文本，系统提示只保留固定指令。按静态核对同样不一致。
-- 新观察测试 `:896` 的注释写「no second /reset」，但断言仍是 1 次；这不能作为「保留 KV」的已通过证据。
-
-这些是既有 SASH 测试与工作区候选实现的同步缺口，不是本文宣布的能力结论。主执行者已明确：既有 SASH 失败留作已知缺口，不因归档修复或重跑。
+- 回归让真实 HTTP 测试端点延迟超过 25 秒，核对常驻只读观察在同一请求中收到 `[DONE]`，全程零输入。另测在途只读推理可立即停止，以及有界调用按显式预算释放输入。
+- 目标切换和进入 Instant 时核对系统前缀保持一致，实际目标随图像进入 user 消息。预取结果只在匹配的代次下取用，正常运行和失败重试均保留服务端上下文。
 
 ### 6.4 未覆盖项
 
 - 观察模式在真实游戏窗口上的零输入、画面连续性和升级执行。
 - `update_goal` 执行↔观察热切换。
 - 直接 RPC `start_motor({mode:'observe'})` 在 `advise` 下的拒绝行为。
-- 观察模式 `[DONE]` 队列空时 Motor 继续运行后的收尾。
+- 观察模式在真实游戏窗口收到 `[DONE]` 后等待新目标，以及调用方交接的完整链路。
 - 预取与 `cerebellum_analyze` 并发时的 SASH 槽位延迟。
 - 多目标 DAG 的深层分叉、无人可推进、重复 `[DONE]` 和失败后重发。
 
@@ -439,7 +446,7 @@ HTN 回执常见字段：
 
 ### 7.1 目标与信号
 
-- **错误**：把多个阶段塞进一条 `instruction`，或用自然语言约定「做完再通知」。**正确**：用 `add_goal.goals` 建显式节点；能并行/分叉时写 `depends_on`；需要程序判断时写 `precondition`。
+- 每条 `instruction` 只描述一个可核验阶段。需要协调方看结果后再决定下一步时，只提交当前阶段。确定的自动推进才使用 `add_goal.goals`、`depends_on` 和程序可校验的 `precondition`。
 - **错误**：模型输出 `[DONE]` 就认为目标完成。**正确**：用取证帧、任务状态或可观察世界变化核验；`[DONE]` 只是 Control 的队列推进信号。
 - **错误**：用 `[FAIL]` 表示暂时卡住或等待。**正确**：`[FAIL]` 是终态，会清空整条链；需要指导用 `[HELP]`，暂时无输入让原生空闲/大脑处理。
 - **错误**：在 `[DONE]` 后继续对同一活动目标发动作并期待自动结束。**正确**：队列空时 Motor 仍在运行；显式 `reset_goal`、`clear_goal` 或 `stop_motor`。

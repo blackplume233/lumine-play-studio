@@ -50,6 +50,8 @@ flowchart TD
 
 控制权随会话和执行租约生效。多个调用方对同一执行提出更新时，按明确的当前操作者、目标版本和世界版本判定，拒绝已失效的请求。外部 Agent 的能力来自已授予的权限，切换会话、撤销、失焦和 `Ctrl+F12` 继续由 Control 与原生执行端执行各自的校验和释放。机器入口保留这些结果及调用来源，以便外部 Agent 和 CI 验证拒绝路径。
 
+Runner 在动作派发前处理常驻 SubBrain 的阶段反馈。完成、失败和求助均拦下同批动作。Control 根据队列与前置条件推进，或将反馈和帧编号交给协调方核验游戏终态。 [小脑反馈契约](../.memerig/spec/control/subbrain.md#34-失败完成与求助信号)
+
 ## 现状审视
 
 下表保留早期源码审视与演进方向，不是当前能力清单。后续已增加薄 CLI/RPC 目录、常驻 HTN、DAG 和并行分析；当前接口及主分支/工作区差异见 [SubBrain 契约](../.memerig/spec/control/subbrain.md)，提交与实机结果见[小脑迭代总档](subbrain-iterations.md)。
@@ -61,7 +63,7 @@ flowchart TD
 | 游戏适配 | CLI/MCP 已支持列出、导入和切换声明式预设。`Library` 校验标识、版本、内容和游戏上下文，`import_extension` 以本地文件路径为输入。 [导入工具](../services/mcp/src/operations.ts#L159) · [扩展库](../services/control/profiles.mjs#L202) | 当前入口覆盖清单导入。将候选检查、能力差异、无输入试跑、授权实机核验和启用拆成可组合操作，使 Agent 能独立完成适配验收。 |
 | 契约与授权 | 游戏工具已有共享 Schema 和校验器。其他操作的定义仍分布在 Kernel 路由、MCP Schema 和 CLI 参数处理。`set_autonomy`、`set_external_access`、`resolve_approval` 等当前限可信 UI。 [共享校验](../services/control/game-tools.mjs#L124) · [MCP 定义](../services/mcp/src/operations.ts#L114) · [Control 权限检查](../services/control/kernel.mjs#L1694) | 从游戏工具契约扩展到产品操作目录，明确谁可调用与所需授权。为受信自动化补齐授权工作流，并验证普通外部调用方仍无法自授权限。 |
 | 模块边界 | `lumine-win` 与 `lumine-obs` 已按进程分开。`Kernel` 同时编排目标、授权、会话、模型设置和回放；`SessionRuntime` 装配 Library、OBS、模型运维及 SASH。 [Kernel](../services/control/kernel.mjs#L418) · [会话装配](../services/control/session.mjs#L41) · [推理循环](../services/control/sash.mjs#L601) | 优先拆出能独立使用的目标运行、SubBrain、适配与取证边界。Control 收敛为操作入口与授权编排。模块可以同进程运行，进程隔离用于实际的生命周期、故障或系统权限边界。 |
-| 上下文与取证 | Planner 已覆盖资源装载和推理前上下文变换。Control、OBS 与 SASH 已记录事件、画面、模型动作和切片回执。 [Planner 上下文](../services/planner/main.mjs#L399) · [决策记录](../services/control/sash.mjs#L589) · [回放组装](../services/control/kernel.mjs#L1242) | 建立跨两层模型的完整输入输出追踪，用同一任务和请求标识连通监控。共享会话提供版本化事实，模型上下文按权限读取和重建。 |
+| 上下文与取证 | AgentBrain 管理会话上下文、黑板、按游戏保存的长期记忆及网页检索。Control、OBS 与 SASH 记录事件、画面、模型动作和切片回执。 [AgentBrain](../services/planner/brain/session-host.mjs) · [上下文处理](../services/planner/brain/context-ext.mjs) · [回放组装](../services/control/kernel.mjs#L1242) | 建立跨两层模型的完整输入输出追踪，用同一任务和请求标识连通监控。共享会话提供版本化事实，模型上下文按权限读取和重建。 |
 | 可测试性 | 仓库已有 Control 授权、SASH 在途更新、Planner 工具与 MCP 适配测试；MCP E2E 校验工具发现、只读响应和拒绝回执。 [Control 测试](../services/control/control.test.mjs) · [SASH 测试](../services/control/sash.test.mjs) · [MCP E2E](../services/mcp/e2e/run.mjs#L54) | 补齐通过公开入口完成的正向场景，以及同一生命周期由多个 SubBrain 实现通过的契约测试。以状态、事件和画面验收，覆盖超时、中止与失焦后的可观察结果。 |
 
 ## 实施顺序与验收

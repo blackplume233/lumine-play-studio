@@ -40,15 +40,16 @@
 - **授权生命周期与参数约束**：
   - `grant({session_id, grant_id, mode:"delegate"})` 对当前绑定会话持续有效。`duration_ms` 缺省或为 `null`，回执中的 `duration_ms`、`arm_ms` 及状态中的 `remaining_ms`、`arm_remaining_ms` 均为 `null`。等待前台与激活后的授权均无时限。
   - `once` 保留独立的等待激活和执行时限，只能消费一次。
-  - `max_steps` 范围 `[1, 40]`（默认 `12`），`max_seconds` 范围 `[1, 25]`（默认 `8`）；
+  - 有界 `execute_subgoal` 的 `max_steps` 范围为 `[1, 40]`（默认 `12`），`max_seconds` 范围为 `[1, 25]`（默认 `8`）。常驻 SASH 为每批独立提供 120 秒推理等待窗口，动作片仍按原生输入租约校验。
   - `delegate` 首次等待前台时为 `pending`，失焦释放输入并进入 `suspended`。目标再次满足前台、身份和完整性校验时，原生端自动激活同一授权。旧动作租约失效，后续动作重新核对 `world_epoch`。退出委托挡位、主动停止或结束会话、`Ctrl+F12`、切换或关闭目标都会收回授权。`/events` 连接关闭只清理订阅。单次操作等待前台超时只结束该请求。
   - `auto_focus` 默认开启，存入 `control-settings.json` 并广播至 `state.auto_focus`。授予委托后主动请求聚焦，动作开始前有界重试。关闭开关时等待目标回到前台，显式 `focus_game` 仍可使用。CLI/MCP 显式聚焦需要当前会话委托和 `allow_external`。Windows 未授予前台时不发键鼠，也不收回授权。
 - 原生聚焦在独立线程尝试激活目标。回退路径临时关联当前线程、前台窗口和目标窗口的输入队列，短轮询确认焦点，退出时解除关联。聚焦操作只调用窗口 API，物理键鼠仍走授权和前台校验。
-- **Runner 构造与节拍**：已提交基线 `e0c8657` 的系统提示包含当前目标，目标/模式变化可触发 SASH 重置；连续执行与后续批次按观测/推理耗时使用 200–360 ms 窗口。工作区候选改为同一游戏绑定复用系统提示、真实目标随 JPEG 提交、SASH 固定 200 ms/6 片且不主动调用 `/reset`；该候选尚未随归档提交，不能据此断言旧进程已保留全部帧。Adaptive Thinking 使用 `include_reasoning_context:true`，Instant 使用 `action_only:true`。服务端裁剪与容量独立于客户端重置策略。`openai_compat` 保留 200–360 ms 窗口和空步骤停止条件。详细版本、HTN 停滞处理和回归断言见 [SubBrain 契约](subbrain.md)。
+- **Runner 构造与节拍**：已提交基线 `e0c8657` 的系统提示包含当前目标，目标/模式变化可触发 SASH 重置；连续执行与后续批次按观测/推理耗时使用 200–360 ms 窗口。工作区同一游戏绑定复用系统提示，真实目标随 JPEG 提交，SASH 固定 200 ms/6 片。Adaptive Thinking 使用 `include_reasoning_context:true`，Instant 使用 `action_only:true`。服务端裁剪与容量独立于客户端重试策略。`openai_compat` 保留 200–360 ms 窗口和空步骤停止条件。版本差异、连续推理和退避重试详见 [SubBrain 契约](subbrain.md)。
 - **扩展提示**：预设可选 `lumine_profile`，`language` 为 `zh` 或 `en`，`game_name` 为显示名，`control_groups` 为 `{label,controls:string[]}` 数组，`gameplay_tips` 和 `safety_rules` 为文本数组。旧扩展继续提供 `lumine_prompt` 与 `controls`。编译器把快捷键和交互约定与运行模式拼接成系统提示。
 - 连续和有界执行都可在上一批首片成功后，基于更新取证帧发出一次下一批推理。同一运行的模型请求串行。取用结果前，连续执行核对新的 `begin_execution` 回执，有界执行核对上一批的 `end_execution` 回执。两条路径都校验运行代次、输入租约、世界与目标代次，以及当前指令。仅连续执行可请求续持，`movement_bridged` 来自实际原生回执。
 - 原生端只暂留已持有的 WASD 或方向键，立即释放其余键鼠。续持截止时间为 66 ms，由原生看门狗检查，下一批 `begin_execution` 和 `apply_slice` 也会检查截止时间。失焦、急停、撤销、语义抢占、暂停或代次变化释放暂留键。下一批仍需重新通过全部输入检查。
 - **定时按键**：`keys` 为 1–4 个互异的游戏键名，修饰键按调用顺序先按，`duration_ms` 范围为 1–3000。`expected_epoch` 必须来自本次观察。原生占用 `semantic_ui` 租约期间拒绝 Motor 写入，并按单调时钟释放。前台、热键、授权、租约和世界代次均参与熔断。`input_sent` 表明是否实际发过键，`released` 表明是否成功松键。完整执行返回 `held_ms`；动作之后再获取画面并报告 `after_frame_id` 或取证错误。
+- `ui_hold_keys` 还接受单独的 `lmb`、`rmb` 或 `mmb`。原生端要求光标隐藏、交互模式为 `3d_camera`，按下前确认系统指针所在的根窗口是已绑定游戏。按键保持和释放走同一定时租约，不移动或解锁光标。鼠标键不可加入键盘组合或 `ui_sequence` 的 `hold` 步骤。
 - **热键双保险**：Tauri `hotkey.rs` 注册 `Ctrl+F12` 并向 Control 请求停止。`lumine-win` 独立维护约 20 ms 的物理热键与焦点看门狗。
 - **三层输入边界**：`HardwareInputDriver` 负责原语与释放，`InputArbiter` 管理 `motor` / `semantic_ui` 租约，`SemanticActionExecutor` 负责复合事务及 OBS 图像核验。`GameContext` 提供静态配置、客户区、交互模式及代次。网络、剪贴板及审计磁盘 I/O 在输入安全锁之外执行。
 - **两个代次**：`runtime.world_epoch` 随交互模式、客户区、窗口、失焦、卡滞或已核验的语义结果更新。`goal_register.goal_epoch` 随指令热更新递增。推理在途遇到新世界版本、新目标或租约变化时丢弃旧切片。系统提示的缓存与目标注入位置须按 [SubBrain 版本边界](subbrain.md#版本与证据边界)核对；它们与原生目标代次不是同一机制。
@@ -66,7 +67,7 @@
 | 本机 RPC 令牌缺失或无效 | HTTP 401，`unauthenticated`，`input_sent: false` |
 | 审批标识不匹配、已处理或会话切换 | HTTP 409，`stale_approval`，`input_sent: false` |
 | 执行过程中失焦、按 `Ctrl+F12` 或端点切换 | 中止循环、清空 `self.held`，返回 `stop_reason: "focus_lost" \| "revoked"`，`input_sent` 如实反映中断前已发片段 |
-| 模型响应无法解析动作块 | 抛 `parse_error`，零动作发送 |
+| 模型响应无法解析动作块 | 本批零动作发送；SASH Runner 在调用预算内退避，重新取帧并保留模型上下文 |
 | 模型诊断、切片未获发送或只执行部分提议 | `phase: "step"` 决策事件独立记录模型 `actions` 与实际 `slices` 回执，零发送时保留真实 `input_sent: false` |
 | Pi 停止执行后重新委派，当前委托仍有效 | 保留相同 `grant_id`，重新读取画面和代次后执行新请求 |
 | `diagnostic=True`（`model_test`） | 最多推理 1 帧，`steps_executed = 1`，`input_sent = false`，`slices = []` |
@@ -74,6 +75,7 @@
 | 定时按键在第一键之前被拒绝 | 返回具体错误，`input_sent: false` |
 | 定时按键在部分或全部按下之后被中断 | 保留错误码、`input_sent: true`、`released`，由原生安全路径释放输入 |
 | `action_unverified` 或其他可恢复的语义错误 | 释放语义租约，保留委托和 Goal。已发输入的回执保留错误码、实际 `input_sent` 及可用的动作后帧。Pi 可重新观察并选择下一步。 |
+| 在光标可见的界面请求大世界鼠标保持 | `scene_mouse_unavailable`，零输入 |
 | 语义安全围栏命中或原生输入安全熔断 | 释放语义租约并按事件触发交接。会话审计记录实际 `accepted_primitives`。 |
 
 ### 5. Good/Base/Bad Cases
@@ -83,6 +85,7 @@
 - **Bad**：外部脚本直接 POST `/rpc` 触发 `execute_subgoal` 但未开启 `allow_external` → 直接被 403 拒绝且写审计日志，零键鼠发送。
 - **连续执行示例**：取得 `get_game_context().runtime.world_epoch` 后调用 `start_motor({instruction, expected_epoch})`。看到下一阶段画面时，读取新 `world_epoch` 并传给 `update_goal({instruction, expected_epoch})`。过期请求需重新观察。
 - **定时按键示例**：开阔方向已确认时，`ui_hold_keys({keys:["w"], duration_ms:1200, expected_epoch})` 一次完成按下和释放。使用返回的画面确认角色位移，画面变化本身不能证明每日任务计分。
+- **场景鼠标示例**。在池边装备鱼竿、面向水面并确认光标隐藏后，使用 `ui_hold_keys({keys:["lmb"], duration_ms:150, expected_epoch})`，再看动作后的画面是否出现鱼线或浮标。
 - **时间轴 Action**：每个实时及回放 `decision` 步骤记录 `request_id`、可选 `motor_id`、`instruction`、`thought`、`cursor_frame`、`actions`、`slices`、`frame_id` 和真实的 `input_sent`。原始回复脱敏后在时间轴最多显示 800 字符，按需查看完整决策。诊断可有六段提议和零段回执。
 - **Pi 的语义工具**：提供给模型的 Schema 省略 `session_id`，由 Control 固定当前绑定。语义工具回执按 `after_frame_id` 精确读取该会话的归档帧。视觉模型获得 JPEG 和帧编号；缺失时保留实际回执与 `after_frame_error`。`inspect_recent_decisions` 同时读取持续执行的 `motor_slice` 步骤和有界请求的汇总。
 - 桌面聊天按当前会话和 `run_id` 展示外部 CLI/MCP 目标、Pi 的中间思考与回复、工具调用及结果。用 `tool_call_id` 连接工具，执行步骤还带 `request_id` 或 `motor_id`。规划用 `goal_checkpoint` 保存跨屏路线，`execute_subgoal` 与 `start_motor` 接收当前阶段动作与视觉停止条件。
@@ -95,6 +98,7 @@
 - 战术继续的跨层回归由 `node --test services/planner/tool-registration.test.mjs services/control/control.test.mjs` 验证。带参数或多工具的继续提议交接，过期提议被更新事件替代，有效提议只恢复同一个 Motor 的战术暂停，无语义输入。
 - 节拍回归覆盖预取帧晚于上一批首片、一次仅有一个推理请求、目标更新丢弃旧批、急停后零后续输入及有界调用的顺序。原生 `lumine-win` 测试覆盖暂留的键范围、截止时间和租约检查。实机节拍取相邻原生回执的时间戳，并按组内和组间分别计算。
 - 基线的慢 Runner 回归使用约 445 ms 的取帧与推理验证 360 ms 窗口上限及实际片长；工作区固定 SASH 200 ms 的候选应按对应协议核对，不把旧 360 ms 断言失败直接当成执行正确。定时按键回归覆盖审批、过期代次、部分执行回执、租约抢占、失焦、急停、授权到期和 1200 ms 截止。
+- 场景鼠标回归覆盖 UI 模式零输入，以及相机模式鼠标键按下和释放且指针不移动。
 - `python tools/studio-external-e2e.py` 启动真实 Tauri 工作台，使用该实例发布的锁文件检查外部授权、同一 Pi 运行的原生聊天回复以及只读测试的零输入回执。
 
 ### 7. Known Tech Debt & AI-Friendly Guardrails（现状债务与防错边界）
@@ -107,6 +111,7 @@
 
 - **错误**：在 OS 授权之外增加可写通道，或者持有输入安全锁等待 HTTP、OBS、模型和剪贴板 I/O。
 - **正确**：把编排和协议留在 Node，把身份、焦点、租约、代次与输入留在原生执行端。每一批只能使用与其观测和租约匹配的片段。
+- `ui_click` 用于有可见控件的点位。大世界工具动作使用 `ui_hold_keys` 的单个鼠标键。
 
 ## Scenario: 持久 Goal 与后台 Task
 

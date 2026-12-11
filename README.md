@@ -83,6 +83,7 @@ MCP 客户端可配置标准 stdio 或本机 Streamable HTTP。完整工具、�
 | assistant-ui / AG-UI | 0.15.38 / 1.0.5。 [assistant-ui](https://www.assistant-ui.com/) · [AG-UI](https://github.com/ag-ui-protocol/ag-ui) |
 | 官方 MCP TypeScript SDK | 1.32.2。 [源码](https://github.com/modelcontextprotocol/typescript-sdk) |
 | Pi SDK | 0.74.0，MIT。 [源码](https://github.com/earendil-works/pi) |
+| Undici | 7.30.5，MIT。 [源码与许可](https://github.com/nodejs/undici) |
 | Lumine 2 | `149cc3e`，Apache-2.0。 [源码与许可](https://github.com/LumineResearch/Lumine2) |
 | Node.js | 22.17.1，MIT 与第三方声明。 [许可](https://github.com/nodejs/node/blob/v22.17.1/LICENSE) |
 | Python | 供打包和旧版回归测试使用。 [许可](https://docs.python.org/3.13/license.html) |

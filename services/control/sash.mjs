@@ -1,3 +1,4 @@
+// SASH protocol adapted from LumineResearch/Lumine2 at 149cc3e (Apache-2.0).
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ACTION_FPS, NUM_CHUNK, parseActionOutput, parseCerebellumSignal } from './action-protocol.mjs';
@@ -14,6 +15,7 @@ const CANCELLED = new Set(['stale_session', 'stale_motor', 'revoked', 'input_not
 const OBSERVATION_MS = 2000;
 const OBSERVATION_RETRY_MS = 80;
 const NATIVE_TIMEOUT_MS = 1500;
+const SASH_MOTOR_TURN_MS = 120_000;
 const BRIDGE_GRACE_MS = 66;
 const PREFETCH_MARGIN_MS = 25;
 const PREFETCH_MIN_MS = 80;
@@ -24,6 +26,10 @@ const BASE_WINDOW_MS = NUM_CHUNK * 1000 / ACTION_FPS;
 const MAX_WINDOW_MS = 360;
 const COLD_IDLE_STEPS = 12;
 const ACTIVE_IDLE_STEPS = 4;
+const RETRY_INITIAL_MS = 250;
+const RETRY_MAX_MS = 2000;
+const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND',
+  'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 const MOVEMENT_KEYS = new Set(['w', 'a', 's', 'd', 'left', 'up', 'right', 'down']);
 const BRIDGE_REJECTION = /bridge|movement|unsupported|unknown|invalid/i;
 const IDLE = { keys: [], held: [], dx: 0, dy: 0, wheel: 0, accepted: false, input_sent: false };
@@ -62,22 +68,53 @@ async function callApi(api, route, payload, timeout, signal) {
   const headers = { 'Content-Type': 'application/json' };
   if (api.api_token) headers.Authorization = `Bearer ${api.api_token}`;
   const deadline = AbortSignal.timeout(Math.max(1, Math.ceil(timeout)));
-  const response = await fetch(api.endpoint + route, {
-    method: payload === undefined ? 'GET' : 'POST', headers, redirect: 'error',
-    body: payload === undefined ? undefined : JSON.stringify(payload),
-    signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw Object.assign(new Error(`HTTP Error ${response.status}: ${response.statusText}`.trim()), { status: response.status });
+  const requestSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
+  try {
+    const response = await fetch(api.endpoint + route, {
+      method: payload === undefined ? 'GET' : 'POST', headers, redirect: 'error',
+      body: payload === undefined ? undefined : JSON.stringify(payload), signal: requestSignal,
+    });
+    if (!response.ok) {
+      const { status } = response;
+      let modelSlotBusy = false;
+      if (status === 409 && api.protocol === 'lumine_sash') {
+        const body = await response.text();
+        modelSlotBusy = /model inference slot is busy/i.test(body);
+      } else {
+        await response.body?.cancel();
+      }
+      throw Object.assign(new Error(`HTTP Error ${status}: ${modelSlotBusy ? 'Model inference slot is busy' : response.statusText}`.trim()), {
+        status, modelSlotBusy, retryable: status === 408 || status === 429 || modelSlotBusy || (status >= 500 && status < 600),
+      });
+    }
+    return await response.json();
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof SyntaxError) {
+      throw Object.assign(new Error('推理服务返回无效 JSON'), { retryable: true });
+    }
+    const { cause } = error;
+    if (deadline.aborted || TRANSIENT_NETWORK_CODES.has(cause?.code)
+      || (cause instanceof AggregateError && cause.errors.some(({ code }) => TRANSIENT_NETWORK_CODES.has(code)))) {
+      throw Object.assign(new Error(error.message, { cause: error }), { name: error.name, retryable: true });
+    }
+    throw error;
   }
-  return response.json();
 }
 
 function remaining(deadline) {
   const milliseconds = deadline - performance.now();
   if (milliseconds <= 0) throw new Stopped('max_seconds');
   return milliseconds;
+}
+
+function nextRetryDelay(previous) {
+  return previous ? Math.min(previous * 2, RETRY_MAX_MS) : RETRY_INITIAL_MS;
+}
+
+async function waitForRetry(milliseconds, deadline, signal) {
+  await delay(Math.min(milliseconds, remaining(deadline)), undefined, { signal });
+  remaining(deadline);
 }
 
 function round(seconds) { return Math.round(seconds * 1000) / 1000; }
@@ -127,16 +164,19 @@ function stoppedByNative(receipt, continuous) {
 
 function options(fields, api, diagnostic) {
   const instruction = diagnostic ? 'Observe only. Do not send input.' : fields.instruction;
+  const observeOnly = !diagnostic && fields.mode === 'observe';
   const maxSteps = diagnostic ? 1 : fields.max_steps ?? 12;
   const maxSeconds = diagnostic ? 75 : fields.max_seconds ?? 8;
-  const thinking = diagnostic ? 'instant' : fields.thinking_mode ?? api.thinking_mode;
+  const thinking = diagnostic ? 'instant' : observeOnly ? 'adaptive' : (fields.thinking_mode ?? api.thinking_mode);
   if (typeof instruction !== 'string' || !instruction.trim() || [...instruction].length > 2000
       || !Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 40 || !Number.isFinite(maxSeconds)
       || maxSeconds < 1 || (!diagnostic && maxSeconds > 25) || !['adaptive', 'instant'].includes(thinking)
+      || (fields.mode !== undefined && !['execute', 'observe'].includes(fields.mode))
       || (fields.reset !== undefined && typeof fields.reset !== 'boolean')) {
     return { code: 'invalid_argument', error: '短时指令、执行时限或思考模式无效', input_sent: false };
   }
-  return { instruction, maxSteps, maxSeconds, actionOnly: thinking === 'instant' };
+  const configuredActionOnly = thinking === 'instant';
+  return { instruction, maxSteps, maxSeconds, observeOnly, configuredActionOnly, actionOnly: observeOnly ? false : configuredActionOnly };
 }
 
 function traceIds({ run_id, tool_call_id, goal_id }) {
@@ -173,7 +213,6 @@ export class SashRunner {
   #api = { ...DEFAULT_API };
   #run;
   #generation = 0;
-  #resetFor;
   #resolvedModel;
   #sash = null;
   #sashSignature;
@@ -204,7 +243,6 @@ export class SashRunner {
 
   cancel(reason = 'revoked', { abortRequest = false } = {}) {
     this.#generation++;
-    this.#resetFor = undefined;
     const run = this.#run;
     if (!run) return;
     this.#cancelRun(run, reason);
@@ -237,6 +275,7 @@ export class SashRunner {
     const focusLost = reason === 'focus_lost';
     run.controller.abort(new Stopped(focusLost ? 'focus_lost' : 'revoked',
       focusLost ? '游戏窗口失去前台焦点' : '执行请求已取消，迟到动作未发送'));
+    run.feedback?.resolve();
   }
 
   #onNative(record) {
@@ -315,12 +354,13 @@ export class SashRunner {
     const settings = options(fields, this.#api, diagnostic);
     if (settings.code) return settings;
     const httpAbort = new AbortController();
-    const { session_id, grant_id, expected_epoch, reset } = fields;
-    const run = { session_id, grant_id, expected_epoch, reset,
+    const { session_id, grant_id, expected_epoch } = fields;
+    const run = { session_id, grant_id, expected_epoch,
       request_id: motorId ?? fields.request_id ?? randomUUID(), motor_id: motorId,
       diagnostic, controller: new AbortController(), binding, api: this.#api, generation: this.#generation,
       httpAbort, requestSignal: fields.signal ? AbortSignal.any([httpAbort.signal, fields.signal]) : httpAbort.signal,
       settled: Promise.withResolvers(), trace: traceIds(fields), motorTraces: motorId ? new Map() : undefined,
+      recoveryController: motorId ? new AbortController() : undefined,
       timing: {}, ...settings };
     this.#run = run;
     return run;
@@ -351,9 +391,25 @@ export class SashRunner {
     if (run.code) return run;
     let launched = false;
     try {
+      if (run.observeOnly) {
+        run.nativeSubmitted = false;
+        run.currentInstruction = fields.instruction;
+        run.goalEpoch = 1;
+        run.paused = false;
+        run.motorTraces.set(run.goalEpoch, run.trace);
+        launched = true;
+        void this.#infer(run).catch((error) => this.#emit({ type: 'error', session_id: run.session_id, error: error.message }))
+          .finally(() => {
+            if (this.#run === run) this.#run = undefined;
+            run.settled.resolve();
+          });
+        return { state: 'running', mode: 'observe', motor_id: motorId, goal_epoch: run.goalEpoch, input_sent: false, read_only: true };
+      }
       const result = await this.#native.request('start_motor', { ...fields, motor_id: motorId }, timeout);
       if (result.code || result.error) return result;
-      run.motorTraces.set(result.goal_register?.goal_epoch ?? result.goal_epoch, run.trace);
+      run.nativeSubmitted = true;
+      run.goalEpoch = result.goal_register?.goal_epoch ?? result.goal_epoch;
+      run.motorTraces.set(run.goalEpoch, run.trace);
       this.#syncClock(run, result.elapsed);
       launched = true;
       void this.#infer(run).catch((error) => this.#emit({ type: 'error', session_id: run.session_id, error: error.message }))
@@ -373,9 +429,45 @@ export class SashRunner {
   async #motorOperation(op, fields, timeout) {
     const run = this.#run;
     if (run && (op === 'update_goal' || op === 'pause_motor') && run.prefetch) run.prefetch.discarded = true;
+    if (run && !run.nativeSubmitted && (!fields.motor_id || run.motor_id === fields.motor_id)) {
+      if (op === 'update_goal') {
+        if (fields.mode === 'execute') {
+          return { code: 'mode_upgrade_required', error: '从只读观察切换为执行模式需要获取输入授权并重启执行通道', input_sent: false };
+        }
+        run.currentInstruction = fields.instruction;
+        run.goalEpoch = (run.goalEpoch ?? 1) + 1;
+        run.recoveryController.abort();
+        run.recoveryController = new AbortController();
+        run.motorTraces.set(run.goalEpoch, traceIds(fields));
+        run.feedback?.resolve();
+        return { state: run.paused ? 'paused' : 'running', mode: 'observe', motor_id: run.motor_id, goal_epoch: run.goalEpoch, input_sent: false, read_only: true };
+      }
+      if (op === 'pause_motor') {
+        run.paused = fields.paused !== false;
+        run.recoveryController.abort();
+        run.recoveryController = new AbortController();
+        return { state: run.paused ? 'paused' : 'running', mode: 'observe', motor_id: run.motor_id, input_sent: false };
+      }
+      if (op === 'stop_motor') {
+        this.#cancelRun(run, 'revoked');
+        run.httpAbort.abort(run.controller.signal.reason);
+        await run.settled.promise;
+        return { state: 'stopped', mode: 'observe', motor_id: run.motor_id, input_sent: false, released: true };
+      }
+    }
     const result = await this.#native.request(op, fields, timeout);
+    if (run?.motor_id && run.motor_id === fields.motor_id && (op === 'pause_motor' || op === 'update_goal') && !result.code && !result.error) {
+      run.recoveryController.abort();
+      run.recoveryController = new AbortController();
+    }
     if (op === 'update_goal' && !result.code && !result.error && run?.motor_id && run.motor_id === fields.motor_id) {
-      run.motorTraces.set(result.goal_register?.goal_epoch ?? result.goal_epoch, traceIds(fields));
+      if (fields.mode === 'observe' || fields.mode === 'execute') {
+        run.observeOnly = fields.mode === 'observe';
+        run.actionOnly = run.observeOnly ? false : run.configuredActionOnly;
+      }
+      run.goalEpoch = result.goal_register?.goal_epoch ?? result.goal_epoch;
+      run.motorTraces.set(run.goalEpoch, traceIds(fields));
+      run.feedback?.resolve();
     }
     if (op === 'stop_motor' && !result.code && !result.error && run?.motor_id && run.motor_id === fields.motor_id) {
       this.#cancelRun(run, 'revoked');
@@ -419,8 +511,22 @@ export class SashRunner {
     return { ...receipt, bridge_requested: bridgeMovement, movement_bridged: bridged, bridge_rejected: rejected };
   }
 
-  async #motorBatch(run, requestId) {
+  async #motorBatch(run, requestId, stepNumber = 1) {
     const signal = run.controller.signal;
+    if (run.feedback) {
+      await run.feedback.promise;
+      run.feedback = undefined;
+      signal.throwIfAborted();
+    }
+    if (!run.nativeSubmitted) {
+      while (run.paused) {
+        signal.throwIfAborted();
+        await delay(100, undefined, { signal });
+      }
+      if (stepNumber > 1) await delay(250, undefined, { signal });
+      signal.throwIfAborted();
+      return { instruction: run.currentInstruction, world_epoch: undefined, goal_epoch: run.goalEpoch, observe_only: true };
+    }
     for (;;) {
       signal.throwIfAborted();
       const receipt = await this.#begin(run, requestId);
@@ -465,6 +571,7 @@ export class SashRunner {
   }
 
   #prompt(run, instruction) {
+    if (run.api.protocol === 'lumine_sash') return this.#sashPrompt(run.binding);
     const mode = run.actionOnly ? 'instant' : 'adaptive';
     const historyRounds = this.#sash?.reasoning_history_rounds ?? 15;
     const cached = run.binding.compiled;
@@ -472,6 +579,14 @@ export class SashRunner {
     const prompt = compileLuminePrompt({ ...run.binding.preset, mode, instruction, historyRounds });
     run.binding.compiled = { mode, instruction, historyRounds, prompt };
     return prompt;
+  }
+
+  #sashPrompt(binding) {
+    return binding.sashPrompt ??= compileLuminePrompt({
+      ...binding.preset,
+      instruction: '以最新画面随附的指令为当前目标，结合此前连续画面和动作判断进度。',
+      historyRounds: this.#sash?.reasoning_history_rounds ?? 15,
+    });
   }
 
   async #withSashSlot(api, fn) {
@@ -484,33 +599,9 @@ export class SashRunner {
     finally { resolve(); }
   }
 
-  async #resetSash(api, deadline, signal) {
-    for (;;) {
-      try {
-        await callApi(api, '/reset', {}, remaining(deadline), signal);
-        break;
-      } catch (error) {
-        if (error.status !== 409) throw error;
-        await delay(Math.min(80, remaining(deadline)), undefined, { signal });
-      }
-    }
-  }
-
   async #prepareModel(run, deadline) {
     const { api } = run;
-    const generation = `${run.generation}:${run.session_id}:${run.grant_id}`;
-    if (api.protocol === 'lumine_sash') {
-      // SASH validates action-only history before it checks for a new system prompt.
-      if (run.diagnostic || run.reset || this.#resetFor?.generation !== generation
-          || (run.actionOnly && !this.#resetFor.actionOnly)) {
-        this.#resetFor = undefined;
-        // A disconnected client can leave one decode holding the SASH request slot.
-        await this.#withSashSlot(api, () => this.#resetSash(api, deadline, run.requestSignal));
-        run.controller.signal.throwIfAborted();
-      }
-      if (!run.diagnostic) this.#resetFor = { generation, actionOnly: run.actionOnly };
-      return undefined;
-    }
+    if (api.protocol === 'lumine_sash') return undefined;
     if (api.model || this.#resolvedModel) return api.model || this.#resolvedModel;
     const response = await callApi(api, chatPath(api.endpoint, '/models'), undefined, remaining(deadline), run.requestSignal);
     run.controller.signal.throwIfAborted();
@@ -545,12 +636,11 @@ export class SashRunner {
       const deadline = performance.now() + 45_000;
       const response = await this.#withSashSlot(api, async () => {
         if (api.protocol === 'lumine_sash') {
-          this.#resetFor = undefined;
-          await this.#resetSash(api, deadline, fields.signal);
-          const payload = { messages, max_tokens: 512, include_reasoning_context: true };
-          const res = await callApi(api, chatPath(api.endpoint, '/chat/completions'), payload, remaining(deadline), fields.signal);
-          this.#resetFor = undefined;
-          return res;
+          messages[0].content = this.#sashPrompt(binding);
+          content.push({ type: 'text', text: prompt });
+          return callApi(api, chatPath(api.endpoint, '/chat/completions'), {
+            messages, max_tokens: 512, include_reasoning_context: true,
+          }, remaining(deadline), fields.signal);
         }
         const model = api.model || this.#resolvedModel || await (async () => {
           const models = await callApi(api, chatPath(api.endpoint, '/models'), undefined, remaining(deadline), fields.signal);
@@ -642,6 +732,7 @@ export class SashRunner {
   }
 
   #actionWindow(run) {
+    if (run.api.protocol === 'lumine_sash') return BASE_WINDOW_MS;
     if (!run.motor_id && run.timing.request_ms === undefined) return BASE_WINDOW_MS;
     const { observe_ms, request_ms } = this.#timing(run);
     return Math.round(bounded(observe_ms + request_ms + WINDOW_HEADROOM_MS, BASE_WINDOW_MS, BASE_WINDOW_MS, MAX_WINDOW_MS));
@@ -651,6 +742,7 @@ export class SashRunner {
     const content = [{ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${before.image}` } }];
     const messages = [{ role: 'system', content: prompt }, { role: 'user', content }];
     if (run.api.protocol === 'lumine_sash') {
+      content.push({ type: 'text', text: instruction });
       return { messages, max_tokens: 512, include_reasoning_context: !run.actionOnly,
         ...(run.actionOnly && { action_only: true }) };
     }
@@ -699,7 +791,7 @@ export class SashRunner {
         const response = await this.#withSashSlot(run.api, () => callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
           this.#payload(run, prompt, model, frame, instruction, actionWindow), remaining(deadline), signal));
         const request_ms = performance.now() - prefetch.requestAt;
-        const raw = response.choices?.[0]?.message?.content;
+        const raw = response?.choices?.[0]?.message?.content;
         Object.assign(prefetch.attempt, { response, raw, request_ms });
         let parsed;
         try { parsed = parseActionOutput(raw); }
@@ -737,8 +829,7 @@ export class SashRunner {
       && prefetch.expected.instruction === instruction;
     if (!current) return undefined;
     if (prefetch.error) {
-      // A failed SASH turn for the still-current epochs is a normal terminal inference error.
-      // Observation misses and timing aborts are speculatively retried on a fresh frame instead.
+      // Inference failures for the current checkpoint use the same recovery path as canonical requests.
       if (!terminalPrefetchError(prefetch.error)) return undefined;
       if (prefetch.attempt) prefetch.error.attempt = prefetch.attempt;
       throw prefetch.error;
@@ -792,10 +883,10 @@ export class SashRunner {
     let afterElapsed = this.#elapsed(run.binding);
     let boundedCheckpoint = boundedAdmission;
     let idleSteps = 0;
-    let consecutiveIdle = 0;
-    let lastRecoveryAt = 0;
-    let lastInstruction = run.instruction;
     let activitySeen = false;
+    const recoverSash = run.api.protocol === 'lumine_sash' && !run.diagnostic;
+    let recoveryScope;
+    let retryMs = 0;
     let prefetch;
     try {
       signal.throwIfAborted();
@@ -803,32 +894,24 @@ export class SashRunner {
       for (let number = 1; continuous || number <= run.maxSteps; number++) {
         signal.throwIfAborted();
         const requestId = continuous ? `${run.motor_id}:${number}` : run.request_id;
-        const admission = continuous ? await this.#motorBatch(run, requestId) : boundedCheckpoint;
-        const instruction = continuous ? admission.instruction : run.instruction;
-        if (instruction !== lastInstruction) {
-          lastInstruction = instruction;
-          consecutiveIdle = 0;
-        }
-        if (continuous && !run.actionOnly && run.api.protocol === 'lumine_sash'
-            && consecutiveIdle >= 5 && performance.now() - lastRecoveryAt >= 4000) {
-          lastRecoveryAt = performance.now();
-          consecutiveIdle = 0;
-          if (prefetch) {
-            prefetch.discarded = true;
-            prefetch.controller.abort(new Stopped('prefetch_discarded', '冷启动重置，丢弃预取'));
-            await prefetch.promise.catch(() => {});
-            if (run.prefetch === prefetch) run.prefetch = undefined;
-            prefetch = undefined;
-          }
-          this.#resetFor = undefined;
-          await this.#prepareModel(run, deadline);
-        }
+        const admission = continuous ? await this.#motorBatch(run, requestId, number) : boundedCheckpoint;
+        const observeOnly = Boolean(run.observeOnly || admission?.observe_only);
+        const rawInstruction = continuous ? admission.instruction : run.instruction;
+        const instruction = observeOnly
+          ? `${rawInstruction}\n[只读观察 Goal：零键鼠输入。请结合连续画面在 <|thought_start|>...<|thought_end|> 中清晰汇报场景状态、变化与线索，观察明确后用 [DONE] <摘要> 完成]`
+          : rawInstruction;
         const trace = continuous ? run.motorTraces.get(admission.goal_epoch) ?? run.motorTraces.get(undefined) : run.trace;
+        const scope = run.recoveryController?.signal;
+        if (scope !== recoveryScope) {
+          recoveryScope = scope;
+          retryMs = 0;
+        }
         if (continuous) {
           for (const epoch of run.motorTraces.keys()) if (epoch < admission.goal_epoch) run.motorTraces.delete(epoch);
         }
         const started = performance.now();
-        if (continuous) deadline = started + run.maxSeconds * 1000;
+        const sashMotor = continuous && run.api.protocol === 'lumine_sash';
+        if (continuous) deadline = started + (sashMotor ? SASH_MOTOR_TURN_MS : run.maxSeconds * 1000);
         let step;
         let failure;
         let idle;
@@ -874,22 +957,27 @@ export class SashRunner {
             Object.assign(result, { raw, submitted: true, finish_reason: response.choices?.[0]?.finish_reason,
               usage: response.usage, server_latency_ms: response._latency_ms });
           } else {
-            if (run.api.protocol === 'lumine_sash') await this.#prepareModel(run, deadline);
             actionWindow = this.#actionWindow(run);
             const requestedAt = performance.now();
-            response = await this.#withSashSlot(run.api, () => callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
-              this.#payload(run, prompt, model, before, instruction, actionWindow), remaining(deadline), run.requestSignal));
+            response = await this.#withSashSlot(run.api, () => {
+              signal.throwIfAborted();
+              if (scope?.aborted) throw new Stopped('step_superseded');
+              return callApi(run.api, chatPath(run.api.endpoint, '/chat/completions'),
+                this.#payload(run, prompt, model, before, instruction, actionWindow), remaining(deadline), run.requestSignal);
+            });
             requestMs = performance.now() - requestedAt;
             step.request_ms = millis(requestMs);
-            const choice = response.choices?.[0];
+            const choice = response?.choices?.[0];
             raw = choice?.message?.content;
             Object.assign(result, { raw, submitted: true, finish_reason: choice?.finish_reason,
-              usage: response.usage, server_latency_ms: response._latency_ms });
+              usage: response?.usage, server_latency_ms: response?._latency_ms });
             step.raw = raw;
             try { parsed = parseActionOutput(raw); }
             catch (error) { throw new Stopped('parse_error', error.message); }
           }
+          if (scope?.aborted) throw new Stopped('step_superseded');
           step.actions = result.actions = parsed.actions;
+          retryMs = 0;
           step.thought = parsed.thought;
           if (parsed.thought && !run.actionOnly) step.thoughts.push(parsed.thought);
           step.action_window_ms = actionWindow;
@@ -898,23 +986,26 @@ export class SashRunner {
           sampleTiming(run.timing, 'request_ms', requestMs);
           signal.throwIfAborted();
           remaining(deadline);
+          step.cerebellum_signal = parseCerebellumSignal(step.thought) ?? undefined;
           const proposedInput = step.actions.some(([motion, keys]) => keys.length || motion.some(Boolean));
           const cursorMove = !continuous && Boolean(before.cursor_frame)
             && step.actions.some(([motion]) => motion[0] !== 0 || motion[1] !== 0);
           const idleLimit = activitySeen ? ACTIVE_IDLE_STEPS : COLD_IDLE_STEPS;
-          const startPrefetch = run.diagnostic || cursorMove || this.#diagPending > 0 || (!continuous && number >= run.maxSteps) ? undefined : (first) => {
-            if (performance.now() >= deadline || (!continuous && idleSteps + 1 >= idleLimit
+          const startPrefetch = run.diagnostic || observeOnly || cursorMove || this.#diagPending > 0 || (!continuous && number >= run.maxSteps) ? undefined : (first) => {
+            if (performance.now() >= deadline || (!continuous && !recoverSash && idleSteps + 1 >= idleLimit
               && !proposedInput && !parsed.thought && !first.input_sent)) return;
             const timing = this.#timing(run);
             const lead = Math.min(PREFETCH_MAX_MS, Math.max(PREFETCH_MIN_MS,
               timing.observe_ms + timing.request_ms + PREFETCH_MARGIN_MS));
-            prefetch = this.#prefetch(run, { model, before, instruction, admission, deadline,
-              floorElapsed: first.elapsed,
-              startAfter: Math.max(0, actionWindow - lead) });
+            const startAfter = Math.max(0, actionWindow - lead);
+            const prefetchDeadline = sashMotor ? performance.now() + startAfter + SASH_MOTOR_TURN_MS : deadline;
+            prefetch = this.#prefetch(run, { model, before, instruction, admission, deadline: prefetchDeadline,
+              floorElapsed: first.elapsed, startAfter });
           };
-          if (!run.diagnostic) await this.#slices(run, step, admission, deadline, startPrefetch);
+          if (!run.diagnostic && !observeOnly && !(continuous && step.cerebellum_signal)) {
+            await this.#slices(run, step, admission, deadline, startPrefetch);
+          }
           idle = !step.input_sent && !proposedInput;
-          consecutiveIdle = idle ? consecutiveIdle + 1 : 0;
           if (!continuous) {
             if (!idle || parsed.thought) {
               activitySeen = true;
@@ -924,6 +1015,7 @@ export class SashRunner {
         } catch (error) {
           if (!step && error.attempt) {
             const { frame } = error.attempt;
+            lastFrame = Math.max(lastFrame, frame.frame_id);
             step = { ...trace, request_id: requestId, submission_session_id: run.session_id, instruction,
               step: number, frame: frame.file, frame_id: frame.frame_id, elapsed: frame.elapsed,
               cursor_frame: frame.cursor_frame, prompt: error.attempt.prompt,
@@ -939,13 +1031,17 @@ export class SashRunner {
           }
           failure = error.reason === 'observation_unavailable' && performance.now() >= deadline
             ? new Stopped('max_seconds') : error;
+          if (scope?.aborted && (failure.retryable || failure.reason === 'parse_error' || failure.status !== undefined)) {
+            failure = new Stopped('step_superseded');
+          }
         }
         if (failure && prefetch) prefetch.discarded = true;
-        const bridge = !failure && this.#shouldBridge(run, prefetch, step, deadline);
-        if (!run.diagnostic) {
+        const reporting = continuous && step?.cerebellum_signal;
+        const bridge = !failure && !reporting && !observeOnly && this.#shouldBridge(run, prefetch, step, deadline);
+        if (!run.diagnostic && !observeOnly) {
           const releasedAt = performance.now();
           try {
-            const release = await this.#release(run, requestId, false, continuous && !failure ? idle : undefined,
+            const release = await this.#release(run, requestId, false, continuous && !failure && !reporting ? idle : undefined,
               step?.frame_id, bridge);
             if (step) {
               step.release_ms = millis(performance.now() - releasedAt);
@@ -960,13 +1056,20 @@ export class SashRunner {
             afterElapsed = release.elapsed ?? this.#elapsed(run.binding);
           } catch (error) {
             result.released = false;
-            failure ??= error;
+            failure = error;
           }
+        }
+        const retryable = recoverSash && (failure?.retryable || failure?.reason === 'parse_error');
+        const canRetry = retryable && !signal.aborted && (continuous || number < run.maxSteps);
+        if (canRetry) {
+          retryMs = nextRetryDelay(retryMs);
+          if (step) step.retry_delay_ms = retryMs;
         }
         const superseded = continuous && failure?.reason === 'step_superseded';
         if (step) {
           if (superseded) step.stop_reason = failure.reason;
           else if (failure) step.error = failure.message;
+          if (failure?.status !== undefined) Object.assign(step, { http_status: failure.status, model_slot_busy: failure.modelSlotBusy });
           result.input_sent ||= step.input_sent;
           if (!continuous) {
             result.slices.push(...step.slices);
@@ -979,25 +1082,42 @@ export class SashRunner {
           step.input_steps = result.input_steps;
           step.thought_count = result.thought_count;
           step.duration = round((performance.now() - started) / 1000);
-          step.cerebellum_signal = parseCerebellumSignal(step.thought) ?? undefined;
+          if (observeOnly) {
+            step.mode = 'observe';
+            step.read_only = true;
+            step.input_sent = false;
+          }
           await this.#save(run, { ...step, phase: 'step' });
           const { raw, prompt, submission_session_id, ...publicStep } = step;
           this.#emit({ ...publicStep, type: 'decision', phase: 'step', session_id: run.session_id,
             ...(typeof raw === 'string' && { raw: this.#safe(raw).slice(0, 800) }),
             ...(run.diagnostic && { diagnostic: true }) });
-          if (continuous && step.cerebellum_signal && !signal.aborted) {
+          if (reporting && !failure && !signal.aborted && admission.goal_epoch === run.goalEpoch) {
+            run.feedback = Promise.withResolvers();
             this.#emit({ type: 'cerebellum_signal', session_id: run.session_id, motor_id: run.motor_id,
               goal_epoch: admission.goal_epoch, frame_id: step.frame_id, signal: step.cerebellum_signal,
               thought: step.thought, steps_executed: result.steps_executed, input_steps: result.input_steps });
           }
         }
+        if (canRetry) {
+          const retrySignal = scope ? AbortSignal.any([scope, signal]) : signal;
+          const retryDeadline = continuous ? Infinity : deadline;
+          try {
+            await waitForRetry(retryMs, retryDeadline, retrySignal);
+          } catch (error) {
+            signal.throwIfAborted();
+            if (!scope?.aborted) throw error;
+          }
+          continue;
+        }
         if (failure && !superseded) throw failure;
-        if (!continuous && idleSteps >= (activitySeen ? ACTIVE_IDLE_STEPS : COLD_IDLE_STEPS)) {
+        if (!continuous && run.api.protocol !== 'lumine_sash' && idleSteps >= (activitySeen ? ACTIVE_IDLE_STEPS : COLD_IDLE_STEPS)) {
           result.stop_reason = 'no_input';
           break;
         }
       }
     } catch (error) {
+      if (error.status !== undefined) Object.assign(result, { http_status: error.status, model_slot_busy: error.modelSlotBusy });
       const stopped = error instanceof Stopped ? error : signal.aborted ? signal.reason : undefined;
       if (stopped) {
         result.stop_reason = stopped.reason;
@@ -1016,9 +1136,11 @@ export class SashRunner {
       }
       try {
         if (continuous) {
-          if (!signal.aborted) {
+          if (run.nativeSubmitted && !signal.aborted) {
             const receipt = await this.#native.request('stop_motor', { ...this.#address(run), reason: result.stop_reason }, NATIVE_TIMEOUT_MS);
             if (receipt.code || receipt.error || receipt.released === false) throw stoppedByNative(receipt, true);
+            result.released = true;
+          } else {
             result.released = true;
           }
         } else {
@@ -1027,7 +1149,7 @@ export class SashRunner {
         }
       } catch (error) {
         result.released = false;
-        if (!signal.aborted) {
+        if (!signal.aborted && run.nativeSubmitted !== false) {
           result.error ??= error.message;
           if (this.#binding === run.binding) await this.#native.request('stop', {
             session_id: run.session_id, reason: '系统没有释放全部输入',

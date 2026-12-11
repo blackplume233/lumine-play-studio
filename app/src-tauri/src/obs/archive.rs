@@ -22,6 +22,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use super::{update, Frame, Shared, ARCHIVE_INTERVAL};
 
 const SEGMENT_FRAMES: usize = 150;
+pub(super) const DEFAULT_VIDEO_LIMIT_SECONDS: u32 = 300;
 const MAX_FRAME_ID: u64 = 99_999_999;
 const FRAME_LOG: &str = "frames.jsonl";
 const SEGMENT_LOG: &str = "segments.jsonl";
@@ -30,13 +31,14 @@ const VIDEO_TEMP: &str = ".obs.mp4.part";
 
 pub(super) struct Archive {
     directory: PathBuf,
+    video_limit: f64,
     _lock: File,
     pub(super) last_frame_id: u64,
     pub(super) elapsed_floor: f64,
 }
 
 impl Archive {
-    pub(super) fn open(directory: &Path) -> io::Result<Self> {
+    pub(super) fn open(directory: &Path, video_limit_seconds: u32) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
         let lock = OpenOptions::new().write(true).create(true).truncate(false).share_mode(0)
             .open(directory.join(".obs.lock"))?;
@@ -55,7 +57,7 @@ impl Archive {
                 last_frame_id = last_frame_id.max(id);
             }
         }
-        Ok(Self { directory: directory.to_owned(), _lock: lock, last_frame_id, elapsed_floor })
+        Ok(Self { directory: directory.to_owned(), video_limit: f64::from(video_limit_seconds), _lock: lock, last_frame_id, elapsed_floor })
     }
 
     pub(super) fn run(self, frames: Receiver<Arc<Frame>>, ffmpeg: &Path, state: &Shared) -> Result<(), String> {
@@ -110,7 +112,11 @@ impl Archive {
     }
 
     fn encode(&self, updates: Receiver<()>, ffmpeg: &Path, state: &Shared) -> Result<(), String> {
-        let mut segments = SegmentWriter::open(&self.directory);
+        if self.video_limit == 0.0 {
+            while updates.recv().is_ok() {}
+            return Ok(());
+        }
+        let mut segments = SegmentWriter::open(&self.directory, self.video_limit);
         let mut attempted_error = None;
         loop {
             let ending = updates.recv().is_err();
@@ -127,7 +133,7 @@ impl Archive {
                 break;
             }
         }
-        match finalize(&self.directory, ffmpeg, self.last_frame_id) {
+        match finalize(&self.directory, ffmpeg, self.last_frame_id, self.video_limit) {
             Ok(()) => attempted_error.map_or(Ok(()), Err),
             Err(error) => {
                 update(state, |state| state.archive_error = Some(error.clone()));
@@ -242,15 +248,17 @@ impl Segment {
 
 struct SegmentWriter {
     directory: PathBuf,
+    video_limit: f64,
     index: File,
     reader: FrameCursor,
     covered: u64,
     next_number: u64,
     frames: Vec<ArchivedFrame>,
+    limit_reached: bool,
 }
 
 impl SegmentWriter {
-    fn open(directory: &Path) -> io::Result<Self> {
+    fn open(directory: &Path, video_limit: f64) -> io::Result<Self> {
         let path = directory.join(SEGMENT_LOG);
         let mut covered = 0;
         for line in BufReader::new(File::open(&path)?).lines() {
@@ -271,15 +279,27 @@ impl SegmentWriter {
         }
         Ok(Self {
             directory: directory.to_owned(), index: OpenOptions::new().append(true).open(path)?,
+            video_limit,
             reader: FrameCursor::open(directory)?, covered, next_number: last_number + 1,
             frames: Vec::with_capacity(SEGMENT_FRAMES),
+            limit_reached: false,
         })
     }
 
     fn advance(&mut self, ffmpeg: &Path, ending: bool) -> Result<(), String> {
+        if self.limit_reached {
+            return Ok(());
+        }
         while let Some(row) = self.reader.next(&self.directory).map_err(|e| format!("Read frame index: {e}"))? {
             if row.frame_id <= self.covered {
                 continue;
+            }
+            if row.elapsed >= self.video_limit {
+                if !self.frames.is_empty() {
+                    self.flush(ffmpeg, self.video_limit)?;
+                }
+                self.limit_reached = true;
+                break;
             }
             if self.frames.len() >= SEGMENT_FRAMES {
                 self.flush(ffmpeg, row.elapsed)?;
@@ -297,7 +317,7 @@ impl SegmentWriter {
     fn flush(&mut self, ffmpeg: &Path, end: f64) -> Result<(), String> {
         let first = self.frames.first().expect("segment contains frames");
         let last = self.frames.last().expect("segment contains frames");
-        let end = end.max(last.elapsed + 0.04);
+        let end = end.max(last.elapsed + 0.04).min(self.video_limit);
         let mut playlist = Playlist::new(&self.directory).map_err(|e| format!("Create segment playlist: {e}"))?;
         for pair in self.frames.windows(2) {
             playlist.add(&pair[0], pair[1].elapsed).map_err(|e| format!("Write segment playlist: {e}"))?;
@@ -347,14 +367,14 @@ impl Playlist {
     }
 }
 
-fn finalize(directory: &Path, ffmpeg: &Path, previous_last: u64) -> Result<(), String> {
-    let result = finalize_recording(directory, ffmpeg, previous_last);
+fn finalize(directory: &Path, ffmpeg: &Path, previous_last: u64, video_limit: f64) -> Result<(), String> {
+    let result = finalize_recording(directory, ffmpeg, previous_last, video_limit);
     let _ = fs::remove_file(directory.join(PLAYLIST));
     let _ = fs::remove_file(directory.join(VIDEO_TEMP));
     result.map_err(|error| format!("Finalize OBS recording: {error}"))
 }
 
-fn finalize_recording(directory: &Path, ffmpeg: &Path, previous_last: u64) -> Result<(), String> {
+fn finalize_recording(directory: &Path, ffmpeg: &Path, previous_last: u64, video_limit: f64) -> Result<(), String> {
     let Some(indexed) = last_indexed_frame(directory).map_err(|e| e.to_string())? else {
         return Ok(());
     };
@@ -371,10 +391,10 @@ fn finalize_recording(directory: &Path, ffmpeg: &Path, previous_last: u64) -> Re
         }
     }
 
-    let copied = write_segment_playlist(directory).map_err(|e| e.to_string())?
+    let copied = write_segment_playlist(directory, video_limit).map_err(|e| e.to_string())?
         && encode(ffmpeg, directory, Duration::from_secs(180), VideoSource::Segments).is_ok();
     if !copied {
-        let count = write_frame_playlist(directory).map_err(|e| e.to_string())?;
+        let count = write_frame_playlist(directory, video_limit).map_err(|e| e.to_string())?;
         if count == 0 {
             return Ok(());
         }
@@ -387,13 +407,19 @@ fn finalize_recording(directory: &Path, ffmpeg: &Path, previous_last: u64) -> Re
     Ok(())
 }
 
-fn write_segment_playlist(directory: &Path) -> io::Result<bool> {
+fn write_segment_playlist(directory: &Path, video_limit: f64) -> io::Result<bool> {
     let mut frames = FrameCursor::open(directory)?;
     let mut first_uncovered = frames.next(directory)?;
     let mut previous: Option<Segment> = None;
     let mut playlist = Playlist::new(directory)?;
     for line in BufReader::new(File::open(directory.join(SEGMENT_LOG))?).lines() {
         let Ok(part) = serde_json::from_str::<Segment>(&line?) else { return Ok(false) };
+        if part.start >= video_limit {
+            break;
+        }
+        if part.end > video_limit {
+            return Ok(false);
+        }
         if !part.stream_copy || !part.valid(directory) {
             return Ok(false);
         }
@@ -417,7 +443,7 @@ fn write_segment_playlist(directory: &Path) -> io::Result<bool> {
         }
         first_uncovered = frames.next(directory)?;
     }
-    if first_uncovered.is_some() {
+    if first_uncovered.is_some_and(|frame| frame.elapsed < video_limit) {
         return Ok(false);
     }
     let Some(last) = previous else { return Ok(false) };
@@ -426,17 +452,23 @@ fn write_segment_playlist(directory: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn write_frame_playlist(directory: &Path) -> io::Result<u64> {
+fn write_frame_playlist(directory: &Path, video_limit: f64) -> io::Result<u64> {
     let mut cursor = FrameCursor::open(directory)?;
     let Some(mut last) = cursor.next(directory)? else { return Ok(0) };
+    if last.elapsed >= video_limit {
+        return Ok(0);
+    }
     let mut count = 1;
     let mut playlist = Playlist::new(directory)?;
     while let Some(next) = cursor.next(directory)? {
+        if next.elapsed >= video_limit {
+            break;
+        }
         playlist.add(&last, next.elapsed)?;
         last = next;
         count += 1;
     }
-    playlist.finish(&last, last.elapsed + ARCHIVE_INTERVAL.as_secs_f64())?;
+    playlist.finish(&last, (last.elapsed + ARCHIVE_INTERVAL.as_secs_f64()).min(video_limit))?;
     Ok(count)
 }
 

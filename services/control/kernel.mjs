@@ -439,6 +439,7 @@ function readSettings(path, root) {
       autonomy: AUTONOMY.has(settings.autonomy) ? settings.autonomy : 'approve',
       allow_external: settings.allow_external === true,
       auto_focus: settings.auto_focus !== false,
+      recording_minutes: Number.isInteger(settings.recording_minutes) && settings.recording_minutes >= 0 && settings.recording_minutes <= 15 ? settings.recording_minutes : 5,
       bypass_permissions: settings.bypass_permissions === true,
       provider: typeof settings.provider === 'string' ? settings.provider : '',
       model: typeof settings.model === 'string' ? settings.model : '',
@@ -458,6 +459,7 @@ function readSettings(path, root) {
       autonomy: 'approve',
       allow_external: false,
       auto_focus: true,
+      recording_minutes: 5,
       bypass_permissions: false,
       provider: '',
       model: '',
@@ -527,6 +529,7 @@ export class Kernel extends EventEmitter {
       owner: this.settings.autonomy === 'advise' ? 'advise' : 'player', autonomy: this.settings.autonomy,
       target: null, session_id: null, preset: this.settings.preset, allow_external: this.settings.allow_external,
       auto_focus: this.settings.auto_focus, bypass_permissions: this.settings.bypass_permissions,
+      recording_minutes: this.settings.recording_minutes,
       obs: null, preview: null, telemetry: ZERO, sash: null, approval: null, agent: { status: 'idle' }, timeline: [], last_decision: null,
       planner: { provider: this.settings.provider, model: this.settings.model },
       model_config: this.#modelConfigSnapshot(),
@@ -720,6 +723,9 @@ export class Kernel extends EventEmitter {
         if (this.#motor?.id === motor_id) {
           this.#motor.thoughts.push(line);
           if (this.#motor.thoughts.length > 8) this.#motor.thoughts.shift();
+          if (decision.mode === 'observe' || this.#motor.mode === 'observe') {
+            this.#motor.lastObservation = { frame_id: frame_id ?? null, summary: line, at: Date.now() };
+          }
         }
       }
     }
@@ -907,7 +913,8 @@ export class Kernel extends EventEmitter {
       if (!hwnd) return { preset: this.state.preset, target: null, session_id: null };
       await this.session.request('set_endpoint', { ...workerApi(this.#activeApi()), caller }, 7000);
       const origin = performance.now();
-      const attached = await this.session.request('attach', { ...this.#presetFields(binding), hwnd, caller }, 30_000);
+      const attached = await this.session.request('attach', { ...this.#presetFields(binding), hwnd, caller,
+        video_limit_seconds: this.settings.recording_minutes * 60 }, 30_000);
       this.#binding = binding;
       this.#sessionOrigins.set(attached.session_id, origin);
       this.#change({ target: attached.target, session_id: attached.session_id });
@@ -934,9 +941,17 @@ export class Kernel extends EventEmitter {
     const externalChanged = external !== this.settings.allow_external;
     Object.assign(this.settings, { autonomy: mode, allow_external: external });
     this.#saveSettings();
-    const stopped = this.stop('玩家变更自主权挡位', { caller,
+    const preserveObservation = id && this.state.autonomy === 'advise' && this.#motor?.observeOnly
+      && !this.#authority && !this.#execution && this.#activeGameInputs.size === 0
+      && (!EXTERNAL.has(this.#motor.caller) || external)
+      && (!EXTERNAL.has(this.#activeRun?.caller) || external);
+    const stopped = preserveObservation ? undefined : this.stop('玩家变更自主权挡位', { caller,
       cancelRun: EXTERNAL.has(this.#activeRun?.caller) && (mode === 'advise' || !external),
       owner: mode === 'advise' ? 'advise' : 'player' });
+    if (preserveObservation) {
+      this.#epoch = epoch;
+      this.#change({ owner: 'player' });
+    }
     this.#change({ autonomy: mode, allow_external: external });
     this.#timeline('control', { type: 'autonomy', mode, owner: this.state.owner, caller });
     if (externalChanged) this.#timeline('control', { type: 'external_access', allow_external: external, caller });
@@ -981,6 +996,18 @@ export class Kernel extends EventEmitter {
       this.#change({ auto_focus });
     }
     return { auto_focus };
+  }
+
+  #setRecordingMinutes(recording_minutes) {
+    if (!Number.isInteger(recording_minutes) || recording_minutes < 0 || recording_minutes > 15) {
+      throw new ControlError('invalid_argument', '录像时长必须为 0 到 15 分钟的整数');
+    }
+    if (this.settings.recording_minutes !== recording_minutes) {
+      this.#saveSettings({ ...this.settings, recording_minutes });
+      this.settings.recording_minutes = recording_minutes;
+      this.#change({ recording_minutes });
+    }
+    return { recording_minutes };
   }
 
   #canBypass() {
@@ -1192,13 +1219,18 @@ export class Kernel extends EventEmitter {
 
   #motorCurrent(motor) {
     return !!motor && motor === this.#motor && motor.session === this.state.session_id
-      && motor.authority === this.#authority && !motor.signal?.aborted && !motor.cancelling
+      && (motor.observeOnly || motor.authority === this.#authority)
+      && !motor.signal?.aborted && !motor.cancelling
       && (!EXTERNAL.has(motor.caller) || this.settings.allow_external);
   }
 
   #motorRequest(operation, motor, args) {
-    return this.session.request(operation, { ...args, session_id: motor.session,
-      grant_id: motor.authority.grantId, motor_id: motor.id }, 5000).then(workerResult);
+    return this.session.request(operation, {
+      ...args,
+      session_id: motor.session,
+      ...(motor.authority?.grantId && { grant_id: motor.authority.grantId }),
+      motor_id: motor.id,
+    }, 5000).then(workerResult);
   }
 
   #cerebellumStatus(sessionId) {
@@ -1212,18 +1244,23 @@ export class Kernel extends EventEmitter {
       executor: {
         agent_id: motor?.id ?? stats?.motor_id ?? null,
         role: 'executor',
-        has_input_authority: Boolean(motor),
-        state: motor ? (motor.paused ? 'paused' : 'running') : (stats?.state ?? 'idle'),
+        mode: motor ? (motor.mode ?? 'execute') : (stats?.mode ?? 'idle'),
+        has_input_authority: Boolean(motor && !motor.observeOnly),
+        state: motor ? (motor.paused || motor.feedback ? 'paused' : 'running') : (stats?.state ?? 'idle'),
         allow_ui: motor ? Boolean(motor.allowUi) : false,
         active_goal: motor ? {
           goal_id: motor.activeGoalId,
+          mode: motor.mode ?? 'execute',
           instruction: motor.currentInstruction,
           started_at: motor.goalStartedAt,
         } : null,
         queued_goals: motor ? motor.queue.map((item) => ({ ...item })) : [],
         completed_goals: motor ? motor.history.slice(-8).map((item) => ({ ...item })) : [],
+        feedback: motor?.feedback ?? null,
+        last_observation: motor?.lastObservation ?? null,
         help_request: motor?.helpRequest ?? this.#cerebellumHelp,
         last_thoughts: (motor?.thoughts ?? this.#cerebellumThoughts).slice(-6),
+        recent_thoughts: (motor?.thoughts ?? this.#cerebellumThoughts).slice(-6),
         stats: stats ? { ...stats } : null,
       },
       helpers,
@@ -1232,33 +1269,28 @@ export class Kernel extends EventEmitter {
 
   #onCerebellumSignal(record) {
     const motor = this.#motor;
-    if (!motor || record.session_id !== motor.session || record.motor_id !== motor.id || !this.#motorCurrent(motor)) return;
+    if (!motor || record.session_id !== motor.session || record.motor_id !== motor.id || !this.#motorCurrent(motor)
+        || (motor.goalEpoch !== undefined && motor.goalEpoch !== record.goal_epoch) || !record.signal || motor.feedback) return;
+    motor.feedback = { ...record.signal, frame_id: record.frame_id ?? null };
     if (record.signal?.kind === 'goal_done') {
-      const doneNode = motor.nodes.get(motor.activeGoalId);
-      if (doneNode) doneNode.status = 'completed';
+      const doneNode = motor.nodes.get(motor.activeGoalId) ?? {
+        goal_id: motor.activeGoalId, instruction: motor.currentInstruction,
+      };
+      doneNode.status = 'completed';
+      motor.nodes.set(doneNode.goal_id, doneNode);
+      if (motor.mode === 'observe' || doneNode?.mode === 'observe') {
+        const obsText = (record.signal.message || record.thought || '').trim();
+        if (obsText) motor.lastObservation = { frame_id: record.frame_id ?? null, summary: obsText.slice(0, 500), at: Date.now() };
+      }
       motor.history.push({
         goal_id: motor.activeGoalId, instruction: motor.currentInstruction, status: 'completed',
         frame_id: record.frame_id ?? null, summary: record.signal.message, completed_at: Date.now(),
       });
       if (motor.history.length > 16) motor.history.shift();
       if (motor.queue.length > 0) {
-        if (motor.advancing) return;
-        const readyIndex = motor.queue.findIndex((item) =>
-          (item.depends_on ?? []).every((dep) => motor.nodes.get(dep)?.status === 'completed'));
-        if (readyIndex < 0) {
-          void this.#failGoalSequence(motor, motor.queue[0], 'dependency_blocked',
-            '后续排队目标存在未完成或不可达的前置依赖', record.frame_id);
-          return;
-        }
-        motor.advancing = true;
-        const [next] = motor.queue.splice(readyIndex, 1);
-        void this.#advanceQueuedGoal(motor, next, record.frame_id).finally(() => {
-          if (this.#motor === motor) motor.advancing = false;
-        }).catch(() => {});
+        this.#advanceAfterDone(motor, record.frame_id);
         return;
       }
-      if (motor.lastDoneNotifiedGoalId === motor.activeGoalId) return;
-      motor.lastDoneNotifiedGoalId = motor.activeGoalId;
       this.#timeline('control', { type: 'cerebellum_goal_done', source: 'strategic_goal', motor_id: motor.id,
         active_goal_id: motor.activeGoalId, instruction: motor.currentInstruction, frame_id: record.frame_id,
         message: record.signal.message }, motor.session);
@@ -1277,10 +1309,10 @@ export class Kernel extends EventEmitter {
       return;
     }
     if (record.signal?.kind === 'help_request') {
-      if (motor.helpRequest && motor.helpRequest.message === record.signal.message && Date.now() - motor.helpRequest.at < 4000) return;
+      const { code } = record.signal;
       const help = {
         id: randomUUID(), kind: 'help_request', message: record.signal.message,
-        frame_id: record.frame_id ?? null, thought: record.thought, at: Date.now(),
+        frame_id: record.frame_id ?? null, thought: record.thought, at: Date.now(), ...(code && { code }),
       };
       motor.helpRequest = help;
       this.#cerebellumHelp = help;
@@ -1291,6 +1323,25 @@ export class Kernel extends EventEmitter {
         reason: record.signal.message, frame_id: record.frame_id });
       this.#publishLatest(motor.session);
     }
+  }
+
+  #advanceAfterDone(motor, frameId) {
+    if (motor.advancing) return;
+    const readyIndex = motor.queue.findIndex((item) =>
+      (item.depends_on ?? []).every((dep) => motor.nodes.get(dep)?.status === 'completed'));
+    if (readyIndex < 0) {
+      void this.#failGoalSequence(motor, motor.queue[0], 'dependency_blocked',
+        '后续排队目标存在未完成或不可达的前置依赖', frameId);
+      return;
+    }
+    motor.advancing = true;
+    const [next] = motor.queue.splice(readyIndex, 1);
+    void this.#advanceQueuedGoal(motor, next, frameId).finally(() => {
+      motor.advancing = false;
+      if (this.#motorCurrent(motor) && motor.feedback?.kind === 'goal_done' && motor.queue.length) {
+        this.#advanceAfterDone(motor, motor.feedback.frame_id);
+      }
+    }).catch(() => {});
   }
 
   async #failGoalSequence(motor, failedGoal, code, reason, frameId) {
@@ -1345,6 +1396,11 @@ export class Kernel extends EventEmitter {
 
   async #advanceQueuedGoal(motor, next, frameId) {
     try {
+      const nextMode = next.mode ?? 'execute';
+      if (motor.observeOnly && nextMode === 'execute') {
+        await this.#upgradeObserveMotor(motor, next, frameId);
+        return;
+      }
       const context = await this.#gameContext(motor.session, motor.caller);
       if (!this.#motorCurrent(motor)) return;
       const precheck = evaluateGoalPrecondition(next.precondition, context);
@@ -1352,16 +1408,35 @@ export class Kernel extends EventEmitter {
         await this.#failGoalSequence(motor, next, 'precondition_failed', precheck.reason, frameId);
         return;
       }
-      await this.#gameOperation('update_goal', {
-        session_id: motor.session,
-        instruction: next.instruction,
-        expected_epoch: context.runtime.world_epoch,
-        clear_queue: false,
-      }, motor.caller, motor.signal, { source: motor.source, goalId: motor.trace?.goal_id, trace: motor.trace, goalNodeId: next.goal_id, advancingFromDone: true });
-      if (!this.#motorCurrent(motor)) return;
-      next.status = 'active';
+      if (motor.observeOnly) {
+        const receipt = await this.#motorRequest('update_goal', motor, {
+          instruction: next.instruction,
+          mode: 'observe',
+          clear_queue: false,
+          ...(motor.trace ?? {}),
+        });
+        if (!this.#motorCurrent(motor)) return;
+        motor.goalEpoch = receipt.goal_epoch;
+        motor.feedback = null;
+        motor.activeGoalId = next.goal_id;
+        motor.currentInstruction = next.instruction;
+        motor.mode = 'observe';
+        motor.goalStartedAt = Date.now();
+        next.status = 'active';
+      } else {
+        await this.#gameOperation('update_goal', {
+          session_id: motor.session,
+          instruction: next.instruction,
+          mode: nextMode,
+          expected_epoch: context.runtime.world_epoch,
+          clear_queue: false,
+        }, motor.caller, motor.signal, { source: motor.source, goalId: motor.trace?.goal_id, trace: motor.trace, goalNodeId: next.goal_id, advancingFromDone: true });
+        if (!this.#motorCurrent(motor)) return;
+        motor.mode = nextMode;
+        next.status = 'active';
+      }
       this.#timeline('control', { type: 'cerebellum_goal_advanced', source: 'strategic_goal', motor_id: motor.id,
-        goal_id: next.goal_id, instruction: next.instruction, remaining: motor.queue.length }, motor.session);
+        goal_id: next.goal_id, mode: nextMode, instruction: next.instruction, remaining: motor.queue.length }, motor.session);
       this.#publishLatest(motor.session);
     } catch (error) {
       if (this.#motorCurrent(motor)) {
@@ -1370,10 +1445,134 @@ export class Kernel extends EventEmitter {
     }
   }
 
+  async #startObserveMotor(fields, first, caller, signal, options = {}) {
+    const session = this.#sessionMatch(fields.session_id);
+    if (this.#motor) throw new ControlError('busy', '连续执行已经启动', 409);
+    const motorId = options.trace?.motor_id ?? randomUUID();
+    const motor = {
+      id: motorId,
+      authority: null,
+      observeOnly: true,
+      mode: 'observe',
+      submitted: true,
+      ready: true,
+      session,
+      caller,
+      signal,
+      trace: options.trace ?? {},
+      source: options.source ?? 'strategic_brain',
+      allowUi: Boolean(fields.allow_ui ?? true),
+      activeGoalId: first?.goal_id ?? options.goalNodeId ?? randomUUID(),
+      currentInstruction: first?.instruction ?? fields.instruction,
+      goalStartedAt: Date.now(),
+      queue: [],
+      nodes: new Map(),
+      history: [],
+      thoughts: [],
+      lastObservation: null,
+      helpRequest: null,
+      paused: false,
+      advancing: false,
+      failingSequence: false,
+      htnManaged: Boolean(options.htnManaged),
+    };
+    this.#tasks.start({
+      task_id: motor.id,
+      type: 'motor',
+      session_id: session,
+      goal_id: options.goalId,
+      cancel: async (reason) => {
+        if (this.#motor !== motor) return;
+        motor.cancelling = true;
+        try {
+          await this.#motorRequest('stop_motor', motor, { caller, source: motor.source, reason });
+        } finally {
+          this.#clearMotor(motor, 'cancelled', { stop_reason: reason });
+        }
+      },
+    });
+    motor.onAbort = () => {
+      if (this.#motor !== motor) return;
+      void this.#tasks.cancel(motor.id, '控制请求已取消').catch(() => {});
+    };
+    this.#motor = motor;
+    this.#cerebellumThoughts = [];
+    this.#cerebellumHelp = null;
+    this.#lastMotor = {
+      motor_id: motor.id,
+      mode: 'observe',
+      instruction: motor.currentInstruction,
+      steps_executed: 0,
+      input_steps: 0,
+      thought_count: 0,
+      last_step_input: false,
+      state: 'running',
+      stop_reason: null,
+    };
+    signal?.addEventListener('abort', motor.onAbort, { once: true });
+    try {
+      const started = workerResult(await this.#motorRequest('start_motor', motor, {
+        instruction: motor.currentInstruction,
+        mode: 'observe',
+        thinking_mode: fields.thinking_mode ?? 'adaptive',
+        ...(options.trace ?? {}),
+      }));
+      motor.goalEpoch = started.goal_epoch;
+      this.#timeline('control', {
+        type: 'start_motor',
+        source: motor.source,
+        mode: 'observe',
+        caller,
+        instruction: motor.currentInstruction,
+        input_sent: false,
+        ...(options.trace ?? {}),
+        motor_id: motor.id,
+      }, session);
+      this.#publishLatest(session);
+      return { ...started, motor_id: motor.id, mode: 'observe', input_sent: false, read_only: true };
+    } catch (error) {
+      if (this.#motor === motor) this.#clearMotor(motor, 'failed', { stop_reason: error?.code ?? 'start_failed' });
+      throw error;
+    }
+  }
+
+  async #upgradeObserveMotor(motor, next, frameId) {
+    const remainingQueue = [...motor.queue];
+    const preservedNodes = new Map(motor.nodes);
+    const preservedHistory = [...motor.history];
+    const context = await this.#gameContext(motor.session, motor.caller);
+    const precheck = evaluateGoalPrecondition(next.precondition, context);
+    if (!precheck.ok) {
+      await this.#failGoalSequence(motor, next, 'precondition_failed', precheck.reason, frameId);
+      return;
+    }
+    await this.#ensureDelegate(motor.caller, motor.session);
+    motor.cancelling = true;
+    await this.#motorRequest('stop_motor', motor, { caller: motor.caller, source: motor.source, reason: '升级为执行 Goal' }).catch(() => {});
+    this.#clearMotor(motor, 'completed', { stop_reason: 'upgraded_to_execute' });
+    await this.#gameOperation('start_motor', {
+      session_id: motor.session,
+      instruction: next.instruction,
+      mode: 'execute',
+      allow_ui: motor.allowUi,
+      ...(next.thinking_mode !== undefined && { thinking_mode: next.thinking_mode }),
+    }, motor.caller, motor.signal, { source: motor.source, goalId: motor.trace?.goal_id, trace: motor.trace, htnManaged: motor.htnManaged, goalNodeId: next.goal_id });
+    if (this.#motor) {
+      this.#motor.nodes = preservedNodes;
+      next.status = 'active';
+      this.#motor.nodes.set(next.goal_id, next);
+      this.#motor.queue = remainingQueue;
+      this.#motor.history = preservedHistory;
+      this.#timeline('control', { type: 'cerebellum_goal_advanced', source: 'strategic_goal', motor_id: this.#motor.id,
+        goal_id: next.goal_id, mode: 'execute', instruction: next.instruction, remaining: this.#motor.queue.length }, motor.session);
+      this.#publishLatest(motor.session);
+    }
+  }
+
   #buildGoalNodes(fields, anchorId) {
     const raw = fields.goals?.length
       ? fields.goals
-      : [{ instruction: fields.instruction }];
+      : [{ instruction: fields.instruction, mode: fields.mode }];
     const nodes = [];
     for (let i = 0; i < raw.length; i += 1) {
       const item = raw[i];
@@ -1383,6 +1582,7 @@ export class Kernel extends EventEmitter {
         : (i === 0 ? (anchorId ? [anchorId] : []) : [nodes[i - 1].goal_id]);
       nodes.push({
         goal_id,
+        mode: item.mode ?? fields.mode ?? 'execute',
         instruction: item.instruction,
         depends_on: deps,
         ...(item.precondition && { precondition: item.precondition }),
@@ -1409,13 +1609,16 @@ export class Kernel extends EventEmitter {
           throw new ControlError('precondition_failed', precheck.reason, 409);
         }
       }
-      const started = await this.#gameOperation('start_motor', {
-        session_id: session,
-        instruction: first.instruction,
-        allow_ui: fields.allow_ui ?? true,
-        ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
-        ...(fields.expected_epoch !== undefined && { expected_epoch: fields.expected_epoch }),
-      }, caller, signal, { ...options, source, htnManaged: true, goalNodeId: first.goal_id });
+      const started = first.mode === 'observe'
+        ? await this.#startObserveMotor(fields, first, caller, signal, { ...options, source, htnManaged: true, goalNodeId: first.goal_id })
+        : await this.#gameOperation('start_motor', {
+            session_id: session,
+            instruction: first.instruction,
+            mode: 'execute',
+            allow_ui: fields.allow_ui ?? true,
+            ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
+            ...(fields.expected_epoch !== undefined && { expected_epoch: fields.expected_epoch }),
+          }, caller, signal, { ...options, source, htnManaged: true, goalNodeId: first.goal_id });
       if (this.#motor) {
         first.status = 'active';
         this.#motor.nodes.set(first.goal_id, first);
@@ -1432,10 +1635,10 @@ export class Kernel extends EventEmitter {
         queued: false,
         added: nodes.map((n) => ({ ...n })),
         queue: rest.map((n) => ({ ...n })),
-        active_goal: this.#motor ? { goal_id: first.goal_id, instruction: first.instruction } : null,
+        active_goal: this.#motor ? { goal_id: first.goal_id, mode: first.mode, instruction: first.instruction } : null,
       };
     }
-    await this.#ensureDelegate(caller, session);
+    if (!this.#motor.observeOnly) await this.#ensureDelegate(caller, session);
     const motor = this.#motor;
     if (!this.#motorCurrent(motor)) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
     if (fields.allow_ui !== undefined) motor.allowUi = fields.allow_ui;
@@ -1457,28 +1660,31 @@ export class Kernel extends EventEmitter {
       const res = await this.#resetGoal({
         session_id: session,
         instruction: first.instruction,
+        mode: first.mode,
         clear_queue: true,
         allow_ui: fields.allow_ui,
         thinking_mode: fields.thinking_mode,
       }, caller, signal, { ...options, goalNodeId: first.goal_id });
-      if (this.#motor === motor) {
+      if (this.#motor) {
         for (const node of rest) {
-          motor.nodes.set(node.goal_id, node);
-          motor.queue.push(node);
+          this.#motor.nodes.set(node.goal_id, node);
+          this.#motor.queue.push(node);
         }
       }
-      return { ...res, added: nodes.map((n) => ({ ...n })), queue: motor.queue.map((q) => ({ ...q })) };
+      return { ...res, added: nodes.map((n) => ({ ...n })), queue: this.#motor ? this.#motor.queue.map((q) => ({ ...q })) : [] };
     }
     for (const node of nodes) motor.nodes.set(node.goal_id, node);
     if (fields.position === 'front') motor.queue.unshift(...nodes);
     else motor.queue.push(...nodes);
     this.#timeline('control', { type: 'add_goal', source: 'strategic_goal', motor_id: motor.id,
-      goal_id: nodes[0].goal_id, instruction: nodes.map((n) => n.instruction).join(' -> '),
+      goal_id: nodes[0].goal_id, mode: nodes[0].mode, instruction: nodes.map((n) => n.instruction).join(' -> '),
       added_count: nodes.length, queue_length: motor.queue.length }, session);
+    if (motor.feedback?.kind === 'goal_done') this.#advanceAfterDone(motor, motor.feedback.frame_id);
     this.#publishLatest(session);
     return {
       motor_id: motor.id,
-      state: motor.paused ? 'paused' : 'running',
+      mode: motor.mode ?? 'execute',
+      state: motor.paused || motor.feedback ? 'paused' : 'running',
       queued: true,
       goal: nodes[0],
       added: nodes.map((n) => ({ ...n })),
@@ -1491,23 +1697,61 @@ export class Kernel extends EventEmitter {
     const fields = validateGameOperation('reset_goal', args);
     const session = this.#sessionMatch(fields.session_id);
     const source = options.source ?? 'strategic_brain';
+    const mode = fields.mode ?? 'execute';
     if (!this.#motor) {
-      const started = await this.#gameOperation('start_motor', {
-        session_id: session,
-        instruction: fields.instruction,
-        allow_ui: fields.allow_ui ?? true,
-        ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
-        ...(fields.expected_epoch !== undefined && { expected_epoch: fields.expected_epoch }),
-      }, caller, signal, { ...options, source, htnManaged: true });
+      const started = mode === 'observe'
+        ? await this.#startObserveMotor(fields, { goal_id: options.goalNodeId, instruction: fields.instruction, mode }, caller, signal, { ...options, source, htnManaged: true })
+        : await this.#gameOperation('start_motor', {
+            session_id: session,
+            instruction: fields.instruction,
+            mode: 'execute',
+            allow_ui: fields.allow_ui ?? true,
+            ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
+            ...(fields.expected_epoch !== undefined && { expected_epoch: fields.expected_epoch }),
+          }, caller, signal, { ...options, source, htnManaged: true });
       return { ...started, queue: [] };
     }
-    await this.#ensureDelegate(caller, session);
     const motor = this.#motor;
     if (!this.#motorCurrent(motor)) throw new ControlError('stale_motor', '连续执行已停止或切换', 409);
     if (fields.allow_ui !== undefined) motor.allowUi = fields.allow_ui;
     motor.htnManaged = true;
-    // reset_goal is an authoritative HTN override: always fetch the freshest live epoch so transient
-    // cursor/frame updates during Brain thinking never block interruption, retrying once on race.
+    if (motor.observeOnly) {
+      if (mode === 'execute') {
+        const preservedQueue = fields.clear_queue === false ? [...motor.queue] : [];
+        await this.#ensureDelegate(caller, session);
+        motor.cancelling = true;
+        await this.#motorRequest('stop_motor', motor, { caller, source, reason: '切换为执行 Goal' }).catch(() => {});
+        this.#clearMotor(motor, 'completed', { stop_reason: 'reset_to_execute' });
+        const started = await this.#gameOperation('start_motor', {
+          session_id: session,
+          instruction: fields.instruction,
+          mode: 'execute',
+          allow_ui: fields.allow_ui ?? motor.allowUi,
+          ...(fields.thinking_mode !== undefined && { thinking_mode: fields.thinking_mode }),
+        }, caller, signal, { ...options, source, htnManaged: true });
+        if (this.#motor && preservedQueue.length) {
+          this.#motor.queue = preservedQueue;
+        }
+        return { ...started, queue: this.#motor ? this.#motor.queue.map((q) => ({ ...q })) : [] };
+      }
+      const receipt = workerResult(await this.#motorRequest('update_goal', motor, {
+        instruction: fields.instruction,
+        mode: 'observe',
+        clear_queue: fields.clear_queue ?? true,
+      }));
+      motor.goalEpoch = receipt.goal_epoch;
+      motor.feedback = null;
+      motor.activeGoalId = options.goalNodeId ?? randomUUID();
+      motor.currentInstruction = fields.instruction;
+      motor.goalStartedAt = Date.now();
+      motor.helpRequest = null;
+      this.#cerebellumHelp = null;
+      if (fields.clear_queue !== false) {
+        for (const item of motor.queue.splice(0)) item.status = 'cancelled';
+      }
+      return { ...receipt, queue: motor.queue.map((q) => ({ ...q })) };
+    }
+    await this.#ensureDelegate(caller, session);
     let receipt;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const expected_epoch = (await this.#gameContext(session, caller)).runtime.world_epoch;
@@ -1515,9 +1759,11 @@ export class Kernel extends EventEmitter {
         receipt = await this.#gameOperation('update_goal', {
           session_id: session,
           instruction: fields.instruction,
+          mode,
           expected_epoch,
           clear_queue: fields.clear_queue ?? true,
         }, caller, signal, { ...options, source });
+        motor.mode = mode;
         break;
       } catch (error) {
         if (error?.code !== 'stale_world_epoch' || attempt === 1) throw error;
@@ -1529,9 +1775,9 @@ export class Kernel extends EventEmitter {
   async #clearGoal(args, caller, signal, options = {}) {
     const fields = validateGameOperation('clear_goal', args);
     const session = this.#sessionMatch(fields.session_id);
-    await this.#ensureDelegate(caller, session);
     const motor = this.#motor;
     if (!motor) return { cleared: 0, state: 'idle', queue: [], input_sent: false };
+    if (!motor.observeOnly) await this.#ensureDelegate(caller, session);
     if (fields.goal_id && fields.goal_id !== motor.activeGoalId) {
       const before = motor.queue.length;
       motor.queue = motor.queue.filter((q) => q.goal_id !== fields.goal_id);
@@ -1552,11 +1798,21 @@ export class Kernel extends EventEmitter {
     }
     if (scope === 'current' && motor.queue.length > 0) {
       const next = motor.queue.shift();
-      const receipt = await this.#resetGoal({ session_id: session, instruction: next.instruction, clear_queue: false }, caller, signal, options);
+      const receipt = await this.#resetGoal({ session_id: session, instruction: next.instruction, mode: next.mode ?? 'execute', clear_queue: false }, caller, signal, options);
       return { ...receipt, advanced: true, active_goal: next, queue: this.#motor ? this.#motor.queue.map((q) => ({ ...q })) : [] };
     }
     const cleared = motor.queue.length + 1;
     motor.queue = [];
+    if (motor.observeOnly) {
+      motor.cancelling = true;
+      const stopped = workerResult(await this.#motorRequest('stop_motor', motor, {
+        caller,
+        source: motor.source,
+        reason: fields.reason ?? '清理小脑观察队列并停止',
+      }));
+      this.#clearMotor(motor, 'cancelled', { stop_reason: 'clear_goal' });
+      return { ...stopped, cleared, queue: [], state: 'stopped', input_sent: false };
+    }
     const stopped = await this.#gameOperation('stop_motor', {
       session_id: session,
       reason: fields.reason ?? '清理小脑目标队列并停止',
@@ -1592,10 +1848,10 @@ export class Kernel extends EventEmitter {
       const archived = await sessionFrame(this.data, session, String(frameId));
       const frame = {
         session_id: session,
-        frame_id: archived.frame_id,
-        file: archived.file,
-        elapsed: archived.elapsed ?? 0,
-        image: archived.image,
+        frame_id: frameId,
+        file: `frames/${String(frameId).padStart(8, '0')}.jpg`,
+        elapsed: 0,
+        image: archived.blob,
       };
       frameCache.set(frameId, frame);
       return frame;
@@ -1687,7 +1943,8 @@ export class Kernel extends EventEmitter {
     }
     if (operation === 'ui_sequence' && !sequence) return this.#sequence(args, caller, signal, options);
     const oneShot = approved && SEMANTIC_TOOLS.has(operation) && this.#canApprove(caller);
-    const authority = oneShot ? undefined : await this.#ensureDelegate(caller, args.session_id);
+    const readOnlyObserveMotor = (operation === 'stop_motor' || operation === 'pause_motor') && this.#motor?.observeOnly;
+    const authority = (oneShot || readOnlyObserveMotor) ? undefined : await this.#ensureDelegate(caller, args.session_id);
     const fields = sequence?.fields ?? validateGameOperation(operation, args);
     const session = this.#sessionMatch(args.session_id);
     const epoch = this.#epoch;
@@ -1713,6 +1970,9 @@ export class Kernel extends EventEmitter {
       throw new ControlError('busy', '连续执行正在启动', 409);
     }
     if (operation === 'start_motor') {
+      motor.mode = fields.mode ?? 'execute';
+      motor.observeOnly = motor.mode === 'observe';
+      motor.lastObservation = null;
       this.#tasks.start({ task_id: motor.id, type: 'motor', session_id: session, goal_id: ownerGoal, cancel: async (reason) => {
         if (this.#motor !== motor) return;
         motor.cancelling = true;
@@ -1779,12 +2039,17 @@ export class Kernel extends EventEmitter {
           throw denied('操作授权已作废');
         }
         if (this.#motorCurrent(motor)) {
+          motor.goalEpoch = result.goal_register?.goal_epoch ?? result.goal_epoch;
           motor.ready = true;
-          void this.planner.request('prepare_tactical', this.#tacticalOptions(session), 15_000).catch(() => {});
-          this.#startTactical();
+          if (motor.source !== 'strategic_brain') {
+            void this.planner.request('prepare_tactical', this.#tacticalOptions(session), 15_000).catch(() => {});
+            this.#startTactical();
+          }
         }
       }
       if (operation === 'update_goal' && this.#motorCurrent(motor)) {
+        motor.goalEpoch = result.goal_register?.goal_epoch ?? result.goal_epoch;
+        motor.feedback = null;
         if (!options.advancingFromDone) {
           const prev = motor.nodes.get(motor.activeGoalId);
           if (prev && prev.status === 'active') prev.status = 'replaced';
@@ -1984,11 +2249,7 @@ export class Kernel extends EventEmitter {
           .catch(() => {});
       } else if (event === 'motor_stalled' && reason === 'no_input' && (this.#motor.allowUi || this.#motor.htnManaged)) {
         const motor = this.#motor;
-        if (motor.htnManaged) {
-          void this.#failGoalSequence(motor, motor.nodes.get(motor.activeGoalId), 'motor_stalled',
-            '小脑连续多步无有效输入，当前目标序列失败并唤醒大脑重新规划', frame_id);
-          return;
-        }
+        if (motor.feedback) return;
         const help = {
           id: randomUUID(), kind: 'stalled',
           message: '小脑连续多步无有效输入，请求大脑协助确认或调整目标',
@@ -2433,6 +2694,7 @@ export class Kernel extends EventEmitter {
       const id = this.state.session_id;
       const profile = this.#binding?.profile;
       const config = await this.planner.request('open', { ...candidate, session_id: id ?? 'configuration',
+        extension_id: this.#binding?.extension?.extension_id, profile_id: profile?.profile_id,
         pi_prompt: profile?.pi_prompt, playbook: profile?.playbook,
         ...(profile && { semantic_actions: semanticActionCatalog(profile) }) }, 45_000);
       this.#plannerBinding = undefined;
@@ -2549,6 +2811,7 @@ export class Kernel extends EventEmitter {
     try {
       if (this.#plannerBinding !== run.id) {
         const opened = await this.planner.request('open', { ...this.#plannerOptions(), session_id: run.id,
+          extension_id: this.#binding.extension?.extension_id, profile_id: this.#binding.profile.profile_id,
           pi_prompt: this.#binding.profile.pi_prompt, playbook: this.#binding.profile.playbook,
           semantic_actions: semanticActionCatalog(this.#binding.profile) });
         this.#plannerBinding = run.id;
@@ -3144,6 +3407,7 @@ export class Kernel extends EventEmitter {
       case 'set_autonomy': return this.#setAutonomy(args, caller);
       case 'set_external_access': return this.#setExternalAccess(args.allow_external, caller);
       case 'set_auto_focus': return this.#setAutoFocus(args.auto_focus);
+      case 'set_recording_minutes': return this.#setRecordingMinutes(args.recording_minutes);
       case 'set_bypass_permissions': return this.#setBypassPermissions(args, caller);
       case 'claim_delegate': return this.#claimDelegate(args, caller);
       case 'resolve_approval': {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
@@ -185,31 +185,47 @@ test('provider registrations and receipts survive the planner JSONL transport', 
   await once(child, 'close');
 });
 
-test('Planner routes slow and fast requests, warms offline, and disposes the tactical binding', { timeout: 30_000 }, async (t) => {
+test('Brain routes structured goals, observes without images by default, and scopes inspect_frame to a single turn', { timeout: 30_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'lumine-planner-'));
   const models = join(directory, 'models.json');
   const requests = [];
-  const pendingResponse = Promise.withResolvers();
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const payload = JSON.parse(Buffer.concat(chunks).toString());
     requests.push(payload);
-    if (JSON.stringify(payload.messages).includes('pending-tactical-frame')) {
-      pendingResponse.resolve({ closed: once(response, 'close') });
-      return;
+
+    const toolCallsCount = payload.messages.filter(({ role }) => role === 'tool').length;
+    let events;
+    if (toolCallsCount === 0) {
+      events = [
+        [{ reasoning_content: 'Check current scene via observe goal first.' }, null],
+        [{ content: 'Delegating observe goal and inspecting frame.' }, null],
+        [{
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_obs_goal',
+              type: 'function',
+              function: { name: 'add_goal', arguments: JSON.stringify({ instruction: 'Scan room objects', mode: 'observe' }) },
+            },
+            {
+              index: 1,
+              id: 'call_inspect',
+              type: 'function',
+              function: { name: 'inspect_frame', arguments: JSON.stringify({ reason: 'Verify clock hands' }) },
+            },
+          ],
+        }, 'tool_calls'],
+      ];
+    } else if (toolCallsCount === 2 && JSON.stringify(payload.messages).includes('Follow up without images')) {
+      events = [[{ content: 'Follow-up completed without old screenshot' }, 'stop']];
+    } else {
+      events = [
+        [{ reasoning_content: 'Observed clock at 3:15.' }, null],
+        [{ content: 'Strategic reply' }, 'stop'],
+      ];
     }
-    const tactical = payload.model === 'fast-vision';
-    const stopping = !tactical && !payload.messages.some(({ role }) => role === 'tool');
-    const call = tactical ? { id: 'call_continue', name: 'continue_motor' } : { id: 'call_stop', name: 'stop_execution' };
-    const toolDelta = { tool_calls: [{ index: 0, id: call.id, type: 'function',
-      function: { name: call.name, arguments: '{}' } }] };
-    if (stopping) toolDelta.tool_calls.push({ index: 1, id: 'call_execute', type: 'function',
-      function: { name: 'execute_subgoal', arguments: JSON.stringify({ instruction: 'Open the settings panel' }) } });
-    const events = tactical ? [[toolDelta, 'tool_calls']]
-      : stopping ? [[{ reasoning_content: 'I should release movement.' }, null],
-        [{ content: 'Pausing movement.' }, null], [toolDelta, 'tool_calls']]
-        : [[{ reasoning_content: 'I can continue after release.' }, null], [{ content: 'Strategic reply' }, 'stop']];
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     for (const [delta, finish_reason] of events) {
       const chunk = { id: 'fixture', object: 'chat.completion.chunk', created: 0, model: payload.model,
@@ -228,7 +244,8 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
     models: [model('slow-vision', ['text', 'image']), model('fast-vision', ['text', 'image']), model('text-only', ['text'])],
   } } }));
   const child = spawn(process.execPath, [join(import.meta.dirname, 'main.mjs')], {
-    env: { ...process.env, OMP_AGENT_DIR: directory, PI_CODING_AGENT_DIR: directory, NO_PROXY: '127.0.0.1' },
+    env: { ...process.env, OMP_AGENT_DIR: directory, PI_CODING_AGENT_DIR: directory,
+      LUMINE_STUDIO_DATA: directory, NO_PROXY: '127.0.0.1' },
     stdio: ['pipe', 'pipe', 'ignore'],
   });
   const closed = once(child, 'close');
@@ -249,8 +266,10 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
     if (reply.type === 'result') replies.get(reply.id)?.(reply);
     else emitted.push(reply);
     if (reply.type === 'tool') {
-      child.stdin.write(`${JSON.stringify({ op: 'tool_response', tool_id: reply.id,
-        result: { released: true, granted: true, input_sent: false } })}\n`);
+      const result = reply.op === 'observe'
+        ? { frame_id: 92, file: 'frames/00000092.jpg', image: afterImage, input_sent: false }
+        : { released: true, granted: true, input_sent: false };
+      child.stdin.write(`${JSON.stringify({ op: 'tool_response', tool_id: reply.id, result })}\n`);
     }
   });
   const send = (op, args = {}) => {
@@ -260,15 +279,11 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
     child.stdin.write(`${JSON.stringify({ op, id, ...args })}\n`);
     return promise;
   };
-  const fast = { provider, model: 'fast-vision', thinking_level: 'low', system_prompt: 'fast-only guidance' };
   const playbook = { shortcuts: { confirm: 'enter' } };
-  const config = { session_id: session, provider, model: 'slow-vision', fast, playbook };
+  const config = { session_id: session, provider, model: 'slow-vision', playbook };
   const context = { session_id: session, runtime: { world_epoch: 7 }, preview: { frame_id: 92, image: 'preview-base64' } };
-  const tacticalFrame = { context, observation: { frame_id: 92, image: 'current-base64' } };
   assert.equal((await send('open', { ...config, thinking_level: 'high', pi_prompt: 'profile guidance',
     system_prompt: 'slow-only guidance' })).result?.model, 'slow-vision');
-  assert.deepEqual((await send('prepare_tactical', config)).result,
-    { ready: true, provider, model: 'fast-vision', thinking_level: 'low' });
   assert.match((await send('open', { ...config, fast: { provider, model: 'text-only' } })).error, /快脑模型必须支持/);
   assert.equal(requests.length, 0);
 
@@ -277,64 +292,45 @@ test('Planner routes slow and fast requests, warms offline, and disposes the tac
   assert.deepEqual(emitted.map(({ type }) => type),
     ['thinking_delta', 'delta', 'assistant_turn', 'tool', 'tool', 'thinking_delta', 'delta', 'assistant_turn']);
   assert.ok(emitted.every((event) => event.run_id === run_id));
-  assert.deepEqual(emitted.filter(({ type }) => type === 'thinking_delta').map(({ text }) => text),
-    ['I should release movement.', 'I can continue after release.']);
-  assert.deepEqual(emitted.filter(({ type }) => type === 'assistant_turn').map(({ status, text, thinking }) => [status, text, thinking]),
-    [['toolUse', 'Pausing movement.', 'I should release movement.'], ['stop', 'Strategic reply', 'I can continue after release.']]);
-  const stop = emitted.find(({ name }) => name === 'stop_execution');
-  assert.deepEqual([stop.name, stop.op, stop.call_id, stop.session_id], ['stop_execution', 'stop', 'call_stop', session]);
-  const execute = emitted.find(({ name }) => name === 'execute_subgoal');
-  assert.deepEqual([execute.op, execute.args], ['execute', { instruction: 'Open the settings panel', thinking_mode: 'adaptive' }]);
-  const [slow] = requests;
-  assert.equal(slow.model, 'slow-vision');
-  assert.equal(slow.reasoning_effort, 'high');
-  const slowPrompt = slow.messages.find(({ role }) => role === 'system' || role === 'developer').content;
-  assert.match(slowPrompt, /profile guidance\nslow-only guidance(?:\n|$)/);
-  assert.match(slowPrompt, /全局计划留在 goal_checkpoint/);
-  assert.match(slowPrompt, /祈使句指定一个动作和对象，并给出可见的停止标志/);
-  assert.match(slowPrompt, /start_motor.*watch_game/);
-  assert.match(slowPrompt, /perform_action.*自动拆解/);
-  assert.match(slowPrompt, /早期 no_input 不构成 stop_motor.*last_motor\.input_steps/);
-  assert.match(slowPrompt, /execute_subgoal（默认 adaptive.*instant 仅用于/);
-  assert.match(slowPrompt, /归一化规划坐标网格.*ui_click/);
-  const executeTool = slow.tools.find(({ function: tool }) => tool.name === 'execute_subgoal').function;
-  assert.match(executeTool.description, /默认 adaptive.*打开面板、点击 UI、选择对话选项、寻找目标必须使用 adaptive.*instant 仅用于/);
-  assert.ok(!executeTool.parameters.required.includes('thinking_mode'));
-  const tools = new Map(slow.tools.map(({ function: tool }) => [tool.name, tool.parameters]));
-  assert.ok(tools.has('perform_action'));
-  assert.ok(tools.has('claim_delegate'));
-  const checkpointFinish = tools.get('goal_checkpoint').properties.finish;
-  assert.deepEqual(checkpointFinish.enum ?? checkpointFinish.anyOf?.map(({ const: v }) => v), ['completed', 'failed', 'handoff']);
-  assert.ok(tools.has('set_timer') && tools.has('watch_game'));
-  assert.equal(tools.get('wait_and_observe').properties.stop_on_epoch_change.type, 'boolean');
-  assert.equal(tools.get('wait_and_observe').properties.stop_on_state_change.type, 'boolean');
-  assert.deepEqual((await send('tactical', { ...config, ...tacticalFrame })).result,
-    { operation: 'continue_motor', args: {}, tool_call_id: 'call_continue' });
-  const [, , quick] = requests;
-  assert.equal(quick.model, 'fast-vision');
-  assert.equal(quick.reasoning_effort, 'low');
-  assert.deepEqual(quick.messages.filter(({ role }) => role === 'user').map(({ content }) => content.map(({ type }) => type)),
-    [['text', 'image_url']]);
-  const fastPrompt = quick.messages.find(({ role }) => role === 'system' || role === 'developer').content;
-  assert.match(fastPrompt, /"confirm":"enter"/);
-  assert.match(fastPrompt, /fast-only guidance$/);
-  assert.doesNotMatch(JSON.stringify(quick.messages), /preview-base64|Open settings|slow-only guidance/);
-  assert.deepEqual((await send('prepare_tactical', { ...config, fast: null })).result,
-    { ready: true, provider, model: 'slow-vision', thinking_level: 'off' });
-  await send('close_binding', { session_id: session });
 
-  assert.equal((await send('prepare_tactical', config)).result?.ready, true);
-  assert.equal(requests.length, 3);
-  await rm(models);
-  assert.equal((await send('tactical', { ...config, ...tacticalFrame })).result?.operation, 'continue_motor');
-  const inFlight = send('tactical', { ...config, ...tacticalFrame, event: { kind: 'pending-tactical-frame' } });
-  const pending = await Promise.race([pendingResponse.promise,
-    inFlight.then(() => assert.fail('Tactical request returned before cancellation'))]);
-  const queued = send('tactical', { ...config, ...tacticalFrame });
-  assert.deepEqual((await send('close_binding', { session_id: session })).result, { closed: true });
-  assert.equal((await inFlight).result?.operation, 'request_handoff');
-  assert.equal((await queued).result?.operation, 'request_handoff');
-  await pending.closed;
-  assert.equal(requests.length, 5);
-  assert.match((await send('prepare_tactical', config)).error, /provider 或模型不存在/);
+  const obsGoal = emitted.find(({ name }) => name === 'add_goal');
+  assert.deepEqual(obsGoal.args, { instruction: 'Scan room objects', mode: 'observe', position: 'back' });
+  const inspectCall = emitted.find(({ name }) => name === 'inspect_frame');
+  assert.equal(inspectCall.op, 'observe');
+
+  const [firstReq, secondReq] = requests;
+  assert.equal(firstReq.model, 'slow-vision');
+  assert.equal(firstReq.reasoning_effort, 'high');
+  // First turn receives NO live preview image by default
+  assert.equal(JSON.stringify(firstReq.messages).includes('image_url'), false);
+  // Second turn (right after inspect_frame) receives the on-demand frame image
+  assert.equal(JSON.stringify(secondReq.messages).includes('image_url'), true);
+
+  const slowPrompt = firstReq.messages.find(({ role }) => role === 'system' || role === 'developer').content;
+  assert.match(slowPrompt, /profile guidance\nslow-only guidance(?:\n|$)/);
+  assert.match(slowPrompt, /单一常驻并行小脑协作/);
+  assert.match(slowPrompt, /inspect_frame/);
+
+  const tools = new Map(firstReq.tools.map(({ function: tool }) => [tool.name, tool.parameters]));
+  assert.ok(tools.has('add_goal') && tools.has('reset_goal') && tools.has('clear_goal'));
+  assert.ok(tools.has('read_blackboard') && tools.has('update_blackboard'));
+  assert.ok(tools.has('inspect_frame'));
+  assert.ok(tools.has('perform_action') && tools.has('claim_delegate'));
+  assert.equal(tools.has('execute_subgoal'), false);
+  assert.equal(tools.has('cerebellum_analyze'), false);
+
+  // Subsequent prompt automatically strips the previous inspect_frame image from history
+  assert.equal((await send('prompt', { text: 'Follow up without images', context, run_id: 'run-2' })).result?.text,
+    'Follow-up completed without old screenshot');
+  assert.equal(JSON.stringify(requests[2].messages).includes('image_url'), false);
+
+  // Tactical channel is no longer hosted as a separate temporary Brain session
+  assert.match((await send('tactical', config)).error, /未知 Pi 请求/);
+  await send('close_binding', { session_id: session });
+  const sessionDir = join(directory, 'sessions', session, 'brain-session');
+  const files = (await readdir(sessionDir)).filter((name) => name.endsWith('.jsonl'));
+  assert.equal(files.length, 1);
+  const history = await readFile(join(sessionDir, files[0]), 'utf8');
+  assert.match(history, /Follow up without images/);
+  assert.equal(history.includes(afterImage), false);
 });

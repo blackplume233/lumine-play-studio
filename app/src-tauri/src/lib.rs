@@ -49,6 +49,12 @@ async fn control_call(
 }
 
 #[tauri::command]
+async fn storage_directory(app: tauri::AppHandle, directory: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || control::storage_directory(&app, directory))
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn set_window_mode(
     app: tauri::AppHandle,
     mode: String,
@@ -118,6 +124,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             control_bootstrap,
             control_call,
+            storage_directory,
             set_window_mode,
             overlay_focus
         ])

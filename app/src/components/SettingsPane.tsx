@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useState } from 'react';
 import { useConnection, useControlClient, useControlConfig, useNotify, useStudioState } from '../lib/use-control';
 import { Icon } from '../lib/icons';
@@ -38,6 +39,7 @@ const SETTINGS_CATEGORIES = [
   { id: 'api', label: '执行模型 API', keywords: 'lumine sash openai_compat thinking_mode adaptive instant base_url model bearer api_token 连接 地址 协议 思考 令牌 健康检查 RTT 延迟 单帧 首帧 测试' },
   { id: 'planner', label: '规划模型', keywords: 'pi omp planner provider model 目录 列表 手动 推荐 视觉' },
   { id: 'access', label: '外部访问', keywords: 'allow_external auto_focus bypass bypass_permissions CLI MCP 外部执行 权限 安全 授权 自动授权 自主权 仅建议 审批 委托 聚焦 前台' },
+  { id: 'recording', label: '录像与存储', keywords: '录像 视频 截图 时长 目录 空间 磁盘 MP4' },
   { id: 'deployment', label: '模型部署', keywords: 'deployment runtime lumine GPU 运行 环境' },
 ] as const;
 
@@ -204,6 +206,15 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
   const autonomy = useStudioState((state) => state.autonomy);
   const allowExternal = useStudioState((state) => state.allow_external ?? false);
   const autoFocus = useStudioState((state) => state.auto_focus);
+  const recordingMinutes = useStudioState((state) => state.recording_minutes);
+  const [storageDirectory, setStorageDirectory] = useState<string | null>(null);
+  const [savingStorage, setSavingStorage] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void invoke<string>('storage_directory')
+      .then((directory) => { if (active) setStorageDirectory(directory); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   const bypassPermissions = useStudioState((state) => state.bypass_permissions ?? false);
   const modelConfig = useStudioState((state) => state.model_config);
   const modelRuntime = useStudioState((state) => state.model_runtime);
@@ -784,6 +795,45 @@ export function SettingsPane({ onOpenLogs }: SettingsPaneProps = {}) {
                     </div>
                   </div>
                 </details>
+              </div>
+            </article>
+          ) : null}
+
+          {visible.includes('recording') ? (
+            <article className="settings-section box" aria-labelledby="settings-recording">
+              <div className="box-pad">
+                <div className="box-head"><h3 id="settings-recording">录像与存储</h3></div>
+                <label className="field">
+                  <span>每个会话的录像上限</span>
+                  <select value={recordingMinutes} disabled={connection !== 'online' || pending}
+                    aria-describedby="settings-recording-hint"
+                    onChange={(event) => void run('保存录像时长', 'set_recording_minutes', { recording_minutes: Number(event.target.value) })}>
+                    {[...new Set([0, 1, 3, 5, 10, 15, recordingMinutes])].sort((a, b) => a - b).map((minutes) => (
+                      <option key={minutes} value={minutes}>{minutes === 0 ? '关闭 MP4 录像' : `${minutes} 分钟`}</option>
+                    ))}
+                  </select>
+                </label>
+                <p id="settings-recording-hint" className="muted">下次绑定窗口时生效。实时画面和取证截图继续可用。</p>
+                <form onSubmit={async (event) => {
+                  event.preventDefault();
+                  setSavingStorage(true);
+                  try {
+                    setStorageDirectory(await invoke<string>('storage_directory', { directory: storageDirectory }));
+                    notify('存储目录已保存，重启 Studio 后生效。', 'success');
+                  } catch (error) {
+                    notify(String(error), 'error');
+                  } finally {
+                    setSavingStorage(false);
+                  }
+                }}>
+                  <label className="field">
+                    <span>会话数据存储目录</span>
+                    <input value={storageDirectory ?? ''} onChange={(event) => setStorageDirectory(event.target.value)}
+                      disabled={storageDirectory === null || savingStorage} aria-describedby="settings-storage-hint" />
+                  </label>
+                  <p id="settings-storage-hint" className="muted">录像、取证截图和新会话写入此目录。重启后生效，旧会话留在原目录。</p>
+                  <button type="submit" disabled={!storageDirectory?.trim() || savingStorage}>保存存储目录</button>
+                </form>
               </div>
             </article>
           ) : null}

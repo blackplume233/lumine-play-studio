@@ -256,6 +256,7 @@ export interface StudioState {
   last_decision: Record<string, unknown> | null;
   allow_external?: boolean;
   auto_focus: boolean;
+  recording_minutes: number;
   bypass_permissions?: boolean;
   planner: PlannerConfigState;
   model_config: ModelConfigState;
