@@ -176,7 +176,7 @@ python ./.memerig/scripts/get_context.py --mode phase --step <X.Y>  # detailed g
 ## Phase Index
 
 ```
-Phase 1: Plan    → classify, get task-creation consent, then write planning artifacts
+Phase 1: Plan    → classify, decide task tracking by scope, then write planning artifacts
 Phase 2: Execute → implement only after task status is in_progress
 Phase 3: Finish  → verify, update spec, commit, and wrap up
 ```
@@ -188,9 +188,11 @@ and method; installed guides, skills, or leftover documents do not imply adoptio
 
 ### Request Triage
 
-- Simple conversation or small task: ask only whether this turn should create a MemeRig task. If the user says no, skip MemeRig for this session.
-- Complex task: ask whether you may create a MemeRig task and enter planning. If the user says no, do not do broad inline implementation; explain, clarify scope, or suggest a smaller split.
-- User approval to create a task is not approval to start implementation. Planning still happens first.
+- Decide whether to create a task from the request's scope; do not ask for routine task-creation permission.
+- Handle conversation, bounded questions, and small self-contained edits directly without a task. Create a task and enter planning for work that spans phases, has multiple independently verifiable deliverables, or needs persistent coordination / research.
+- For uncertain cases, inspect available project context and choose the smallest sufficient process. Do not turn uncertainty into a permission question.
+- Honor an explicit request to skip task creation for this turn/session. Keep the work within the user's requested scope; do not interpret that as permanently disabling tasks.
+- Creating a task starts planning only. Implementation still waits until planning artifacts are ready and the task is activated.
 
 ### Planning Artifacts
 
@@ -211,10 +213,10 @@ Create new children with `task.py create "<title>" --slug <name> --parent <paren
 <!-- Per-turn breadcrumb: shown when there is no active task (before Phase 1) -->
 
 [workflow-state:no_task]
-No active task. First classify the current turn and ask for task-creation consent before creating any MemeRig task.
+No active task. Classify the request and decide whether task tracking is warranted from its scope; do not ask routine permission to create a task.
+Small, self-contained work proceeds directly. Multi-phase work, multiple independently verifiable deliverables, or work needing persistent coordination enters planning in a new task.
+Honor an explicit request to skip task creation for this turn/session. Creating a task starts planning; implementation waits until planning artifacts are ready and the task is activated.
 Project context: when design or conventions matter, read the root Spec entry (`.memerig/spec/README.md`, `index.md` when present) and only the actual bodies of explicitly adopted practices.
-Simple conversation / small task: ask only whether this turn should create a MemeRig task. If the user says no, skip MemeRig for this session.
-Complex task: ask the user if you can create a MemeRig task and enter the planning phase. If the user says no, explain, clarify scope, or suggest a smaller split.
 [/workflow-state:no_task]
 
 <!-- Per-turn breadcrumb: shown when the active task record cannot be read. -->
@@ -226,7 +228,7 @@ Preserve existing task fields and artifacts. If the correct status cannot be det
 [/workflow-state:task_error]
 
 ### Phase 1: Plan
-- 1.0 Create task `[required · once]` (only after task-creation consent)
+- 1.0 Create task `[required · once]` (when scope warrants task tracking)
 - 1.1 Requirement exploration `[required · repeatable]` (`prd.md`; complex tasks also need `design.md` + `implement.md`)
 - 1.2 Research `[optional · repeatable]`
 - 1.3 Configure context `[required · once]` — Claude Code, Cursor, OpenCode, Codex, Kiro, Gemini, Qoder, CodeBuddy, Copilot, Droid, Pi, Oh My Pi, ZCode, Snow, Reasonix, Grok, Kimi Code (sub-agent-dispatch platforms only; inline platforms skip)
@@ -336,7 +338,7 @@ When a user request matches one of these intents inside an active task, route fi
 
 ### Guardrails
 
-- Task creation approval is not implementation approval; implementation waits for `task.py start` after artifact review.
+- Task creation starts planning only; implementation waits for `task.py start` after planning artifacts are ready and reviewed.
 - Project-wide practices apply only when the selected Spec entry explicitly adopts them. Silence, non-adoption, or deferral is not unfinished work and must not become an interview, warning, or completion gate.
 - PRD-only is valid for lightweight tasks; complex tasks need `design.md` + `implement.md`.
 - Planning must be persisted to task artifacts; checks must run before reporting completion.
@@ -354,11 +356,13 @@ python ./.memerig/scripts/get_context.py --mode phase --step <step>
 
 ## Phase 1: Plan
 
-Goal: classify the request, get task-creation consent when a task is needed, and produce the planning artifacts required before implementation.
+Goal: classify the request, decide whether its scope warrants a task, and produce the planning artifacts required before implementation.
 
 #### 1.0 Create task `[required · once]`
 
-Create the task directory only after task-creation consent. The command sets status to `planning`, writes `task.json`, creates a default `prd.md`, and auto-targets the new task when session identity is available:
+Use the Phase 1 triage decision: create a task when the work spans phases, has multiple independently verifiable deliverables, or needs persistent coordination / research. Do not ask routine permission first. For small, self-contained work, skip task creation and proceed directly. Honor an explicit request to skip task creation for this turn/session.
+
+The command sets status to `planning`, writes `task.json`, creates a default `prd.md`, and auto-targets the new task when session identity is available:
 
 ```bash
 python ./.memerig/scripts/task.py create "<task title>" --slug <name>
@@ -712,8 +716,8 @@ This section is for developers who want to modify the MemeRig workflow itself. A
 ### Changing what a step means
 
 Edit the corresponding step's walkthrough body in the Phase 1 / 2 / 3 sections above. Critical invariants:
-- No active task must triage first and ask for task-creation consent before creating a MemeRig task.
-- Shared workflow and skills follow only explicitly adopted project-wide guidance; they must not invent a practice, warn about its absence, or relax task-creation consent.
+- No active task must triage first and choose task tracking by scope without routine permission prompts; honor an explicit request to skip task creation for this turn/session.
+- Shared workflow and skills follow explicitly adopted project-wide guidance, including the project's task-creation preference.
 - Planning must distinguish lightweight PRD-only tasks from complex tasks that require `prd.md`, `design.md`, and `implement.md` before start.
 - Every required execution path must keep the Phase 3.4 commit reminder reachable before `/memerig:finish-work`.
 
